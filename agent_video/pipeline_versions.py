@@ -11,15 +11,31 @@ V2_STAGES = [
 ]
 
 
+V1B_STAGE_NAMES = {
+    "asr": "语音转写与切分",
+    "filter": "规则粗筛",
+    "judge": "V1-b 语义评分判定",
+    "order": "V1-b 黄金钩子编排",
+    "render": "V1-b 渲染与后处理",
+}
+
+V1B_DEFAULT_TARGET = (35.0, 60.0)
+V1B_DEFAULT_TARGET_STR = "35-60"
+
+
 def normalize_version(value: object = None) -> str:
     version = "v1" if value is None else str(value).strip().lower()
-    if version not in {"v1", "v2", "v3"}:
-        raise ValueError("剪辑版本必须是 V1、V2 或 V3")
+    if version == "v1_b":
+        version = "v1-b"
+    if version not in {"v1", "v1-b", "v2", "v3"}:
+        raise ValueError("剪辑版本必须是 V1、V1-b、V2 或 V3")
     return version
 
 
 def stages_for(version: object, legacy: list) -> list:
     version = normalize_version(version)
+    if version == "v1-b":
+        return [(sid, V1B_STAGE_NAMES.get(sid, name), pos) for sid, name, pos in legacy]
     if version == "v2":
         return V2_STAGES
     if version == "v3":

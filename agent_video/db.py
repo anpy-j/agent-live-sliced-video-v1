@@ -232,8 +232,11 @@ class Store:
         if job_type == "remix" and pipeline_version != "v1":
             raise ValueError("成片重组仅支持 V1 流程")
         stage_definitions = stages_for(pipeline_version, STAGE_DEFINITIONS)
-        stage_definitions = extend_stages(stage_definitions,
-            configuration(self.path.parent / "rule_pipeline.json")["enabled"], pipeline_version, job_type)
+        plugin_enabled = (
+            True if pipeline_version == "v1-b"
+            else configuration(self.path.parent / "rule_pipeline.json")["enabled"]
+        )
+        stage_definitions = extend_stages(stage_definitions, plugin_enabled, pipeline_version, job_type)
         job_id = f"job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         now = utc_now()
         first_stage = STAGE_DEFINITIONS[0][0]
@@ -432,7 +435,7 @@ class Store:
         allowed = {"filter", "judge", "order", "render"}
         if version == "v2":
             allowed |= {"review", "asr"}
-        if version == "v1":
+        if version in {"v1", "v1-b"}:
             allowed |= PLUGIN_IDS.intersection(positions)
         if stage_id not in allowed:
             raise ValueError(f"不支持单节点重跑：{stage_id}")
@@ -494,7 +497,7 @@ class Store:
     def configure_plugin_stages(self, job_id: str, enabled: bool) -> None:
         """Synchronize only optional rows; never reset or renumber base stages."""
         job = self.get_job(job_id)
-        enabled = bool(enabled and job and job.get("pipeline_version", "v1") == "v1"
+        enabled = bool(enabled and job and job.get("pipeline_version", "v1") in {"v1", "v1-b"}
                        and job.get("job_type") != "remix")
         with self.connect() as con:
             for sid, name, position in PLUGIN_STAGES:

@@ -6,7 +6,7 @@ PLUGIN_IDS = {sid for sid, _, _ in PLUGIN_STAGES}
 
 
 def extend_stages(stages, enabled=False, version="v1", job_type="direct"):
-    if not enabled or version != "v1" or job_type == "remix":
+    if not enabled or version not in {"v1", "v1-b"} or job_type == "remix":
         return stages
     return sorted([*stages, *PLUGIN_STAGES], key=lambda s: s[2])
 

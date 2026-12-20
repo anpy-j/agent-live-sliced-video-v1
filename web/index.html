@@ -81,6 +81,15 @@
             </div>
             <label class="field">成片名称<input name="title" placeholder="留空则使用素材文件名"><small>最终输出为“成片名称.mp4”；同名成片自动加序号（-1、-2…），不会覆盖已有视频。</small></label>
             <label class="field">商品名称<input name="product_name" placeholder="本次要剪辑的商品，如：毛衣、裤子（可留空）"><small>用于判定主商品：主推其它商品的句子会被剔除，把该商品当搭配/对比的会保留。</small></label>
+            <label class="field">剪辑版本
+              <select name="pipeline_version" id="directPipelineVersion">
+                <option value="v1" selected>V1（原版）</option>
+                <option value="v1-b">V1-b（优化版）</option>
+                <option value="v2">V2（完整表达整理）</option>
+                <option value="v3">V3（逐子句精选）</option>
+              </select>
+              <small>默认保持 V1 不变；选择 V1-b（优化版）自动启用共享缓存、黄金前 3 秒、防撞车、去水气口快剪（默认 35–60s）与去重后处理。</small>
+            </label>
             <label class="field">输出形态
               <select name="export_mode">
                 <option value="merge" selected>合并版（输出一条成片）</option>
@@ -107,6 +116,7 @@
               </label>
             </div>
             <div class="duration-presets" id="durationPresets">
+              <button type="button" class="preset-chip" data-min="35" data-max="60">35–60s V1-b 短片</button>
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
               <button type="button" class="preset-chip active" data-min="70" data-max="90">70–90s 默认</button>
               <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>
@@ -130,6 +140,15 @@
           <div id="timelineInspectResult" class="timeline-inspect-card" style="display:none"></div>
           <label class="field">成片名称<input name="timeline_title" id="timelineTitleInput" placeholder="留空则使用时间线标题（如：F家限定 / 时间线01）"><small id="timelineTitleHint">最终输出为“成片名称.mp4”。</small></label>
           <label class="field" id="timelineProductField">商品名称<input name="timeline_product_name" placeholder="本次要剪辑的商品，如：毛衣、裤子（可留空）"><small>与原素材方式相同，用于 AI 判断主商品并过滤跑题内容。</small></label>
+          <label class="field" id="timelinePipelineVersionField">剪辑版本
+            <select name="timeline_pipeline_version" id="timelinePipelineVersion">
+              <option value="v1" selected>V1（原版）</option>
+              <option value="v1-b">V1-b（优化版）</option>
+              <option value="v2">V2（完整表达整理）</option>
+              <option value="v3">V3（逐子句精选）</option>
+            </select>
+            <small>选择 V1-b（优化版）自动预设 35–60s 黄金短片时长并启用共享缓存、黄金前 3 秒与去重后处理。</small>
+          </label>
           <label class="field" id="timelineExportModeField">输出形态
             <select name="timeline_export_mode">
               <option value="merge" selected>合并版（输出一条成片）</option>
@@ -149,6 +168,7 @@
               <label class="field"><span class="field-label">最长时长（秒）</span><input type="number" name="timeline_target_max" min="15" max="600" step="1" value="90"></label>
             </div>
             <div class="duration-presets" id="timelineDurationPresets">
+              <button type="button" class="preset-chip" data-min="35" data-max="60">35–60s V1-b 短片</button>
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
               <button type="button" class="preset-chip active" data-min="70" data-max="90">70–90s 默认</button>
               <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>

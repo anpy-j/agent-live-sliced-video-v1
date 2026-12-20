@@ -31,11 +31,66 @@ def pauses(media, start, end):
     return intervals
 
 
-def calibrate(clips, media, virtual_timeline=None, progress=None, words=None):
-    """Only trim edge pauses, leave interior pauses and continuous speech untouched.
+def _split_interior_pauses(after, spoken, interior_found, *,
+                           min_pause: float = 0.35,
+                           keep_pad: float = 0.08,
+                           min_piece: float = 0.25):
+    """对句内超过 min_pause 的静音停顿执行安全 Jump Cut，避开字音并保留合理气口余量。"""
+    seg_start, seg_end = float(after['start']), float(after['end'])
+    cuts = []
+    for p_start, p_end in sorted(interior_found):
+        if p_end <= seg_start + 0.05 or p_start >= seg_end - 0.05:
+            continue
+        clipped_start = max(seg_start, float(p_start))
+        clipped_end = min(seg_end, float(p_end))
+        if clipped_end - clipped_start < min_pause - 1e-6:
+            continue
+        # 避开任何跨过该停顿的词区间，确保不截断字音
+        if any(w_s < clipped_start + 0.03 and w_e > clipped_end - 0.03 for w_s, w_e in spoken):
+            continue
+        cut_start = clipped_start + keep_pad
+        cut_end = clipped_end - keep_pad
+        # 若停顿两侧紧邻词时间戳，额外留 40ms 安全缓冲保护辅音尾音/起音
+        prev_words = [w_e for w_s, w_e in spoken if w_e <= clipped_start + 0.05]
+        next_words = [w_s for w_s, w_e in spoken if w_s >= clipped_end - 0.05]
+        if prev_words:
+            cut_start = max(cut_start, max(prev_words) + 0.04)
+        if next_words:
+            cut_end = min(cut_end, min(next_words) - 0.04)
+        if cut_end - cut_start < 0.12:
+            continue
+        if cuts and cut_start <= cuts[-1][1]:
+            cuts[-1] = (cuts[-1][0], max(cuts[-1][1], cut_end))
+        else:
+            cuts.append((round(cut_start, 3), round(cut_end, 3)))
 
-    Analyse bounded edge windows, including virtual timeline source/speed mapping.
-    Low-energy detection is a pause candidate, not a literal inhalation classifier.
+    if not cuts:
+        return [after], 0
+
+    pieces = []
+    cursor = seg_start
+    valid_cuts = 0
+    for c_start, c_end in cuts:
+        if c_start - cursor < min_piece or seg_end - c_end < min_piece:
+            continue
+        pieces.append({**copy.deepcopy(after), 'start': round(cursor, 3), 'end': round(c_start, 3)})
+        cursor = c_end
+        valid_cuts += 1
+    if not valid_cuts:
+        return [after], 0
+    pieces.append({**copy.deepcopy(after), 'start': round(cursor, 3), 'end': round(seg_end, 3)})
+    return pieces, valid_cuts
+
+
+def calibrate(clips, media, virtual_timeline=None, progress=None, words=None, *,
+              trim_interior_pauses: bool = False,
+              interior_pause_min_sec: float = 0.35,
+              interior_keep_pad: float = 0.08):
+    """Trim edge pauses; optionally execute safe interior pause Jump Cut when enabled.
+
+    Default ``trim_interior_pauses=False`` preserves exact V1 edge-only calibration.
+    Analyse bounded edge windows (and full span when interior jump-cut is enabled),
+    including virtual timeline source/speed mapping.
     """
     from .pipeline.render import build_virtual_segments
     cleaned, rows = [], []
@@ -48,7 +103,9 @@ def calibrate(clips, media, virtual_timeline=None, progress=None, words=None):
                   and isinstance(w.get('e'), (int,float)) and w['e'] > w['s']
                   and w['e'] > start and w['s'] < end]
         found = []
-        for a, b in [(start, min(end, start+1.0)), (max(start, end-1.0), end)] if spoken else []:
+        windows = ([(start, end)] if trim_interior_pauses
+                   else [(start, min(end, start+1.0)), (max(start, end-1.0), end)])
+        for a, b in windows if spoken else []:
             window = {**before, 'start': a, 'end': b}
             pieces = build_virtual_segments([window], virtual_timeline) if virtual_timeline else [
                 {'source_path': media, 'source_start': a, 'source_end': b,
@@ -78,16 +135,47 @@ def calibrate(clips, media, virtual_timeline=None, progress=None, words=None):
         new_start = max(start, round(new_start, 3)) if new_start-start >= .015 else start
         new_end = min(end, round(new_end, 3)) if end-new_end >= .015 else end
         after = {**copy.deepcopy(before), 'start': new_start, 'end': new_end}
-        cleaned.append(after)
-        changed = (after['start'], after['end']) != (before['start'], before['end'])
-        rows.append({'id': before['id'], 'text': before.get('text', ''),
-                     'start': start, 'end': end, 'new_start': after['start'], 'new_end': after['end'],
-                     'removed_seconds': round(end-start-(after['end']-after['start']), 3),
-                     'status': 'adjusted' if changed else 'unchanged',
-                     'reason': '边缘停顿校准，保留 80ms 自然停顿' if changed else ('没有可靠边缘气口，保留原切点' if spoken else '缺少词级时间戳保护，保留原切点')})
+
+        if trim_interior_pauses and spoken:
+            interior_pieces, jump_cuts = _split_interior_pauses(
+                after, spoken, found,
+                min_pause=float(interior_pause_min_sec),
+                keep_pad=float(interior_keep_pad),
+            )
+            cleaned.extend(interior_pieces)
+            after_duration = sum(p['end'] - p['start'] for p in interior_pieces)
+            changed = (after['start'], after['end']) != (before['start'], before['end']) or jump_cuts > 0
+            reason = (
+                f'边缘校准 + 句内停顿快剪 {jump_cuts} 处（保留 {round(interior_keep_pad * 1000)}ms 气口余量）'
+                if jump_cuts > 0 else (
+                    '边缘停顿校准，保留 80ms 自然停顿' if changed else '没有可靠边缘或句内气口，保留原切点'
+                )
+            )
+            rows.append({'id': before['id'], 'text': before.get('text', ''),
+                         'start': start, 'end': end, 'new_start': interior_pieces[0]['start'],
+                         'new_end': interior_pieces[-1]['end'],
+                         'pieces': len(interior_pieces), 'interior_jump_cuts': jump_cuts,
+                         'removed_seconds': round(end-start-after_duration, 3),
+                         'status': 'adjusted' if changed else 'unchanged',
+                         'reason': reason})
+        else:
+            cleaned.append(after)
+            changed = (after['start'], after['end']) != (before['start'], before['end'])
+            rows.append({'id': before['id'], 'text': before.get('text', ''),
+                         'start': start, 'end': end, 'new_start': after['start'], 'new_end': after['end'],
+                         'removed_seconds': round(end-start-(after['end']-after['start']), 3),
+                         'status': 'adjusted' if changed else 'unchanged',
+                         'reason': '边缘停顿校准，保留 80ms 自然停顿' if changed else ('没有可靠边缘气口，保留原切点' if spoken else '缺少词级时间戳保护，保留原切点')})
         if progress:
             progress(index+1, len(clips))
-    return {'version': 1, 'options': dict(OPTIONS), 'source_candidates': copy.deepcopy(clips),
+
+    options = dict(OPTIONS)
+    if trim_interior_pauses:
+        options['trim_interior_pauses'] = True
+        options['interior_pause_min_sec'] = float(interior_pause_min_sec)
+        options['interior_keep_pad'] = float(interior_keep_pad)
+    return {'version': 2 if trim_interior_pauses else 1, 'options': options,
+            'source_candidates': copy.deepcopy(clips),
             'cleaned_candidates': cleaned, 'cleaned_digest': clips_digest(cleaned), 'rows': rows,
             'total_seconds': round(sum(c['end']-c['start'] for c in cleaned), 3)}
 
@@ -96,13 +184,36 @@ def restore(report, clips):
     if report is None:
         return clips
     cleaned = report.get('cleaned_candidates')
-    if (report.get('version') != 1 or report.get('source_candidates') != clips
-            or not isinstance(cleaned, list) or len(cleaned) != len(clips)
+    version = report.get('version')
+    if (version not in (1, 2) or report.get('source_candidates') != clips
+            or not isinstance(cleaned, list)
             or report.get('cleaned_digest') != clips_digest(cleaned)):
         raise ValueError('气口检测快照失配，请重新执行 S4')
-    for before, after in zip(clips, cleaned):
-        if ({k:v for k,v in before.items() if k not in ('start','end')} !=
-                {k:v for k,v in after.items() if k not in ('start','end')}
-                or not before['start'] <= after['start'] < after['end'] <= before['end']):
+    if version == 1:
+        if len(cleaned) != len(clips):
+            raise ValueError('气口检测快照失配，请重新执行 S4')
+        for before, after in zip(clips, cleaned):
+            if ({k:v for k,v in before.items() if k not in ('start','end')} !=
+                    {k:v for k,v in after.items() if k not in ('start','end')}
+                    or not before['start'] <= after['start'] < after['end'] <= before['end']):
+                raise ValueError('气口检测切点无效，请重新执行 S4')
+        return cleaned
+    # version == 2: allows 1 or more non-overlapping sub-clips per source clip (interior jump cut)
+    index = 0
+    for before in clips:
+        expected_meta = {k: v for k, v in before.items() if k not in ('start', 'end')}
+        last_end = float(before['start'])
+        count = 0
+        while index < len(cleaned) and cleaned[index].get('id') == before['id']:
+            after = cleaned[index]
+            if ({k: v for k, v in after.items() if k not in ('start', 'end')} != expected_meta
+                    or not last_end - 1e-6 <= float(after['start']) < float(after['end']) <= float(before['end']) + 1e-6):
+                raise ValueError('气口检测切点无效，请重新执行 S4')
+            last_end = float(after['end'])
+            index += 1
+            count += 1
+        if count == 0:
             raise ValueError('气口检测切点无效，请重新执行 S4')
+    if index != len(cleaned):
+        raise ValueError('气口检测切点无效，请重新执行 S4')
     return cleaned
