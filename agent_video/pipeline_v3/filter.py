@@ -16,6 +16,7 @@ context_dependent_start / incomplete_sentence 就淘汰（子句已经保证不�
 from __future__ import annotations
 
 from agent_video.pinyin_rules import apply_rules, load_rules
+from agent_video import vocab_rules as _vocab_rules
 
 import difflib
 import re
@@ -116,15 +117,17 @@ def _dedup_signature(text: str) -> tuple[str, tuple]:
     return key, protected
 
 
-def _rule_reason(clause: dict[str, Any], min_duration: float) -> str | None:
+def _rule_reason(clause: dict[str, Any], min_duration: float,
+                 vocab_bundle: dict[str, Any] | None = None) -> str | None:
     text = textnorm.to_simplified(str(clause.get("text") or ""))
     if len(text.strip()) < 2:
         return "too_short"
     if _is_non_chinese(text):
         return "non_chinese"
-    if badvocab.BAD_RE.search(text):
+    vocab_check = badvocab.check_text(text, vocab_rules=vocab_bundle)
+    if vocab_check["hit"]:
         return "hard_vocab"
-    rejection = textnorm.stage_or_malformed_rejection(text)
+    rejection = textnorm.stage_or_malformed_rejection(vocab_check["masked"])
     if rejection:
         return rejection
     try:
@@ -140,16 +143,21 @@ def filter_clauses(clauses: list[dict[str, Any]],
                    max_similarity: float = DEFAULT_MAX_SIMILARITY,
                    pinyin_rules: dict | None = None) -> list[dict[str, Any]]:
     """就地写 ``usable``/``reason`` 并返回同一列表。"""
+    vocab_bundle = _vocab_rules.load_vocab_rules()
     for clause in clauses:
         clause["usable"] = True
         clause["reason"] = ""
     for clause in clauses:
-        reason = _rule_reason(clause, min_duration)
+        reason = _rule_reason(clause, min_duration, vocab_bundle=vocab_bundle)
         if reason:
             clause["usable"] = False
             clause["reason"] = reason
 
-    apply_rules(clauses, pinyin_rules if pinyin_rules is not None else load_rules())
+    apply_rules(
+        clauses,
+        pinyin_rules if pinyin_rules is not None else load_rules(),
+        text_transform=lambda raw: _vocab_rules.mask_allowed(raw, rules=vocab_bundle)[0],
+    )
 
     kept: list[tuple[str, tuple]] = []
     for clause in clauses:

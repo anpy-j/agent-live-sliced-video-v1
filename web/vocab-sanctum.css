@@ -1,0 +1,843 @@
+/* 词表结界 · 玄幻深空极光玻璃拟态视觉层（严格限定 .vocab-sanctum 命名空间） */
+
+.vocab-sanctum-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(99, 232, 214, 0.42);
+  background: linear-gradient(125deg, rgba(16, 24, 58, 0.92), rgba(45, 24, 78, 0.88));
+  color: #dffcf7;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: 0 0 22px rgba(56, 239, 210, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition: transform 0.18s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+  white-space: nowrap;
+}
+.vocab-sanctum-entry:hover {
+  transform: translateY(-1px);
+  border-color: rgba(125, 249, 232, 0.78);
+  box-shadow: 0 0 28px rgba(126, 108, 255, 0.34), 0 0 16px rgba(56, 239, 210, 0.24);
+  color: #ffffff;
+}
+
+.vocab-sanctum {
+  position: relative;
+  border-radius: 22px;
+  padding: 28px;
+  color: #eef3ff;
+  background:
+    radial-gradient(ellipse 68% 48% at 14% 4%, rgba(56, 239, 210, 0.14), transparent 62%),
+    radial-gradient(ellipse 62% 52% at 88% 8%, rgba(154, 102, 255, 0.20), transparent 64%),
+    radial-gradient(ellipse 50% 42% at 50% 100%, rgba(244, 63, 134, 0.10), transparent 66%),
+    linear-gradient(160deg, #070a16 0%, #0b1024 48%, #0e132c 100%);
+  border: 1px solid rgba(132, 162, 255, 0.22);
+  box-shadow:
+    0 24px 68px rgba(2, 5, 18, 0.68),
+    inset 0 1px 0 rgba(202, 224, 255, 0.12);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.vocab-sanctum::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    radial-gradient(rgba(196, 225, 255, 0.22) 1px, transparent 1px),
+    radial-gradient(rgba(116, 247, 224, 0.16) 1px, transparent 1px);
+  background-size: 46px 46px, 74px 74px;
+  background-position: 0 0, 23px 31px;
+  opacity: 0.28;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.vocab-sanctum::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 22px;
+  padding: 1px;
+  background: linear-gradient(
+    125deg,
+    rgba(56, 239, 210, 0.42),
+    rgba(139, 108, 255, 0.34),
+    rgba(244, 63, 134, 0.28),
+    rgba(56, 239, 210, 0.42)
+  );
+  background-size: 240% 240%;
+  animation: vs-aurora-flow 12s ease infinite;
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 0;
+}
+
+@keyframes vs-aurora-flow {
+  0%, 100% { background-position: 0% 50%; opacity: 0.62; }
+  50% { background-position: 100% 50%; opacity: 0.92; }
+}
+
+@keyframes vs-halo-pulse {
+  0%, 100% { box-shadow: 0 0 18px var(--vs-glow, rgba(139, 108, 255, 0.22)); }
+  50% { box-shadow: 0 0 28px var(--vs-glow, rgba(139, 108, 255, 0.38)); }
+}
+
+.vocab-sanctum > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* 顶部星环概览条 */
+.vocab-sanctum .vs-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 22px;
+}
+
+.vocab-sanctum .vs-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 1.6px;
+  text-transform: uppercase;
+  color: #6ef3de;
+  margin-bottom: 8px;
+}
+
+.vocab-sanctum .vs-eyebrow-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4ef2d2;
+  box-shadow: 0 0 10px #4ef2d2;
+}
+
+.vocab-sanctum .vs-title {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  background: linear-gradient(95deg, #ffffff 0%, #d4e4ff 52%, #7bf4e2 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.vocab-sanctum .vs-subtitle {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: #9aa8cc;
+  line-height: 1.7;
+}
+
+.vocab-sanctum .vs-star-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(150px, 1fr)) minmax(220px, 1.35fr);
+  gap: 14px;
+  align-items: stretch;
+  margin-bottom: 22px;
+}
+
+.vocab-sanctum .vs-orb-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 15px 18px;
+  border-radius: 16px;
+  background: rgba(13, 19, 42, 0.72);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(145, 169, 240, 0.18);
+  animation: vs-halo-pulse 6s ease-in-out infinite;
+}
+
+.vocab-sanctum .vs-orb-card.is-block { --vs-glow: rgba(244, 63, 134, 0.22); border-color: rgba(244, 114, 182, 0.28); }
+.vocab-sanctum .vs-orb-card.is-allow { --vs-glow: rgba(45, 212, 191, 0.22); border-color: rgba(45, 212, 191, 0.30); }
+.vocab-sanctum .vs-orb-card.is-release { --vs-glow: rgba(245, 185, 86, 0.18); border-color: rgba(245, 185, 86, 0.28); }
+
+.vocab-sanctum .vs-orb-ring {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  font-size: 18px;
+  font-weight: 700;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  background: radial-gradient(circle at 30% 30%, rgba(255, 255, 255, 0.16), rgba(10, 14, 34, 0.8));
+}
+.vocab-sanctum .vs-orb-card.is-block .vs-orb-ring { color: #ff80b5; border-color: rgba(244, 63, 134, 0.55); box-shadow: inset 0 0 14px rgba(244, 63, 134, 0.26); }
+.vocab-sanctum .vs-orb-card.is-allow .vs-orb-ring { color: #5bf5de; border-color: rgba(45, 212, 191, 0.55); box-shadow: inset 0 0 14px rgba(45, 212, 191, 0.26); }
+.vocab-sanctum .vs-orb-card.is-release .vs-orb-ring { color: #ffd482; border-color: rgba(245, 185, 86, 0.52); box-shadow: inset 0 0 14px rgba(245, 185, 86, 0.22); }
+
+.vocab-sanctum .vs-orb-meta span {
+  display: block;
+  font-size: 12px;
+  color: #9aa8cc;
+}
+
+.vocab-sanctum .vs-orb-meta strong {
+  display: block;
+  font-size: 26px;
+  line-height: 1.2;
+  font-weight: 700;
+  color: #f6f9ff;
+  font-variant-numeric: tabular-nums;
+}
+
+.vocab-sanctum .vs-search-box {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: rgba(13, 19, 42, 0.72);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(145, 169, 240, 0.22);
+}
+
+.vocab-sanctum .vs-search-label {
+  font-size: 11px;
+  color: #8696be;
+  margin-bottom: 6px;
+  letter-spacing: 0.5px;
+}
+
+.vocab-sanctum .vs-search-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vocab-sanctum .vs-search-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(124, 152, 232, 0.28);
+  background: rgba(6, 10, 24, 0.82);
+  color: #f4f7ff;
+  font-size: 13px;
+}
+
+.vocab-sanctum .vs-search-input:focus {
+  outline: none;
+  border-color: #5bf5de;
+  box-shadow: 0 0 0 3px rgba(56, 239, 210, 0.16);
+}
+
+/* 双栏核心区 */
+.vocab-sanctum .vs-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.vocab-sanctum .vs-glass-panel {
+  border-radius: 18px;
+  padding: 22px;
+  background: rgba(12, 17, 38, 0.70);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(154, 176, 240, 0.18);
+  box-shadow: 0 14px 36px rgba(3, 6, 18, 0.45);
+}
+
+.vocab-sanctum .vs-col-block {
+  border-color: rgba(244, 82, 146, 0.26);
+  background:
+    radial-gradient(ellipse 80% 42% at 10% 0%, rgba(244, 63, 134, 0.12), transparent 68%),
+    radial-gradient(ellipse 70% 40% at 95% 0%, rgba(147, 51, 234, 0.14), transparent 70%),
+    rgba(12, 16, 36, 0.76);
+}
+
+.vocab-sanctum .vs-col-allow {
+  border-color: rgba(45, 212, 191, 0.28);
+  background:
+    radial-gradient(ellipse 80% 42% at 10% 0%, rgba(45, 212, 191, 0.13), transparent 68%),
+    radial-gradient(ellipse 70% 40% at 95% 0%, rgba(56, 189, 248, 0.13), transparent 70%),
+    rgba(11, 18, 38, 0.76);
+}
+
+.vocab-sanctum .vs-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid rgba(164, 184, 242, 0.14);
+}
+
+.vocab-sanctum .vs-panel-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: #f6f9ff;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vocab-sanctum .vs-panel-head p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #98a8cf;
+  line-height: 1.6;
+}
+
+.vocab-sanctum .vs-badge-crimson {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(244, 63, 134, 0.16);
+  border: 1px solid rgba(244, 114, 182, 0.36);
+  color: #ffb0d0;
+  white-space: nowrap;
+}
+
+.vocab-sanctum .vs-badge-jade {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(45, 212, 191, 0.15);
+  border: 1px solid rgba(56, 239, 210, 0.36);
+  color: #88faea;
+  white-space: nowrap;
+}
+
+.vocab-sanctum .vs-add-form {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.vocab-sanctum .vs-add-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 11px;
+  border: 1px solid rgba(145, 170, 242, 0.26);
+  background: rgba(7, 11, 26, 0.86);
+  color: #f4f7ff;
+  font-size: 13px;
+}
+
+.vocab-sanctum .vs-add-input:focus {
+  outline: none;
+  border-color: #a78bfa;
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.22);
+}
+
+.vocab-sanctum .vs-btn-seal {
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 11px;
+  border: 1px solid rgba(244, 114, 182, 0.55);
+  background: linear-gradient(125deg, #be185d 0%, #7c3aed 100%);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(190, 24, 93, 0.28);
+  transition: transform 0.15s ease, box-shadow 0.18s ease, opacity 0.15s ease;
+}
+
+.vocab-sanctum .vs-btn-seal:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 24px rgba(190, 24, 93, 0.42);
+}
+
+.vocab-sanctum .vs-btn-allow {
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 11px;
+  border: 1px solid rgba(94, 234, 212, 0.55);
+  background: linear-gradient(125deg, #0d9488 0%, #2563eb 100%);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(13, 148, 136, 0.28);
+  transition: transform 0.15s ease, box-shadow 0.18s ease, opacity 0.15s ease;
+}
+
+.vocab-sanctum .vs-btn-allow:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 24px rgba(45, 212, 191, 0.38);
+}
+
+.vocab-sanctum .vs-btn-seal:disabled,
+.vocab-sanctum .vs-btn-allow:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.vocab-sanctum .vs-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 18px 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b8c7eb;
+}
+
+.vocab-sanctum .vs-subhead small {
+  font-weight: 400;
+  color: #7c8db5;
+}
+
+/* 发光胶囊 */
+.vocab-sanctum .vs-pill-pool {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 36px;
+}
+
+.vocab-sanctum .vs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  transition: transform 0.14s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.vocab-sanctum .vs-pill-custom-block {
+  background: linear-gradient(125deg, rgba(244, 63, 134, 0.22), rgba(139, 92, 246, 0.20));
+  border: 1px solid rgba(244, 114, 182, 0.45);
+  color: #ffe0ee;
+  box-shadow: 0 0 14px rgba(244, 63, 134, 0.16);
+}
+
+.vocab-sanctum .vs-pill-custom-allow {
+  background: linear-gradient(125deg, rgba(45, 212, 191, 0.20), rgba(56, 189, 248, 0.18));
+  border: 1px solid rgba(94, 234, 212, 0.46);
+  color: #d9fffa;
+  box-shadow: 0 0 14px rgba(45, 212, 191, 0.16);
+}
+
+.vocab-sanctum .vs-pill-del {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.vocab-sanctum .vs-pill-del:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.vocab-sanctum .vs-empty-note {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px dashed rgba(145, 170, 242, 0.24);
+  background: rgba(8, 12, 28, 0.45);
+  font-size: 12px;
+  color: #8292ba;
+  width: 100%;
+}
+
+/* 内置分类筛选与词条网格 */
+.vocab-sanctum .vs-group-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.vocab-sanctum .vs-group-btn {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 168, 232, 0.22);
+  background: rgba(10, 15, 34, 0.72);
+  color: #a5b4d9;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.vocab-sanctum .vs-group-btn:hover {
+  border-color: rgba(186, 156, 255, 0.5);
+  color: #eef3ff;
+}
+
+.vocab-sanctum .vs-group-btn.active {
+  background: linear-gradient(125deg, rgba(168, 85, 247, 0.32), rgba(244, 63, 134, 0.24));
+  border-color: rgba(216, 180, 254, 0.62);
+  color: #ffffff;
+}
+
+.vocab-sanctum .vs-builtin-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 4px 4px 4px 0;
+}
+
+.vocab-sanctum .vs-builtin-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(182, 132, 255, 0.26);
+  background: rgba(24, 18, 48, 0.62);
+  color: #e2dbff;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.vocab-sanctum .vs-builtin-chip:hover {
+  border-color: rgba(244, 114, 182, 0.56);
+  background: rgba(46, 24, 68, 0.78);
+}
+
+.vocab-sanctum .vs-builtin-chip .vs-chip-act {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(244, 63, 134, 0.18);
+  color: #ff9ec4;
+}
+
+.vocab-sanctum .vs-builtin-chip.is-released {
+  border-style: dashed;
+  border-color: rgba(245, 185, 86, 0.44);
+  background: rgba(34, 28, 16, 0.55);
+  color: #d6c39c;
+}
+
+.vocab-sanctum .vs-builtin-chip.is-released .vs-chip-term {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+
+.vocab-sanctum .vs-builtin-chip.is-released .vs-chip-act {
+  background: rgba(245, 185, 86, 0.22);
+  color: #ffd98a;
+}
+
+/* 内置智能放行规则卡片 */
+.vocab-sanctum .vs-smart-rules {
+  display: grid;
+  gap: 10px;
+}
+
+.vocab-sanctum .vs-smart-card {
+  padding: 13px 15px;
+  border-radius: 13px;
+  border: 1px solid rgba(72, 224, 206, 0.20);
+  background: rgba(8, 16, 36, 0.62);
+}
+
+.vocab-sanctum .vs-smart-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.vocab-sanctum .vs-smart-card-head b {
+  font-size: 13px;
+  color: #e6fffa;
+}
+
+.vocab-sanctum .vs-smart-card-head span {
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #93e5ff;
+}
+
+.vocab-sanctum .vs-smart-card p {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: #96a9ce;
+  line-height: 1.55;
+}
+
+.vocab-sanctum .vs-smart-examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vocab-sanctum .vs-smart-examples code {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(45, 212, 191, 0.10);
+  border: 1px solid rgba(45, 212, 191, 0.22);
+  color: #86f5e6;
+  font-size: 11px;
+}
+
+/* 底部灵镜试测栏 */
+.vocab-sanctum .vs-mirror {
+  margin-top: 22px;
+  border-radius: 18px;
+  padding: 22px;
+  background:
+    radial-gradient(ellipse 65% 80% at 50% 0%, rgba(99, 102, 241, 0.16), transparent 72%),
+    rgba(10, 15, 36, 0.80);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(124, 156, 255, 0.28);
+}
+
+.vocab-sanctum .vs-mirror-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.vocab-sanctum .vs-mirror-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #f3f7ff;
+}
+
+.vocab-sanctum .vs-mirror-head p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #93a4cc;
+}
+
+.vocab-sanctum .vs-samples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vocab-sanctum .vs-sample-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(145, 174, 248, 0.26);
+  background: rgba(16, 24, 54, 0.72);
+  color: #b7c8f2;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.vocab-sanctum .vs-sample-chip:hover {
+  border-color: #6ef3de;
+  color: #ffffff;
+}
+
+.vocab-sanctum .vs-mirror-form {
+  display: flex;
+  gap: 10px;
+}
+
+.vocab-sanctum .vs-mirror-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(138, 166, 245, 0.30);
+  background: rgba(6, 9, 22, 0.88);
+  color: #f6f9ff;
+  font-size: 13px;
+}
+
+.vocab-sanctum .vs-mirror-input:focus {
+  outline: none;
+  border-color: #6ef3de;
+  box-shadow: 0 0 0 3px rgba(56, 239, 210, 0.16);
+}
+
+.vocab-sanctum .vs-btn-mirror {
+  min-height: 44px;
+  padding: 0 22px;
+  border-radius: 12px;
+  border: 1px solid rgba(129, 140, 248, 0.58);
+  background: linear-gradient(125deg, #4f46e5 0%, #0ea5e9 100%);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(79, 70, 229, 0.30);
+}
+
+.vocab-sanctum .vs-btn-mirror:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.vocab-sanctum .vs-verdict {
+  margin-top: 14px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  display: grid;
+  gap: 10px;
+}
+
+.vocab-sanctum .vs-verdict.is-pass {
+  background: linear-gradient(125deg, rgba(16, 185, 129, 0.14), rgba(14, 165, 233, 0.12));
+  border-color: rgba(52, 211, 153, 0.45);
+  box-shadow: 0 0 24px rgba(16, 185, 129, 0.14);
+}
+
+.vocab-sanctum .vs-verdict.is-block {
+  background: linear-gradient(125deg, rgba(244, 63, 134, 0.16), rgba(139, 92, 246, 0.14));
+  border-color: rgba(244, 114, 182, 0.48);
+  box-shadow: 0 0 24px rgba(244, 63, 134, 0.16);
+}
+
+.vocab-sanctum .vs-verdict-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.vocab-sanctum .vs-verdict-state {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.vocab-sanctum .vs-verdict.is-pass .vs-verdict-state { color: #6ef7d2; }
+.vocab-sanctum .vs-verdict.is-block .vs-verdict-state { color: #ff94bd; }
+
+.vocab-sanctum .vs-verdict-summary {
+  margin: 0;
+  font-size: 13px;
+  color: #e4ecff;
+  line-height: 1.65;
+}
+
+.vocab-sanctum .vs-verdict-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vocab-sanctum .vs-vtag {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.vocab-sanctum .vs-vtag.allow { background: rgba(45, 212, 191, 0.18); border: 1px solid rgba(94, 234, 212, 0.45); color: #99f6e4; }
+.vocab-sanctum .vs-vtag.block { background: rgba(244, 63, 134, 0.22); border: 1px solid rgba(251, 113, 133, 0.50); color: #fecdd3; }
+.vocab-sanctum .vs-vtag.pinyin { background: rgba(168, 85, 247, 0.22); border: 1px solid rgba(192, 132, 252, 0.50); color: #e9d5ff; }
+.vocab-sanctum .vs-vtag.release { background: rgba(245, 185, 86, 0.18); border: 1px solid rgba(252, 211, 77, 0.45); color: #fde68a; }
+
+.vocab-sanctum .vs-status-line {
+  min-height: 18px;
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #8ceee0;
+}
+
+@media (max-width: 1120px) {
+  .vocab-sanctum .vs-star-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .vocab-sanctum .vs-columns { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 680px) {
+  .vocab-sanctum { padding: 18px 14px; border-radius: 16px; }
+  .vocab-sanctum .vs-star-bar { grid-template-columns: 1fr; }
+  .vocab-sanctum .vs-add-form,
+  .vocab-sanctum .vs-mirror-form { flex-direction: column; }
+  .vocab-sanctum .vs-title { font-size: 21px; }
+}
+
+/* 纯净粗剪专属徽章与版本选择器样式 */
+.clean-cut-tag {
+  background: linear-gradient(125deg, rgba(45, 212, 191, 0.16), rgba(56, 189, 248, 0.16)) !important;
+  border-color: rgba(94, 234, 212, 0.45) !important;
+  color: #7bf4e2 !important;
+}
+
+.version-select-card {
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #1b1d26;
+  display: grid;
+  gap: 8px;
+}
+
+.version-select-hint {
+  font-size: 12px;
+  color: #8eece0;
+  line-height: 1.6;
+}
+
+.pipeline-version-picker button[data-pipeline-version="clean_cut"][aria-pressed="true"] {
+  background: linear-gradient(125deg, #0d9488 0%, #2563eb 100%);
+  color: #ffffff;
+}
+
+@media (min-width: 681px) and (max-width: 960px) {
+  .compact-library-toolbar { gap: 10px; }
+  .draft-library-actions { gap: 8px; }
+  .draft-library-actions .library-search input { width: 118px; }
+  .draft-folder-button { padding: 0 9px; }
+  .draft-refresh { padding: 0 9px; }
+  .draft-refresh span { display: none; }
+}
+
+@media (max-width: 680px) {
+  .draft-library-page .content { padding: 0 10px 20px; }
+  .draft-library-actions { gap: 4px; }
+  .draft-folder-button { padding: 0 6px; min-width: 28px; }
+  .draft-refresh { padding: 0 6px; min-width: 28px; }
+  .pipeline-version-picker button { padding: 4px 6px; min-width: 44px; min-height: 44px; font-size: 11px; }
+  .pipeline-version-picker button[data-pipeline-version="clean_cut"] {
+    width: 44px;
+    padding: 2px 3px;
+    font-size: 10px;
+    line-height: 1.15;
+    white-space: normal;
+  }
+  .draft-library-actions .library-search svg { left: 7px; width: 13px; height: 13px; }
+  .draft-library-actions .library-search input { padding: 6px 6px 6px 24px; min-width: 0; }
+}

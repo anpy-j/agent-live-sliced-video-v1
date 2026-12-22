@@ -166,6 +166,8 @@ HARD_RES: list = []
 REVIEW_RES: list = []
 BAD_RE: re.Pattern = re.compile(r"(?!x)x")
 REVIEW_RE: re.Pattern = re.compile(r"(?!x)x")
+_PROFILE_GEN: int = 0
+_BUILTIN_RE_CACHE: dict[tuple[int, frozenset[str]], tuple[re.Pattern | None, re.Pattern | None]] = {}
 
 
 def _hard_plain_pattern(term):
@@ -176,7 +178,7 @@ def _hard_plain_pattern(term):
 def _apply(profile, source=None):
     """用一份已确定的配置重建全局词表与正则。"""
     global PROFILE, PROFILE_SOURCE, HARD, REVIEW, HARD_RES, REVIEW_RES, BAD_RE, REVIEW_RE
-    global SECONDARY_PRODUCTS, SECONDARY_ATTRIBUTES
+    global SECONDARY_PRODUCTS, SECONDARY_ATTRIBUTES, _PROFILE_GEN
     PROFILE = profile if isinstance(profile, dict) else {}
     PROFILE_SOURCE = source
     HARD, REVIEW, HARD_RES, REVIEW_RES = _build(PROFILE)
@@ -187,6 +189,8 @@ def _apply(profile, source=None):
                                  + [f"(?:{p})" for p in HARD_RES]), re.I)
     REVIEW_RE = re.compile("|".join([re.escape(p) for p in REVIEW]
                                     + [f"(?:{p})" for p in REVIEW_RES]), re.I)
+    _PROFILE_GEN += 1
+    _BUILTIN_RE_CACHE.clear()
 
 
 def _refresh():
@@ -215,10 +219,97 @@ def set_profile(profile, source=None):
 _refresh()
 
 
+def _load_dynamic_vocab_rules():
+    try:
+        from agent_video.vocab_rules import load_vocab_rules
+    except Exception:
+        return None
+    try:
+        return load_vocab_rules()
+    except Exception:
+        return None
+
+
+def _effective_builtin_patterns(disabled_keys=None):
+    disabled = frozenset(disabled_keys or ())
+    key = (_PROFILE_GEN, disabled)
+    cached = _BUILTIN_RE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    active_hard = [
+        p for p in HARD
+        if _to_simplified(p).lower() not in disabled and str(p).lower() not in disabled
+    ]
+    active_res = [
+        p for p in HARD_RES
+        if _to_simplified(p).lower() not in disabled and str(p).lower() not in disabled
+    ]
+    plain_re = re.compile("|".join(_hard_plain_pattern(p) for p in active_hard), re.I) if active_hard else None
+    regex_re = re.compile("|".join(f"(?:{p})" for p in active_res), re.I) if active_res else None
+    _BUILTIN_RE_CACHE[key] = (plain_re, regex_re)
+    return plain_re, regex_re
+
+
+def hit_builtin_only(masked_text, disabled_keys=None):
+    if not masked_text:
+        return None
+    plain_re, regex_re = _effective_builtin_patterns(disabled_keys)
+    if plain_re is not None:
+        m = plain_re.search(masked_text)
+        if m:
+            return {"term": m.group(0), "source": "builtin_blocked"}
+    if regex_re is not None:
+        m = regex_re.search(masked_text)
+        if m:
+            return {"term": m.group(0), "source": "builtin_regex"}
+    return None
+
+
+def check_text(text, vocab_rules=None):
+    """执行完整 S2 词表判定：繁转简 -> 放行词优先屏蔽 -> 自定义禁用 -> 内置禁用。"""
+    simplified = _to_simplified(text or "")
+    bundle = vocab_rules if vocab_rules is not None else _load_dynamic_vocab_rules()
+    if bundle is not None:
+        from agent_video.vocab_rules import custom_blocked_hit, mask_allowed
+        masked, allowed_hits = mask_allowed(simplified, rules=bundle)
+        custom_hit = custom_blocked_hit(masked, rules=bundle)
+        if custom_hit:
+            return {
+                "hit": custom_hit,
+                "source": "custom_blocked",
+                "simplified": simplified,
+                "masked": masked,
+                "allowed_hits": allowed_hits,
+            }
+        builtin = hit_builtin_only(masked, disabled_keys=bundle.get("disabled_builtin_keys"))
+        if builtin:
+            return {
+                "hit": builtin["term"],
+                "source": builtin["source"],
+                "simplified": simplified,
+                "masked": masked,
+                "allowed_hits": allowed_hits,
+            }
+        return {
+            "hit": None,
+            "source": None,
+            "simplified": simplified,
+            "masked": masked,
+            "allowed_hits": allowed_hits,
+        }
+    m = BAD_RE.search(simplified)
+    return {
+        "hit": m.group(0) if m else None,
+        "source": "builtin_blocked" if m else None,
+        "simplified": simplified,
+        "masked": simplified,
+        "allowed_hits": [],
+    }
+
+
 def hit(text):
     """返回命中的违禁词，无命中返回 None。"""
-    m = BAD_RE.search(_to_simplified(text or ""))
-    return m.group(0) if m else None
+    return check_text(text)["hit"]
 
 
 def review_hits(text):

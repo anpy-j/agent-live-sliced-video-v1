@@ -429,11 +429,14 @@ class Store:
         job = self.get_job(job_id)
         version = (job or {}).get("pipeline_version", "v1")
         positions = {s["stage_id"]: s["position"] for s in (job or {}).get("stages", [])}
-        allowed = {"filter", "judge", "order", "render"}
-        if version == "v2":
-            allowed |= {"review", "asr"}
-        if version == "v1":
-            allowed |= PLUGIN_IDS.intersection(positions)
+        if version == "clean_cut":
+            allowed = {"filter", "render"}
+        else:
+            allowed = {"filter", "judge", "order", "render"}
+            if version == "v2":
+                allowed |= {"review", "asr"}
+            if version == "v1":
+                allowed |= PLUGIN_IDS.intersection(positions)
         if stage_id not in allowed:
             raise ValueError(f"不支持单节点重跑：{stage_id}")
         position = positions[stage_id]

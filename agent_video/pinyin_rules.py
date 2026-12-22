@@ -181,13 +181,15 @@ def match_text(text, snapshot):
     return {"pinyin": " ".join(tokens), "hits": hits}
 
 
-def apply_rules(rows, snapshot):
+def apply_rules(rows, snapshot, text_transform=None):
     for row in rows:
         row.pop("pinyin_hits", None)
     if not any(r["enabled"] for r in snapshot["rules"]):
         return rows
     for row in rows:
-        result = match_text(str(row.get("text") or ""), snapshot)
+        raw_text = str(row.get("text") or "")
+        check_text = text_transform(raw_text) if text_transform is not None else raw_text
+        result = match_text(check_text, snapshot)
         if result["hits"]:
             row["pinyin_hits"] = result["hits"]
             if row.get("usable", True):
