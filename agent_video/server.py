@@ -51,10 +51,12 @@ class Application:
         self.asset_root = Path(os.environ.get("LIVECUT_ASSET_ROOT", str(self.resource_root))).resolve()
         self.web_root = self.asset_root / "web"
         from .pinyin_rules import install_bundled_rules
+        from . import vocab_rules
         bundled_rules = self.asset_root / "defaults" / "pinyin_rules.json"
         if not bundled_rules.is_file():
             bundled_rules = self.asset_root / "data" / "pinyin_rules.json"
         install_bundled_rules(bundled_rules, self.data_dir / "pinyin_rules.json")
+        vocab_rules.ensure_initialized(self.data_dir / "vocab_rules.json")
         self.store = Store(self.data_dir / "agent.db")
         self.ai_access = AIAccess(self.store, self.root, vault=vault)
         self.runner = JobRunner(self.store, self.root, vault=self.ai_access.vault)
@@ -306,9 +308,16 @@ class Application:
         if export_dir:
             self.store.set_setting("export_dir", export_dir)
         product_name = str(payload.get("product_name") or "").strip()[:60] or None
-        export_mode = str(payload.get("export_mode") or "merge").strip().lower()
-        if export_mode not in {"merge", "segments"}:
-            raise ValueError("输出形态必须是 合并版(merge) 或 分段版(segments)")
+        from .pipeline_versions import normalize_version
+        version = normalize_version(payload.get("pipeline_version"))
+        if version == "clean_cut":
+            export_mode = "merge"
+            if target_min is None and target_max is None and not target_seconds_str:
+                target_seconds = ""
+        else:
+            export_mode = str(payload.get("export_mode") or "merge").strip().lower()
+            if export_mode not in {"merge", "segments"}:
+                raise ValueError("输出形态必须是 合并版(merge) 或 分段版(segments)")
         source_workspace = self._source_workspace(source)
         placeholder = source_workspace / "edits" / "pending"
         job_id = self.store.create_job(title=title, source_path=str(source),
@@ -317,7 +326,7 @@ class Application:
                                        export_dir=export_dir,
                                        product_name=product_name,
                                        export_mode=export_mode,
-                                       pipeline_version=payload.get("pipeline_version", "v1"))
+                                       pipeline_version=version)
         edit_name = f"{job_id}-{self._path_slug(title, 48)}"
         workspace = source_workspace / "edits" / edit_name
         workspace.mkdir(parents=True, exist_ok=True)
@@ -379,9 +388,15 @@ class Application:
             self.store.set_setting("export_dir", export_dir)
         product_name = (None if job_type == "remix" else
                         (str(payload.get("product_name") or "").strip()[:60] or None))
-        export_mode = str(payload.get("export_mode") or "merge").strip().lower()
-        if export_mode not in {"merge", "segments"}:
-            raise ValueError("输出形态必须是 合并版(merge) 或 分段版(segments)")
+        from .pipeline_versions import normalize_version
+        version = normalize_version(payload.get("pipeline_version"))
+        if version == "clean_cut":
+            export_mode = "merge"
+            target_seconds = ""
+        else:
+            export_mode = str(payload.get("export_mode") or "merge").strip().lower()
+            if export_mode not in {"merge", "segments"}:
+                raise ValueError("输出形态必须是 合并版(merge) 或 分段版(segments)")
         dedupe_strength = str(payload.get("dedupe_strength") or "standard").strip().lower()
         if job_type == "remix" and dedupe_strength not in {"lenient", "standard", "strict"}:
             raise ValueError("去重强度必须是 宽松、标准 或 严格")
@@ -409,7 +424,7 @@ class Application:
                                        export_dir=export_dir,
                                        product_name=product_name,
                                        export_mode=export_mode,
-                                       pipeline_version=payload.get("pipeline_version", "v1"))
+                                       pipeline_version=version)
         edit_name = f"{job_id}-{self._path_slug(title, 48)}"
         workspace = root / "edits" / edit_name
         workspace.mkdir(parents=True, exist_ok=True)
@@ -514,7 +529,7 @@ class Application:
         return {
             "drafts": drafts,
             "folders": library["folders"],
-            "pipeline_versions": ["v1", "v2", "v3"],
+            "pipeline_versions": ["v1", "v2", "v3", "clean_cut"],
             "default_pipeline_version": "v1",
             "defaults": {
                 "target_min": 120,
@@ -638,16 +653,66 @@ class Application:
         job = self.store.get_job(job_id)
         if not job:
             raise KeyError("任务不存在")
+        version = str(job.get("pipeline_version") or "v1")
         workspace = Path(str(job.get("workspace") or ""))
         timeline = self._read_workspace_json(workspace / "timeline.json")
-        if job.get("pipeline_version") == "v2":
+        if version == "v2":
             timeline = self._read_workspace_json(workspace / "v2" / "clauses.judged.json") or timeline
         filtered = self._read_workspace_json(workspace / "clauses.filtered.json")
         timeline_clauses = timeline.get("clauses") or []
         filtered_clauses = filtered.get("clauses") or []
-        judged_path = workspace / ("v2/clauses.judged.json" if job.get("pipeline_version") == "v2" else "clauses.judged.json")
+
+        if version == "clean_cut":
+            coalesced = self._read_workspace_json(workspace / "coalesced.json")
+            rescued_set = set(coalesced.get("rescued_ids") or [])
+            order_map: dict[Any, int] = {}
+            for block in coalesced.get("blocks") or []:
+                for cid in block.get("clause_ids") or []:
+                    order_map[cid] = block.get("id")
+            s2_map = {c.get("id"): c for c in filtered_clauses if isinstance(c, dict)}
+            final_map = {c.get("id"): c for c in timeline_clauses if isinstance(c, dict)}
+            clauses = []
+            for source in filtered_clauses or timeline_clauses:
+                if not isinstance(source, dict):
+                    continue
+                cid = source.get("id")
+                s2 = s2_map.get(cid, source)
+                final = final_map.get(cid, source)
+                rescued = cid in rescued_set or bool(final.get("rescued"))
+                passed = bool(s2.get("usable", False)) or rescued
+                order = order_map.get(cid, final.get("order")) if passed else None
+                clauses.append({
+                    "id": cid, "start": round(float(source.get("start") or 0), 3),
+                    "end": round(float(source.get("end") or 0), 3), "text": str(source.get("text") or ""),
+                    "s2_usable": passed, "s2_reason": str(s2.get("reason") or "") if not passed else "",
+                    "rescued": rescued,
+                    "s3_judged": False, "usable": True if passed else False,
+                    "reason": "夹心回捞" if rescued else "",
+                    "s4_selected": None,
+                    "order": order, "category": "",
+                    "duplicate_of": None,
+                })
+            clauses.sort(key=lambda c: (c["start"], c["id"] if isinstance(c["id"], int) else 0))
+            return {
+                "job_id": job_id, "job_type": str(job.get("job_type") or "direct"),
+                "pipeline_version": "clean_cut", "ready": bool(clauses),
+                "counts": {
+                    "total": len(clauses),
+                    "s2_passed": sum(c["s2_usable"] for c in clauses),
+                    "s2_rejected": sum(not c["s2_usable"] for c in clauses),
+                    "rescued": sum(bool(c.get("rescued")) for c in clauses),
+                    "usable": sum(c["s2_usable"] for c in clauses),
+                    "rejected_by_s3": 0,
+                    "s3_pending": 0,
+                    "s4_selected": 0,
+                    "s4_rejected": 0,
+                },
+                "clauses": clauses,
+            }
+
+        judged_path = workspace / ("v2/clauses.judged.json" if version == "v2" else "clauses.judged.json")
         judged = self._read_workspace_json(judged_path)
-        partial_path = workspace / ("v2/judge.progress.json" if job.get("pipeline_version") == "v2" else "judge.progress.json")
+        partial_path = workspace / ("v2/judge.progress.json" if version == "v2" else "judge.progress.json")
         partial = self._read_workspace_json(partial_path)
         decisions = {c.get("id"): c for c in judged.get("clauses", []) if isinstance(c, dict)}
         # A new running snapshot supersedes historical results during a rerun.
@@ -657,9 +722,9 @@ class Application:
             decisions = {c.get("id"): c for c in partial.get("decisions", []) if isinstance(c, dict)}
         stages = {stage["stage_id"]: stage for stage in job.get("stages", [])}
         judge_done = stages.get("judge", {}).get("status") == "succeeded"
-        order_data = self._read_workspace_json(workspace / ("v2/order.json" if job.get("pipeline_version") == "v2" else "order.json"))
+        order_data = self._read_workspace_json(workspace / ("v2/order.json" if version == "v2" else "order.json"))
         positions = {}
-        if job.get("pipeline_version") == "v2" and order_data:
+        if version == "v2" and order_data:
             candidates = self._read_workspace_json(workspace / "v2/candidates.json")
             blocks = {block["id"]: block for block in candidates.get("blocks", [])}
             for index, bid in enumerate(order_data.get("plan", {}).get("selected", [])):
@@ -683,8 +748,8 @@ class Application:
                     legacy_ordered):
                 decision = final
             verdict = bool(decision.get("usable")) if passed and decision is not None else None
-            order = positions.get(cid) if job.get("pipeline_version") == "v2" else final.get("order")
-            s4_ready = (bool(order_data) and (job.get("pipeline_version") == "v2" or bool(timeline_clauses))) or legacy_ordered
+            order = positions.get(cid) if version == "v2" else final.get("order")
+            s4_ready = (bool(order_data) and (version == "v2" or bool(timeline_clauses))) or legacy_ordered
             clauses.append({
                 "id": cid, "start": round(float(source.get("start") or 0), 3),
                 "end": round(float(source.get("end") or 0), 3), "text": str(source.get("text") or ""),
@@ -697,7 +762,8 @@ class Application:
             })
         clauses.sort(key=lambda c: (c["start"], c["id"] if isinstance(c["id"], int) else 0))
         return {
-            "job_id": job_id, "job_type": str(job.get("job_type") or "direct"), "ready": bool(clauses),
+            "job_id": job_id, "job_type": str(job.get("job_type") or "direct"),
+            "pipeline_version": version, "ready": bool(clauses),
             "counts": {"total": len(clauses),
                        "s2_passed": sum(c["s2_usable"] for c in clauses),
                        "s2_rejected": sum(not c["s2_usable"] for c in clauses),
@@ -1316,6 +1382,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response({"ok": True, "version": "0.1.0"})
             if path == "/api/dashboard":
                 return self.json_response(self.app.store.dashboard())
+            if path == "/api/rules/vocab":
+                from . import vocab_rules
+                return self.json_response(vocab_rules.vocab_payload(self.app.data_dir / "vocab_rules.json"))
             if path == "/api/rules/pipeline":
                 from .rule_pipeline import load_settings
                 return self.json_response(load_settings(self.app.data_dir / "rule_pipeline.json"))
@@ -1429,6 +1498,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response({"error": "桌面会话验证失败"}, 403)
             path = self.path.partition("?")[0]
             payload = self.read_json()
+            if path == "/api/rules/vocab/block":
+                from . import vocab_rules
+                terms = payload.get("terms") if "terms" in payload else (payload.get("term") or payload.get("text"))
+                return self.json_response(vocab_rules.add_blocked_terms(terms, self.app.data_dir / "vocab_rules.json"))
+            if path == "/api/rules/vocab/allow":
+                from . import vocab_rules
+                terms = payload.get("terms") if "terms" in payload else (payload.get("term") or payload.get("text"))
+                return self.json_response(vocab_rules.add_allowed_terms(terms, self.app.data_dir / "vocab_rules.json"))
+            if path == "/api/rules/vocab/builtin/toggle":
+                from . import vocab_rules
+                return self.json_response(
+                    vocab_rules.toggle_builtin_blocked(
+                        str(payload.get("term") or ""),
+                        enabled=payload.get("enabled") if "enabled" in payload else None,
+                        path=self.app.data_dir / "vocab_rules.json",
+                    )
+                )
+            if path == "/api/rules/vocab/test":
+                from . import vocab_rules
+                return self.json_response(
+                    vocab_rules.test_text_against_s2(
+                        str(payload.get("text") or ""),
+                        vocab_path=self.app.data_dir / "vocab_rules.json",
+                        pinyin_path=self.app.data_dir / "pinyin_rules.json",
+                    )
+                )
             if path == "/api/rules/breath/test":
                 return self.json_response(self.app.breath_trials.start(payload))
             if path == "/api/rules/filler/test":
@@ -1579,7 +1674,31 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.desktop_authorized():
                 return self.json_response({"error": "桌面会话验证失败"}, 403)
-            path = self.path.partition("?")[0]
+            path, _, query = self.path.partition("?")
+            if path == "/api/rules/vocab/block" or path.startswith("/api/rules/vocab/block/"):
+                from . import vocab_rules
+                args = urllib.parse.parse_qs(query)
+                terms: Any = None
+                if path.startswith("/api/rules/vocab/block/"):
+                    terms = urllib.parse.unquote(path[len("/api/rules/vocab/block/"):])
+                elif args.get("term"):
+                    terms = args["term"]
+                else:
+                    body = self.read_json()
+                    terms = body.get("terms") if "terms" in body else (body.get("term") or body.get("text"))
+                return self.json_response(vocab_rules.remove_blocked_terms(terms, self.app.data_dir / "vocab_rules.json"))
+            if path == "/api/rules/vocab/allow" or path.startswith("/api/rules/vocab/allow/"):
+                from . import vocab_rules
+                args = urllib.parse.parse_qs(query)
+                terms = None
+                if path.startswith("/api/rules/vocab/allow/"):
+                    terms = urllib.parse.unquote(path[len("/api/rules/vocab/allow/"):])
+                elif args.get("term"):
+                    terms = args["term"]
+                else:
+                    body = self.read_json()
+                    terms = body.get("terms") if "terms" in body else (body.get("term") or body.get("text"))
+                return self.json_response(vocab_rules.remove_allowed_terms(terms, self.app.data_dir / "vocab_rules.json"))
             if path.startswith("/api/rules/filler/"):
                 from .filler_rules import delete_rule
                 return self.json_response(delete_rule(self.app.data_dir / "filler_rules.json", path.rsplit("/", 1)[1]))

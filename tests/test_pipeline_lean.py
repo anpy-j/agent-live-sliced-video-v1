@@ -579,5 +579,161 @@ class JudgeConcurrencyTest(unittest.TestCase):
             self.assertEqual(_judge_concurrency(os.environ["PIPELINE_JUDGE_CONCURRENCY"]), 4)
 
 
+class S2RulesUpdateTest(unittest.TestCase):
+    """S2 P0 + P1 规则更新回归测试（覆盖 V1 与 V3 过滤器）。"""
+
+    def setUp(self):
+        from agent_video.pipeline_v3 import badvocab as v3_badvocab
+        from agent_video.pipeline_v3.filter import activate_account_vocab as activate_v3
+        self._v3_badvocab = v3_badvocab
+        activate_account_vocab()
+        activate_v3()
+
+    def tearDown(self):
+        badvocab.set_profile({}, None)
+        self._v3_badvocab.set_profile({}, None)
+
+    @staticmethod
+    def _clause(cid, text, start=0.0, end=2.0):
+        return {"id": cid, "text": text, "start": start, "end": end,
+                "usable": None, "reason": "", "order": None, "split_from": None}
+
+    def _both_filters(self):
+        from agent_video.pipeline_v3.filter import filter_clauses as filter_v3
+        return (filter_clauses, filter_v3)
+
+    def test_explicit_allow_cases(self):
+        allowed = [
+            "万元级别",
+            "可能是万元级别的大衣",
+            "穿进专柜毫无压力",
+            "带进专柜毫无压力",
+            "里面的整个里程做的是百分百醋酸的",
+            "大衣的面料是一块意大利直飞过来的羊毛跟醋酸",
+            "所以你的整个肚子会被这一块勒进来",
+            "那个底边我做的老费劲了",
+            "你十年之后拿出来这款还是最好的",
+            "大衣是oversize的",
+            "78%到22%配比",
+            "这件随便丢洗衣机洗不用担心挂一个洗衣袋",
+            "小香风的设计很高级",
+            "小香風外套很好看",
+            "我上一件是羽绒的小香外套",
+            "这是今年很火的小香款",
+            "面料的話是30%的小香的羊毛料",
+            "人生不过三万天真的",
+        ]
+        for fn in self._both_filters():
+            for idx, text in enumerate(allowed):
+                rows = fn([self._clause(idx, text)])
+                self.assertTrue(rows[0]["usable"], f"{fn.__module__} falsely rejected: {text} ({rows[0]['reason']})")
+                self.assertEqual(rows[0]["reason"], "", text)
+
+    def test_explicit_block_cases(self):
+        from agent_video.engine.scripts import textnorm
+        blocked = [
+            # 繁体
+            ("正碼正拍一點不夾腳", {"hard_vocab", "pinyin_rule"}),
+            ("這價格不好嗎", {"hard_vocab"}),
+            ("給大家統計一下尺碼", {"hard_vocab"}),
+            ("為了掛35天預售", {"stage_chatter"}),
+            ("外套直接加單", {"hard_vocab"}),
+            ("褲子什麼時候發貨", {"hard_vocab"}),
+            # 口语报价
+            ("300多块钱非常划算", {"hard_vocab"}),
+            ("花五万块钱买的", {"hard_vocab"}),
+            ("三万九的这件大衣", {"hard_vocab"}),
+            ("妹都不信人家卖1500的", {"hard_vocab"}),
+            ("零点零一块钱买到的", {"hard_vocab"}),
+            ("零点零一元的福利", {"hard_vocab"}),
+            ("看起来像四位数的质感", {"hard_vocab"}),
+            ("专卖店都是大几百起步", {"hard_vocab"}),
+            ("看起来像大几千的", {"hard_vocab"}),
+            # 仿品/尺码/品牌
+            ("1比1还原的细节", {"hard_vocab"}),
+            ("一比一去给大家做的", {"hard_vocab"}),
+            ("1:1打版的廓形", {"hard_vocab"}),
+            ("所有的鞋全部圆满开发", {"hard_vocab"}),
+            ("按照圆满细节做的", {"hard_vocab"}),
+            ("卡码拍大一点就行", {"hard_vocab"}),
+            ("瘦一点可以拍小", {"hard_vocab"}),
+            ("买大一码完全可以", {"hard_vocab"}),
+            ("建议买小一码", {"hard_vocab"}),
+            ("粉色现在只有最大码了", {"hard_vocab"}),
+            ("98斤买最小码", {"hard_vocab"}),
+            ("你们的大货放心拍", {"hard_vocab"}),
+            ("七号是可以直接拍的", {"hard_vocab"}),
+            ("这件完全可以闭眼拍", {"hard_vocab"}),
+            ("拉夫劳伦同风格系列", {"hard_vocab"}),
+            ("一件叫巴尔曼的毛衣", {"hard_vocab"}),
+            ("这个好像麦坤那个款", {"hard_vocab"}),
+            ("它是分敌的经典款", {"hard_vocab"}),
+            ("哥弟同款面料", {"hard_vocab"}),
+            ("各地同厂出来的货", {"hard_vocab"}),
+            # 拼音同音
+            ("卡马了裙子往大选", {"pinyin_rule"}),
+            ("这双鞋正马选购", {"pinyin_rule"}),
+            # 连词开头场控/病句（不被 context_dependent_start / incomplete_sentence 短路）
+            ("然后不卖预售", {"stage_chatter"}),
+            ("但是今天给大家挂一个链接", {"hard_vocab", "stage_chatter"}),
+            ("然后挂一个小黄车因为", {"hard_vocab", "stage_chatter"}),
+            ("的羊毛手手因为", {"malformed_speech"}),
+        ]
+        # 强制验证无 zhconv 兜底路径同样命中
+        with patch.object(textnorm, "_zhconv_convert", None):
+            for fn in self._both_filters():
+                for idx, (text, expected_reasons) in enumerate(blocked):
+                    rows = fn([self._clause(idx, text)])
+                    self.assertFalse(rows[0]["usable"], f"{fn.__module__} missed: {text}")
+                    self.assertIn(rows[0]["reason"], expected_reasons, f"{text}: got {rows[0]['reason']}")
+
+    def test_non_chinese_rescues_specs_but_blocks_brands_and_codes(self):
+        for fn in self._both_filters():
+            kept = fn([
+                self._clause(0, "大衣是oversize的"),
+                self._clause(1, "Oversize的感觉"),
+                self._clause(2, "78%到22%配比"),
+                self._clause(3, "衣长65cm"),
+                self._clause(4, "重280g"),
+                self._clause(5, "14.8微米羊毛"),
+                self._clause(6, "充绒量150克"),
+            ])
+            for row in kept:
+                self.assertTrue(row["usable"], f"expected usable: {row['text']} ({row['reason']})")
+
+            rejected = fn([
+                self._clause(10, "MaxMara"),
+                self._clause(11, "12345678"),
+                self._clause(12, "款号20260101"),
+                self._clause(13, "oversize"),
+                self._clause(14, "100%"),
+                self._clause(15, "65cm"),
+            ])
+            for row in rejected:
+                self.assertFalse(row["usable"], f"expected rejected: {row['text']}")
+                self.assertEqual(row["reason"], "non_chinese", row["text"])
+
+    def test_dedup_protects_colors_and_normalizes_height(self):
+        for fn in self._both_filters():
+            # 颜色词保护：穿黑色 vs 穿卡色 不得误删
+            color_rows = fn([
+                self._clause(0, "这件外套穿黑色特别显瘦"),
+                self._clause(1, "这件外套穿卡色特别显瘦"),
+            ])
+            self.assertTrue(color_rows[0]["usable"])
+            self.assertTrue(color_rows[1]["usable"])
+
+            # 1米5 -> 1.5 归一：相同身高应去重，不同身高保留
+            height_rows = fn([
+                self._clause(0, "我身高1米5穿这个长度刚好"),
+                self._clause(1, "我身高1.5穿这个长度刚好"),
+                self._clause(2, "我身高1米6穿这个长度刚好"),
+            ])
+            self.assertTrue(height_rows[0]["usable"])
+            self.assertFalse(height_rows[1]["usable"])
+            self.assertEqual(height_rows[1]["reason"], "duplicate")
+            self.assertTrue(height_rows[2]["usable"])
+
+
 if __name__ == "__main__":
     unittest.main()

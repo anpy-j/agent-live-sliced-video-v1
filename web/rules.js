@@ -3,7 +3,7 @@ window.renderRules = async function () {
   setCrumb('规则管理');
   const [snapshot, jobData] = await Promise.all([api('/api/rules/pinyin'), api('/api/rules/pinyin/jobs')]);
   if (location.hash !== '#/rules') return;
-  app.innerHTML = `<div class="page-head"><div><h1>规则管理</h1><p>V1 流程开关独立控制 · 关闭后仍可试匹配</p></div></div>
+  app.innerHTML = `<div class="page-head"><div><h1>规则管理</h1><p>V1 流程开关独立控制 · 关闭后仍可试匹配</p></div><a class="vocab-sanctum-entry" href="#/settings/vocab" title="打开词表结界：实时管理 S2 禁用词、放行词与灵镜试测">✦ 词表结界 · 禁用/放行词</a></div>
     <div class="rules-tabs" role="tablist" aria-label="规则类型">
       <button class="button primary" id="pinyinTab" role="tab" aria-selected="true" aria-controls="pinyinPanel" tabindex="0">拼音限制</button>
       <button class="button ghost" id="repetitionTab" role="tab" aria-selected="false" aria-controls="repetitionPanel" tabindex="-1">重复限制</button>

@@ -28,6 +28,11 @@ import json
 import os
 import re
 
+try:
+    from .textnorm import to_simplified as _to_simplified
+except ImportError:
+    from textnorm import to_simplified as _to_simplified
+
 HARD_PLAIN = [
     # 链接及引流
     "上链接", "放链接", "开链接", "挂链接", "一号链接", "链接上车", "小黄车",
@@ -62,8 +67,8 @@ HARD_REGEX = [
     r"\d+\s*单",          # 300单 / 上100单
     r"[一二三四五六七八九十百千]+\s*单",
     r"\d{1,3}(?:,\d{3})+",  # 逗号千分位数字几乎都是报价，例如 5,980专柜售价
-    # 「小香」只在品牌语境命中；「小香风」是风格词，放行。
-    r"小香(?!风)",
+    # 「小香」只在品牌语境命中；「小香风/小香外套/小香款/小香的羊毛」放行。
+    r"小香(?![风風]|外套|款|的羊毛)",
 ]
 REVIEW_REGEX = [r"多少\s*钱", r"多钱", r"几\s*折"]
 
@@ -162,6 +167,8 @@ HARD_RES: list = []
 REVIEW_RES: list = []
 BAD_RE: re.Pattern = re.compile(r"(?!x)x")
 REVIEW_RE: re.Pattern = re.compile(r"(?!x)x")
+_PROFILE_GEN: int = 0
+_BUILTIN_RE_CACHE: dict[tuple[int, frozenset[str]], tuple[re.Pattern | None, re.Pattern | None]] = {}
 
 
 def _hard_plain_pattern(term):
@@ -175,7 +182,7 @@ def _hard_plain_pattern(term):
 def _apply(profile, source=None):
     """用一份已确定的配置重建全局词表与正则。"""
     global PROFILE, PROFILE_SOURCE, HARD, REVIEW, HARD_RES, REVIEW_RES, BAD_RE, REVIEW_RE
-    global SECONDARY_PRODUCTS, SECONDARY_ATTRIBUTES
+    global SECONDARY_PRODUCTS, SECONDARY_ATTRIBUTES, _PROFILE_GEN
     PROFILE = profile if isinstance(profile, dict) else {}
     PROFILE_SOURCE = source
     HARD, REVIEW, HARD_RES, REVIEW_RES = _build(PROFILE)
@@ -186,6 +193,8 @@ def _apply(profile, source=None):
                                  + [f"(?:{p})" for p in HARD_RES]), re.I)
     REVIEW_RE = re.compile("|".join([re.escape(p) for p in REVIEW]
                                     + [f"(?:{p})" for p in REVIEW_RES]), re.I)
+    _PROFILE_GEN += 1
+    _BUILTIN_RE_CACHE.clear()
 
 
 def _refresh():
@@ -214,15 +223,103 @@ def set_profile(profile, source=None):
 _refresh()
 
 
+def _load_dynamic_vocab_rules():
+    try:
+        from agent_video.vocab_rules import load_vocab_rules
+    except Exception:
+        return None
+    try:
+        return load_vocab_rules()
+    except Exception:
+        return None
+
+
+def _effective_builtin_patterns(disabled_keys=None):
+    disabled = frozenset(disabled_keys or ())
+    key = (_PROFILE_GEN, disabled)
+    cached = _BUILTIN_RE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    active_hard = [
+        p for p in HARD
+        if _to_simplified(p).lower() not in disabled and str(p).lower() not in disabled
+    ]
+    active_res = [
+        p for p in HARD_RES
+        if _to_simplified(p).lower() not in disabled and str(p).lower() not in disabled
+    ]
+    plain_re = re.compile("|".join(_hard_plain_pattern(p) for p in active_hard), re.I) if active_hard else None
+    regex_re = re.compile("|".join(f"(?:{p})" for p in active_res), re.I) if active_res else None
+    _BUILTIN_RE_CACHE[key] = (plain_re, regex_re)
+    return plain_re, regex_re
+
+
+def hit_builtin_only(masked_text, disabled_keys=None):
+    """在已屏蔽放行词的文本上匹配内置硬禁词与正则（跳过已放开的内置词）。"""
+    if not masked_text:
+        return None
+    plain_re, regex_re = _effective_builtin_patterns(disabled_keys)
+    if plain_re is not None:
+        m = plain_re.search(masked_text)
+        if m:
+            return {"term": m.group(0), "source": "builtin_blocked"}
+    if regex_re is not None:
+        m = regex_re.search(masked_text)
+        if m:
+            return {"term": m.group(0), "source": "builtin_regex"}
+    return None
+
+
+def check_text(text, vocab_rules=None):
+    """执行完整 S2 词表判定：繁转简 -> 放行词优先屏蔽 -> 自定义禁用 -> 内置禁用。"""
+    simplified = _to_simplified(text or "")
+    bundle = vocab_rules if vocab_rules is not None else _load_dynamic_vocab_rules()
+    if bundle is not None:
+        from agent_video.vocab_rules import custom_blocked_hit, mask_allowed
+        masked, allowed_hits = mask_allowed(simplified, rules=bundle)
+        custom_hit = custom_blocked_hit(masked, rules=bundle)
+        if custom_hit:
+            return {
+                "hit": custom_hit,
+                "source": "custom_blocked",
+                "simplified": simplified,
+                "masked": masked,
+                "allowed_hits": allowed_hits,
+            }
+        builtin = hit_builtin_only(masked, disabled_keys=bundle.get("disabled_builtin_keys"))
+        if builtin:
+            return {
+                "hit": builtin["term"],
+                "source": builtin["source"],
+                "simplified": simplified,
+                "masked": masked,
+                "allowed_hits": allowed_hits,
+            }
+        return {
+            "hit": None,
+            "source": None,
+            "simplified": simplified,
+            "masked": masked,
+            "allowed_hits": allowed_hits,
+        }
+    m = BAD_RE.search(simplified)
+    return {
+        "hit": m.group(0) if m else None,
+        "source": "builtin_blocked" if m else None,
+        "simplified": simplified,
+        "masked": simplified,
+        "allowed_hits": [],
+    }
+
+
 def hit(text):
     """返回命中的违禁词，无命中返回 None。"""
-    m = BAD_RE.search(text or "")
-    return m.group(0) if m else None
+    return check_text(text)["hit"]
 
 
 def review_hits(text):
     """返回所有需上下文复核的命中，去重且保留出现顺序。"""
-    return list(dict.fromkeys(m.group(0) for m in REVIEW_RE.finditer(text or "")))
+    return list(dict.fromkeys(m.group(0) for m in REVIEW_RE.finditer(_to_simplified(text or ""))))
 
 
 def summary():

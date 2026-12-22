@@ -11,10 +11,17 @@ V2_STAGES = [
 ]
 
 
+CLEAN_CUT_STAGES = [
+    ("asr", "语音转写与切分", 30),
+    ("filter", "规则粗筛", 65),
+    ("render", "合片渲染与字幕", 100),
+]
+
+
 def normalize_version(value: object = None) -> str:
     version = "v1" if value is None else str(value).strip().lower()
-    if version not in {"v1", "v2", "v3"}:
-        raise ValueError("剪辑版本必须是 V1、V2 或 V3")
+    if version not in {"v1", "v2", "v3", "clean_cut"}:
+        raise ValueError("剪辑版本必须是 V1、V2、V3 或 纯净粗剪(clean_cut)")
     return version
 
 
@@ -22,6 +29,8 @@ def stages_for(version: object, legacy: list) -> list:
     version = normalize_version(version)
     if version == "v2":
         return V2_STAGES
+    if version == "clean_cut":
+        return CLEAN_CUT_STAGES
     if version == "v3":
         return [(sid, "V3 AI 精选编排" if sid == "order" else name, pos) for sid, name, pos in legacy]
     return legacy

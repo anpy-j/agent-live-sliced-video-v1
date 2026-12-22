@@ -44,6 +44,9 @@ function loading(){app.innerHTML='<div class="loading"><div class="spinner"></di
 function setCrumb(text){$('#pageCrumb').textContent=text;$$('[data-nav]').forEach(x=>{const active=location.hash.includes(x.dataset.nav);x.classList.toggle('active',active);if(active)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current')});}
 function jobFlags(job){return {active:['queued','running'].includes(job.status)};}
 function jobStageLabel(job,id,stored=''){
+  if(job?.pipeline_version==='clean_cut'){
+    return ({asr:'语音转写与切分',filter:'规则粗筛',render:'合片渲染与字幕'})[id]||stored||stageLabel(id);
+  }
   if(job?.pipeline_version==='v2'){
     return ({judge:'V2 完整表达整理',order:'V2 成片编排',review:'V2 成片验收'})[id]||stored||stageLabel(id);
   }
@@ -55,12 +58,14 @@ function jobStageLabel(job,id,stored=''){
   return stored||stageLabel(id);
 }
 function jobTypeTag(job){
+  if(job.pipeline_version==='clean_cut')return `<span class="pipeline-version-tag clean-cut-tag">${job.job_type==='timeline'?'剪映草稿 · ':''}纯净粗剪</span>`;
   if(job.pipeline_version==='v2')return '<span class="pipeline-version-tag">V2 剪辑</span>';
   if(job.job_type==='remix')return '<span class="timeline-tag">成片重组</span>';
   const version=['v1','v2','v3'].includes(job.pipeline_version)?job.pipeline_version:'v1';
   return `<span class="timeline-tag">${job.job_type==='timeline'?'剪映草稿 · ':''}${version.toUpperCase()}</span>`;
 }
 function jobAiConfigurationText(job){
+  if(job?.pipeline_version==='clean_cut')return '纯净粗剪 · 零 AI 调用（本地规则直出合片 + SRT 字幕 + TXT 文案）';
   try{
     const config=typeof job.remote_model_json==='string'?JSON.parse(job.remote_model_json):job.remote_model_json;
     if(!config)return 'AI 配置将在首次执行时确定';
@@ -69,6 +74,7 @@ function jobAiConfigurationText(job){
   }catch{return 'AI 配置无法读取，请重试任务更新配置'}
 }
 function jobTargetText(job,prefix='目标'){
+  if(job.pipeline_version==='clean_cut')return ' · 全部有效片段直出';
   if(job.job_type==='remix')return ' · 全部去重后片段';
   return job.target_seconds?` · ${prefix} ${escapeHtml(job.target_seconds)}s`:'';
 }
@@ -147,11 +153,12 @@ function compactQueueRows(jobs,group='none'){
   const groupKey=job=>group==='status'?(labels[job.status]||job.status):group==='date'?(job.created_at&&!Number.isNaN(new Date(job.created_at).getTime())?new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'long',day:'numeric'}).format(new Date(job.created_at)):'日期未知'):'';
   return `<div class="queue-table-wrap"><table class="queue-table"><colgroup><col class="queue-name-col"><col class="queue-status-col"><col class="queue-progress-col"><col class="queue-time-col"><col class="queue-actions-col"></colgroup><thead><tr><th scope="col">任务 <span class="queue-total">${jobs.length}</span></th><th scope="col">状态</th><th scope="col">剪辑进度</th><th scope="col">更新时间</th><th scope="col" class="queue-actions-heading">操作</th></tr></thead><tbody>${jobs.map((j,index)=>{
     const id=escapeHtml(j.id),title=escapeHtml(j.title),percent=Math.round(Math.max(0,Math.min(100,Number(j.progress)||0)));
-    const type=(j.job_type==='timeline'?'剪映草稿':j.job_type==='remix'?'成片重组':'直播素材')+(j.pipeline_version==='v2'?' · V2':'');
+    const versionSuffix=j.pipeline_version==='clean_cut'?' · 纯净粗剪':j.pipeline_version==='v2'?' · V2':j.pipeline_version==='v3'?' · V3':'';
+    const type=(j.job_type==='timeline'?'剪映草稿':j.job_type==='remix'?'成片重组':'直播素材')+versionSuffix;
     const source=String(j.source_path||'').split(/[\\/]/).pop()||'未指定素材';
     const progressText=j.status==='completed'?'成片已生成':j.status==='failed'?'剪辑中断':j.status==='cancelled'?'已停止':j.status==='queued'?'等待开始':j.current_stage?jobStageLabel(j,j.current_stage):'等待处理';
     const key=groupKey(j),heading=key&&(index===0||groupKey(jobs[index-1])!==key)?`<tr class="queue-group-row"><td colspan="5">${escapeHtml(key)}<span>本页 ${jobs.filter(job=>groupKey(job)===key).length} 个任务</span></td></tr>`:'';
-    return `${heading}<tr class="queue-row ${escapeHtml(j.status)}"><td><div class="queue-job"><span class="queue-job-icon">${icons.video}</span><div class="queue-job-text"><button class="queue-title" data-open-job="${id}" title="${title}">${title}</button><div class="queue-job-meta"><span>${type}</span><span class="queue-source" title="${escapeHtml(j.source_path||'')}">${escapeHtml(source)}</span>${j.target_seconds&&j.job_type!=='remix'?`<span class="queue-target">${escapeHtml(j.target_seconds)}s</span>`:''}</div></div></div></td><td>${statusCell(j)}</td><td><div class="queue-progress"><span>${escapeHtml(progressText)}</span>${['running','waiting_input'].includes(j.status)?`<b>${percent}%</b><div class="progress-line" role="progressbar" aria-label="${title}剪辑进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><i style="width:${percent}%"></i></div>`:''}</div></td><td><time class="queue-updated">${formatTime(j.updated_at)}</time></td><td><div class="queue-row-actions"><button class="link-button" data-open-job="${id}">详情</button><button class="queue-more" data-queue-menu="queueActions${index}" aria-label="${title}的更多操作" aria-expanded="false" aria-controls="queueActions${index}"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div><div id="queueActions${index}" class="queue-action-menu" popover="auto" aria-label="${title}的操作">${j.status==='completed'&&j.deliverables?.exists?`<button data-open-folder="${id}">${icons.folder}打开成片文件夹</button>`:''}<button data-restart-job="${id}" data-job-title="${title}"><svg viewBox="0 0 24 24"><path d="M4 5v6h6M4 11a8 8 0 1 1 2 7"/></svg>重置任务</button><button class="text-danger" data-delete-job="${id}" data-job-title="${title}"><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>删除任务</button></div></td></tr>`;
+    return `${heading}<tr class="queue-row ${escapeHtml(j.status)}"><td><div class="queue-job"><span class="queue-job-icon">${icons.video}</span><div class="queue-job-text"><button class="queue-title" data-open-job="${id}" title="${title}">${title}</button><div class="queue-job-meta"><span>${type}</span><span class="queue-source" title="${escapeHtml(j.source_path||'')}">${escapeHtml(source)}</span>${j.target_seconds&&j.job_type!=='remix'&&j.pipeline_version!=='clean_cut'?`<span class="queue-target">${escapeHtml(j.target_seconds)}s</span>`:''}</div></div></div></td><td>${statusCell(j)}</td><td><div class="queue-progress"><span>${escapeHtml(progressText)}</span>${['running','waiting_input'].includes(j.status)?`<b>${percent}%</b><div class="progress-line" role="progressbar" aria-label="${title}剪辑进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><i style="width:${percent}%"></i></div>`:''}</div></td><td><time class="queue-updated">${formatTime(j.updated_at)}</time></td><td><div class="queue-row-actions"><button class="link-button" data-open-job="${id}">详情</button><button class="queue-more" data-queue-menu="queueActions${index}" aria-label="${title}的更多操作" aria-expanded="false" aria-controls="queueActions${index}"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div><div id="queueActions${index}" class="queue-action-menu" popover="auto" aria-label="${title}的操作">${j.status==='completed'&&j.deliverables?.exists?`<button data-open-folder="${id}">${icons.folder}打开成片文件夹</button>`:''}<button data-restart-job="${id}" data-job-title="${title}"><svg viewBox="0 0 24 24"><path d="M4 5v6h6M4 11a8 8 0 1 1 2 7"/></svg>重置任务</button><button class="text-danger" data-delete-job="${id}" data-job-title="${title}"><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>删除任务</button></div></td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
 
@@ -279,7 +286,8 @@ async function renderJianyingDrafts(force=false){
   if(!supported.includes(prefs.pipelineVersion))prefs.pipelineVersion='v1';
   const foldersOf=target=>Array.isArray(target?.folders)?target.folders:[];
   if(prefs.folder&&prefs.folder!=='__none__'&&!foldersOf(data).includes(prefs.folder))prefs.folder='';
-  const picker=`<div class="pipeline-version-picker" role="group" aria-label="本次剪辑版本">${['v1','v2','v3'].map(version=>`<button type="button" data-pipeline-version="${version}" aria-pressed="${prefs.pipelineVersion===version}" ${supported.includes(version)?'':'disabled'}>${version.toUpperCase()}</button>`).join('')}</div>`;
+  const versionLabel=version=>version==='clean_cut'?'纯净粗剪':version.toUpperCase();
+  const picker=`<div class="pipeline-version-picker" role="group" aria-label="本次剪辑版本">${['v1','v2','v3','clean_cut'].map(version=>`<button type="button" data-pipeline-version="${version}" aria-pressed="${prefs.pipelineVersion===version}" ${supported.includes(version)?'':'disabled'}>${versionLabel(version)}</button>`).join('')}</div>`;
   const folderControl=`<button type="button" class="button ghost draft-folder-button" id="draftFolderButton" aria-expanded="false" aria-controls="draftFolderMenu" aria-haspopup="menu" title="按文件夹筛选草稿">${icons.folder}<span id="draftFolderLabel">文件夹</span></button><div id="draftFolderMenu" class="queue-action-menu draft-folder-menu" popover="auto" role="menu" aria-label="按文件夹筛选草稿"></div>`;
   app.innerHTML=`<div class="compact-library-toolbar"><button class="icon-button compact-menu" id="draftMenu" aria-label="打开导航"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button><div class="all-drafts">全部草稿 <span id="draftResultCount" role="status"></span></div><div class="draft-library-actions">${folderControl}${picker}<label class="library-search"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><input id="draftSearch" aria-label="搜索草稿" placeholder="搜索草稿…" value="${escapeHtml(prefs.query)}" type="search"></label><button type="button" class="button ghost draft-refresh" data-refresh-jianying title="重新加载本机剪映草稿"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span>刷新草稿</span></button></div></div><div id="draftResults"></div>`;
   const paintFolderMenu=()=>{
@@ -335,7 +343,7 @@ async function renderJianyingDrafts(force=false){
     toast(draft.folder?`已加入文件夹「${draft.folder}」`:'草稿整理已保存');
   };
   $('#draftSearch').addEventListener('input',e=>{prefs.query=e.target.value;draw()});
-  const descriptions={v1:"原有流程，保留句单元和时长约束",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标"};
+  const descriptions={v1:"原有流程，保留句单元和时长约束",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标",clean_cut:"纯净粗剪：零 AI 去杂，复用 S1/S2 规则直出合片 + SRT 字幕 + TXT 文案"};
   $$('[data-pipeline-version]').forEach(button=>button.title=supported.includes(button.dataset.pipelineVersion)?descriptions[button.dataset.pipelineVersion]:"后台尚未支持此版本，请重启后台");
   $$('[data-pipeline-version]').forEach(button=>button.addEventListener('click',()=>{
     prefs.pipelineVersion=button.dataset.pipelineVersion;
@@ -423,15 +431,16 @@ function openDraftContextMenu(draft,folders,point,onSaved){
 function nextSuggestedTitle(title){const match=String(title).match(/-(\d+)$/);return match?`${title.slice(0,-match[0].length)}-${Number(match[1])+1}`:`${title}-1`;}
 async function enqueueJianyingDraft(draft,defaults,button){
   const pipelineVersion=state.draftLibrary.pipelineVersion||'v1';
+  const isCleanCut=pipelineVersion==='clean_cut';
   const timeline=draft.recommended_timeline;
   if(!timeline)return;
   button.disabled=true;button.classList.add('is-queuing');button.innerHTML='<span>加入中…</span>';
   try{
-    const job=await api('/api/jobs',{method:'POST',body:JSON.stringify({job_type:'timeline',pipeline_version:pipelineVersion,draft_path:timeline.path,title:draft.suggested_title,draft_name:draft.name,auto_title:true,product_name:'',export_mode:defaults.export_mode||'segments',export_dir:defaults.export_dir||'',target_min:defaults.target_min||120,target_max:defaults.target_max||180})});
+    const job=await api('/api/jobs',{method:'POST',body:JSON.stringify({job_type:'timeline',pipeline_version:pipelineVersion,draft_path:timeline.path,title:draft.suggested_title,draft_name:draft.name,auto_title:true,product_name:'',export_mode:isCleanCut?'merge':(defaults.export_mode||'segments'),export_dir:defaults.export_dir||'',target_min:defaults.target_min||120,target_max:defaults.target_max||180})});
     draft.active_job_count=Number(draft.active_job_count||0)+1;
     draft.suggested_title=nextSuggestedTitle(job.title||draft.suggested_title);
     renderJianyingDrafts();
-    toast(`“${draft.name}”已加入 ${pipelineVersion.toUpperCase()} 剪辑队列`);
+    toast(`“${draft.name}”已加入 ${isCleanCut?'纯净粗剪':pipelineVersion.toUpperCase()} 剪辑队列`);
   }catch(err){button.disabled=false;button.classList.remove('is-queuing');button.innerHTML='<span>开始剪辑</span>';toast(err.message)}
 }
 
@@ -457,7 +466,7 @@ function stageDetailHtml(job){
   if(!stage)return `<div class="empty">${icons.empty}<h3>暂无节点</h3><p>任务尚未初始化流程节点。</p></div>`;
   const events=job.events.filter(e=>e.stage_id===id),artifacts=job.artifacts.filter(a=>a.stage_id===id),isCurrent=job.current_stage===id&&jobFlags(job).active,runtime=job.runtime||{};
   const runState=isCurrent?(runtime.process_active?'本地子进程正在执行':runtime.worker_alive?'工作进程正在处理':'后台服务未运行'):(labels[stage.status]||stage.status);
-  const rerunnable=job.job_type!=='remix'&&['filter','judge','order','render',...(job.pipeline_version==='v1'?['claim_extract','claim_group']:[]),...(job.pipeline_version==='v2'?['review']:[])].includes(id),index=job.stages.indexOf(stage),upstreamReady=index>0&&job.stages[index-1].status==='succeeded';
+  const rerunnable=job.job_type!=='remix'&&(job.pipeline_version==='clean_cut'?['filter','render']:['filter','judge','order','render',...(job.pipeline_version==='v1'?['claim_extract','claim_group']:[]),...(job.pipeline_version==='v2'?['review']:[])]).includes(id),index=job.stages.indexOf(stage),upstreamReady=index>0&&job.stages[index-1].status==='succeeded';
   const canRerun=rerunnable&&upstreamReady&&!jobFlags(job).active;
   const actionLabel=id==='render'?(stage.status==='succeeded'?'重新渲染成片':'渲染成片'):(stage.status==='succeeded'?'重新执行此节点':'执行此节点');
   return `<div class="stage-detail-head"><div><span class="eyebrow">${['claim_extract','claim_group'].includes(id)?'PLUGIN':'NODE '+String(job.stages.slice(0,index+1).filter(x=>!['claim_extract','claim_group'].includes(x.stage_id)).length).padStart(2,'0')}</span><h2>${escapeHtml(jobStageLabel(job,stage.stage_id,stage.name))}</h2><p>${escapeHtml(stage.error||stage.message||(isCurrent?'正在执行，等待本批结果':'等待上游节点完成'))}</p></div><div class="stage-detail-actions"><span class="runtime-state ${isCurrent&&runtime.worker_alive?'live':''}"><i></i>${escapeHtml(runState)}</span>${canRerun?`<button class="button ghost small" data-rerun-stage="${escapeHtml(id)}">${actionLabel}</button>`:''}</div></div>
@@ -494,27 +503,38 @@ function filterClauses(clauses,key){
   if(key==='pending')return clauses.filter(c=>c.s2_usable&&c.usable==null);
   return clauses;
 }
-function clauseRow(c,isRemix=false){
+function clauseRow(c,isRemix=false,isCleanCut=false){
   let badge,tone='pending';
   if(!c.s2_usable){tone='no';badge=`<span class="lb-reason">${isRemix?'字面去重':'S2 剔除'} · ${escapeHtml(reasonText(c.s2_reason))}</span>`;}
+  else if(isCleanCut){tone='changed';badge=`<span class="lb-changed">${c.rescued?'夹心回捞 · 已保留':'S2 放行 · 直出合片'}</span>`;}
   else if(c.usable==null)badge='<span class="lb-pending">S2 放行 · 等待 S3 判定</span>';
   else if(c.usable===false){tone='no';badge=`<span class="lb-reason">${isRemix?'语义去重':'S3 剔除'} · ${escapeHtml(reasonText(c.reason)||'判为不可用')}</span>`;}
   else if(c.s4_selected===false){tone='no';badge='<span class="lb-reason">S3 放行 · S4 未选入成片</span>';}
   else {tone='changed';badge=`<span class="lb-changed">${isRemix?'保留':c.s4_selected?'S4 放行':'S3 放行'}</span>`;}
-  const order=c.order!=null?`<span class="lb-hit">成片第 ${c.order+1} 段</span>`:'';
+  const order=c.order!=null?`<span class="lb-hit">${isCleanCut?`合并区间 #${c.order+1}`:`成片第 ${c.order+1} 段`}</span>`:'';
   const category=isRemix&&c.category?`<span class="lb-hit">${escapeHtml(c.category)}</span>`:'';
   return `<article class="lb-row ${tone}" data-clause-id="${escapeHtml(String(c.id))}"><header><span class="lb-time">${c.start.toFixed(1)}–${c.end.toFixed(1)}s · #${escapeHtml(String(c.id))}</span>${badge}${category}${order}</header><p class="lb-text">${escapeHtml(c.text||'（未识别到口播文字）')}</p></article>`;
 }
 function paintJobClauses(){
   const box=$('#jobClauses'),data=state.clausesData;if(!box||!data)return;
-  const isRemix=data.job_type==='remix',counts=data.counts||{},filter=state.clausesFilter||'s2';
-  const filters=isRemix?clauseFilters.filter(f=>!['s4','s4rej'].includes(f.key)).map(f=>({...f,label:({s2:'字面去重后',s3:'最终保留',s2rej:'字面重复',s3rej:'语义重复'})[f.key]||f.label})):clauseFilters;
-  if(!box.querySelector('.clause-list')){
+  const isRemix=data.job_type==='remix',isCleanCut=data.pipeline_version==='clean_cut',counts=data.counts||{};
+  const modeKey=isCleanCut?'clean_cut':isRemix?'remix':'default';
+  const filters=isCleanCut
+    ? clauseFilters.filter(f=>['s2','s2rej','all'].includes(f.key))
+    : isRemix
+      ? clauseFilters.filter(f=>!['s4','s4rej'].includes(f.key)).map(f=>({...f,label:({s2:'字面去重后',s3:'最终保留',s2rej:'字面重复',s3rej:'语义重复'})[f.key]||f.label}))
+      : clauseFilters;
+  if(!filters.some(f=>f.key===state.clausesFilter))state.clausesFilter='s2';
+  const filter=state.clausesFilter||'s2';
+  if(!box.querySelector('.clause-list')||box.dataset.clauseMode!==modeKey){
+    box.dataset.clauseMode=modeKey;
     box.innerHTML=`<div class="clause-body"><div class="clause-tools" role="group" aria-label="切换放行与剔除列表">${filters.map(f=>`<button type="button" class="tab-button" data-clause-filter="${f.key}">${f.label} <em></em></button>`).join('')}</div><div class="clause-main"><div class="clause-summary" role="status"></div><div class="label-list clause-list"></div></div></div>`;
     $$('[data-clause-filter]',box).forEach(btn=>btn.addEventListener('click',()=>{state.clausesFilter=btn.dataset.clauseFilter;paintJobClauses();$('.clause-list',box).scrollTop=0}));
   }
   filters.forEach(f=>{const btn=$(`[data-clause-filter="${f.key}"]`,box);btn.classList.toggle('active',f.key===filter);btn.setAttribute('aria-pressed',String(f.key===filter));$('em',btn).textContent=counts[f.countKey]??0;});
-  $('.clause-summary',box).textContent=data.ready?`共 ${counts.total} 条 · S3 已判定 ${(counts.usable||0)+(counts.rejected_by_s3||0)} / ${counts.s2_passed||0} 条 · 待判定 ${counts.s3_pending||0} 条`:'等待规则粗筛结果，判定完成后自动显示。';
+  $('.clause-summary',box).textContent=isCleanCut
+    ? (data.ready?`共 ${counts.total} 条 · S2 放行 ${counts.s2_passed||0} 条${counts.rescued?`（含夹心回捞 ${counts.rescued} 条）`:''} · 剔除 ${counts.s2_rejected||0} 条 · 跳过 AI 直出合片`:'等待规则粗筛结果，完成后自动显示。')
+    : (data.ready?`共 ${counts.total} 条 · S3 已判定 ${(counts.usable||0)+(counts.rejected_by_s3||0)} / ${counts.s2_passed||0} 条 · 待判定 ${counts.s3_pending||0} 条`:'等待规则粗筛结果，判定完成后自动显示。');
   const list=$('.clause-list',box),rows=filterClauses(data.clauses||[],filter);
   const existing=new Map($$('[data-clause-id]',list).map(el=>[el.dataset.clauseId,el]));
   const wanted=new Set(rows.map(c=>String(c.id)));
@@ -522,7 +542,7 @@ function paintJobClauses(){
   $('.muted-empty',list)?.remove();
   let cursor=list.firstElementChild;
   rows.forEach(c=>{
-    const html=clauseRow(c,isRemix),id=String(c.id);let el=existing.get(id);
+    const html=clauseRow(c,isRemix,isCleanCut),id=String(c.id);let el=existing.get(id);
     if(!el){const template=document.createElement('template');template.innerHTML=html;el=template.content.firstElementChild;el.dataset.rowKey=html;}
     else if(el.dataset.rowKey!==html){const template=document.createElement('template');template.innerHTML=html;const updated=template.content.firstElementChild;el.className=updated.className;el.innerHTML=updated.innerHTML;el.dataset.rowKey=html;}
     if(el!==cursor)list.insertBefore(el,cursor);cursor=el.nextElementSibling;
@@ -591,8 +611,10 @@ function bindStageRerun(jobId){
   $$('[data-rerun-stage]').forEach(button=>{
     if(button.dataset.rerunBound)return;button.dataset.rerunBound='true';
     button.addEventListener('click',async()=>{
-      const stageId=button.dataset.rerunStage,label=stageLabel(stageId);
-      const impact=['claim_extract','claim_group'].includes(stageId)?'将重跑此插件节点，并自动继续后续节点、S4 编排与渲染。':stageId==='render'?'将复用现有 S3、S4 结果，仅重新渲染成片。':stageId==='filter'?'将重跑 S2，并自动继续 S3、S4、渲染。':stageId==='judge'?'将重跑 S3，并自动继续 S4、渲染。':'将重跑 S4，并自动继续渲染。';
+      const stageId=button.dataset.rerunStage,isCleanCut=state.job?.pipeline_version==='clean_cut',label=jobStageLabel(state.job,stageId)||stageLabel(stageId);
+      const impact=isCleanCut
+        ? (stageId==='render'?'将复用现有 S2 规则粗筛结果，重新合并区间并渲染合片、SRT 字幕与 TXT 文案。':'将复用已有 S1 数据并按最新词表重跑 S2 规则粗筛，然后自动继续合片渲染与字幕生成。')
+        : (['claim_extract','claim_group'].includes(stageId)?'将重跑此插件节点，并自动继续后续节点、S4 编排与渲染。':stageId==='render'?'将复用现有 S3、S4 结果，仅重新渲染成片。':stageId==='filter'?'将重跑 S2，并自动继续 S3、S4、渲染。':stageId==='judge'?'将重跑 S3，并自动继续 S4、渲染。':'将重跑 S4，并自动继续渲染。');
       if(!confirm(`确定从“${label}”开始重跑吗？${impact}会一直执行到出片；历史成片文件不会删除。`))return;
       button.disabled=true;
       try{
@@ -956,6 +978,7 @@ async function openNewJob(){
   if (minInput && !minInput.value) minInput.value = '70';
   if (maxInput && !maxInput.value) maxInput.value = '90';
   syncDurationChips();
+  syncPipelineVersionUi();
   const exportInputs = [
     $('#newJobForm [name="export_dir"]'),
     $('#newJobForm [name="timeline_export_dir"]')
@@ -1013,6 +1036,7 @@ async function route(){
     if(hash==='#/label')return await renderLabel();
     if(hash==='#/skill'){location.replace('#/settings/skill');return;}
     if(hash==='#/mcp'){location.replace('#/settings/mcp');return;}
+    if(hash==='#/vocab'){location.replace('#/settings/vocab');return;}
     if(hash.startsWith('#/settings'))return await renderSettingsPage(hash.split('/')[2]||'ai');
     if(hash.startsWith('#/editor'))return await window.LiveCutEditor.mount(app);
     if(hash==='#/postprocess'){setCrumb('视频后处理');return await window.LiveCutPostprocess.mount(app);}
@@ -1025,6 +1049,33 @@ $$('[data-close-new-job]').forEach(button=>button.addEventListener('click',()=>$
 $('#newJobDialog').addEventListener('cancel',e=>{e.preventDefault();$('#newJobDialog').close()});
 $('#newJobDialog').addEventListener('click',e=>{if(e.target===$('#newJobDialog'))$('#newJobDialog').close()});
 
+function syncPipelineVersionUi(){
+  const mode=$('input[name="job_mode_select"]:checked')?.value||'direct';
+  const directVer=$('#directPipelineVersion')?.value||'v1';
+  const directClean=directVer==='clean_cut';
+  const directExport=$('#newJobForm [name="export_mode"]');
+  if($('#directVersionHint'))$('#directVersionHint').style.display=directClean?'block':'none';
+  if($('#directProductField'))$('#directProductField').style.display=directClean?'none':'grid';
+  if($('#directDurationSection'))$('#directDurationSection').style.display=directClean?'none':'grid';
+  if(directExport){
+    if(directClean)directExport.value='merge';
+    directExport.disabled=directClean;
+  }
+
+  const timelineVer=$('#timelinePipelineVersion')?.value||'v1';
+  const timelineClean=mode==='timeline'&&timelineVer==='clean_cut';
+  const timelineExport=$('#newJobForm [name="timeline_export_mode"]');
+  if($('#timelineVersionHint'))$('#timelineVersionHint').style.display=timelineClean?'block':'none';
+  if(mode==='timeline'){
+    if($('#timelineProductField'))$('#timelineProductField').style.display=timelineClean?'none':'grid';
+    if($('#timelineDurationSection'))$('#timelineDurationSection').style.display=timelineClean?'none':'grid';
+    if(timelineExport){
+      if(timelineClean)timelineExport.value='merge';
+      timelineExport.disabled=timelineClean;
+    }
+  }
+}
+
 function setJobMode(mode){
   const isTimeline = mode === 'timeline';
   const isRemix = mode === 'remix';
@@ -1032,6 +1083,7 @@ function setJobMode(mode){
   const secDirect = $('#sectionDirectMode'), secTimeline = $('#sectionTimelineMode');
   if(secDirect) secDirect.style.display = usesTimeline ? 'none' : 'grid';
   if(secTimeline) secTimeline.style.display = usesTimeline ? 'grid' : 'none';
+  if($('#timelineVersionField'))$('#timelineVersionField').style.display=isRemix?'none':'grid';
   if($('#timelineProductField'))$('#timelineProductField').style.display=isRemix?'none':'grid';
   if($('#timelineExportModeField'))$('#timelineExportModeField').style.display=isRemix?'none':'grid';
   if($('#timelineDurationSection'))$('#timelineDurationSection').style.display=isRemix?'none':'grid';
@@ -1048,11 +1100,14 @@ function setJobMode(mode){
     }
   }
   if($('#timelineTitleHint'))$('#timelineTitleHint').textContent=isRemix?'生成新的 MP4 成片，不修改原集合时间线。':'最终输出为“成片名称.mp4”。';
+  syncPipelineVersionUi();
 }
 $$('input[name="job_mode_select"]').forEach(radio => radio.addEventListener('change', e => {
   setJobMode(e.target.value);
   $('#newJobError').textContent = '';
 }));
+$('#directPipelineVersion')?.addEventListener('change', syncPipelineVersionUi);
+$('#timelinePipelineVersion')?.addEventListener('change', syncPipelineVersionUi);
 
 async function inspectTimeline(path){
   if(!path) return;
@@ -1127,7 +1182,9 @@ async function openNewJobForDraft(draft,defaults={}){
   $('#newJobForm [name="timeline_target_max"]').value=String(defaults.target_max||180);
   $('#newJobForm [name="timeline_export_dir"]').value=defaults.export_dir||'D:\\切片\\袁艺灵\\AI粗筛视频';
   $('#newJobForm [name="timeline_export_mode"]').value=defaults.export_mode||'segments';
+  if($('#timelinePipelineVersion'))$('#timelinePipelineVersion').value=state.draftLibrary.pipelineVersion||'v1';
   syncTimelineDurationChips();
+  syncPipelineVersionUi();
   await loadTimelineChoices(draft.path);
   title.value=draft.suggested_title;
 }
@@ -1222,47 +1279,55 @@ $('#newJobForm').addEventListener('submit',async e=>{
           dedupe_strength:$('#newJobForm [name="remix_dedupe_strength"]')?.value||'standard'
         };
       }else{
+        const pipelineVersion = $('#timelinePipelineVersion')?.value || 'v1';
+        const isCleanCut = pipelineVersion === 'clean_cut';
         const targetMin = parseFloat($('#newJobForm [name="timeline_target_min"]')?.value) || 70;
         const targetMax = parseFloat($('#newJobForm [name="timeline_target_max"]')?.value) || 90;
-        if (targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
-        if (targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
+        if (!isCleanCut && targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
+        if (!isCleanCut && targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
         payload = {
-           job_type: 'timeline',
-           draft_path: draftPath,
-           title: title,
-           draft_name: $('#timelineTitleInput')?.dataset.draftName || '',
-           auto_title: $('#timelineTitleInput')?.dataset.autoTitle === 'true',
-           product_name: $('#newJobForm [name="timeline_product_name"]')?.value || '',
-          export_mode: $('#newJobForm [name="timeline_export_mode"]')?.value || 'merge',
+          job_type: 'timeline',
+          pipeline_version: pipelineVersion,
+          draft_path: draftPath,
+          title: title,
+          draft_name: $('#timelineTitleInput')?.dataset.draftName || '',
+          auto_title: $('#timelineTitleInput')?.dataset.autoTitle === 'true',
+          product_name: isCleanCut ? '' : ($('#newJobForm [name="timeline_product_name"]')?.value || ''),
+          export_mode: isCleanCut ? 'merge' : ($('#newJobForm [name="timeline_export_mode"]')?.value || 'merge'),
           export_dir: $('#newJobForm [name="timeline_export_dir"]')?.value || '',
-          target_min: targetMin,
-          target_max: targetMax,
-          target_seconds: `${targetMin}-${targetMax}`
-         };
-       }
+          target_min: isCleanCut ? undefined : targetMin,
+          target_max: isCleanCut ? undefined : targetMax,
+          target_seconds: isCleanCut ? '' : `${targetMin}-${targetMax}`
+        };
+      }
     } else {
       const f=new FormData(e.target);
       const sourcePath = f.get('source_path')?.trim();
       if(!sourcePath){ error.textContent = '请选择视频或粘贴绝对路径'; submit.disabled=false; submit.textContent='加入队列'; return; }
+      const pipelineVersion = $('#directPipelineVersion')?.value || 'v1';
+      const isCleanCut = pipelineVersion === 'clean_cut';
       const targetMin = parseFloat(f.get('target_min')) || 70;
       const targetMax = parseFloat(f.get('target_max')) || 90;
-      if (targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
-      if (targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
+      if (!isCleanCut && targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
+      if (!isCleanCut && targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
       payload = {
         job_type: 'direct',
+        pipeline_version: pipelineVersion,
         source_path: sourcePath,
         title: f.get('title')||'',
-        product_name: f.get('product_name')||'',
-        export_mode: f.get('export_mode')||'merge',
+        product_name: isCleanCut ? '' : (f.get('product_name')||''),
+        export_mode: isCleanCut ? 'merge' : ($('#newJobForm [name="export_mode"]')?.value || 'merge'),
         export_dir: f.get('export_dir')||'',
-        target_min: targetMin,
-        target_max: targetMax,
-        target_seconds: `${targetMin}-${targetMax}`
+        target_min: isCleanCut ? undefined : targetMin,
+        target_max: isCleanCut ? undefined : targetMax,
+        target_seconds: isCleanCut ? '' : `${targetMin}-${targetMax}`
       };
     }
     const data=await api('/api/jobs',{method:'POST',body:JSON.stringify(payload)});
     $('#newJobDialog').close();
     e.target.reset();
+    if($('#directPipelineVersion')) $('#directPipelineVersion').value = 'v1';
+    if($('#timelinePipelineVersion')) $('#timelinePipelineVersion').value = 'v1';
     $('#newJobForm [name="target_min"]').value = '70';
     $('#newJobForm [name="target_max"]').value = '90';
     $('#newJobForm [name="timeline_target_min"]').value = '70';
@@ -1353,9 +1418,10 @@ async function setupAIConnection(modelOpts) {
 
 async function renderSettingsPage(tab='ai') {
   clearTimeout(state.aiPoll);
-  const tabs={ai:'AI 配置',runtime:'运行环境',skill:'Skill 管理',mcp:'MCP 接入',editor:'剪辑与导出',desktop:'桌面应用'};
+  const tabs={ai:'AI 配置',vocab:'词表结界',runtime:'运行环境',skill:'Skill 管理',mcp:'MCP 接入',editor:'剪辑与导出',desktop:'桌面应用'};
   if(!tabs[tab])tab='ai';
-  if(tab==='skill')await renderSkill();
+  if(tab==='vocab'&&window.renderVocabSanctum)await window.renderVocabSanctum(app);
+  else if(tab==='skill')await renderSkill();
   else if(tab==='mcp')await renderMcp();
   else if(tab==='editor'&&window.LiveCutEditor)await window.LiveCutEditor.settings(app);
   else if(tab==='desktop') {
@@ -1366,7 +1432,7 @@ async function renderSettingsPage(tab='ai') {
   } else {
     await renderSettings(tab);
   }
-  setCrumb('系统设置');
+  setCrumb(tab==='vocab'?'词表结界 · 禁用/放行词':'系统设置');
   const nav=document.createElement('nav');nav.className='settings-tabs';nav.setAttribute('aria-label','系统设置分类');
   nav.innerHTML=Object.entries(tabs).map(([id,label])=>`<a class="tab-button ${tab===id?'active':''}" href="#/settings/${id}" ${tab===id?'aria-current="page"':''}>${label}</a>`).join('');
   const slot=$('#settingsNavSlot');
