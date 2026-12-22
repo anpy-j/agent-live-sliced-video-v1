@@ -13,8 +13,11 @@ from __future__ import annotations
 from agent_video.ai_fallback import response_check
 from agent_video.pinyin_rules import load_rules
 from agent_video import filler_rules, rule_pipeline
-from agent_video import semantic_groups
-from agent_video.pipeline_plugins import configuration as plugin_configuration, PLUGIN_IDS
+from agent_video import order_prune, semantic_groups
+from agent_video.pipeline_plugins import (
+    PLUGIN_IDS, PRUNE_IDS, SEMANTIC_IDS,
+    configuration as plugin_configuration, prune_config, semantic_config,
+)
 
 import argparse
 import copy
@@ -521,7 +524,7 @@ def _clean_s4(candidates, ordered_ids, clauses, workdir, media=None, virtual_tim
     if enabled and media is not None:
         from ..filler_audio import refine_cleanup
         report = refine_cleanup(report, words, media, virtual_timeline)
-    legacy_revision = rule_pipeline._snapshot({k: v for k, v in settings["features"].items() if k != "breath"})["revision"]
+    legacy_revision = rule_pipeline._snapshot({k: v for k, v in settings["features"].items() if k not in ("breath", "order_prune")})["revision"]
     report["integration"] = {**settings["features"]["filler"], "revision": legacy_revision}
     _dump(os.path.join(workdir, "filler-rules.snapshot.json"), report["rules"])
     return report
@@ -733,17 +736,81 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
               f"成片已生成：{manifest['output']}（{manifest['total_seconds']}s）")
         return manifest
 
+    if stage == "order_prune":
+        judged_data = _load_required(os.path.join(workdir, "timeline.json"), "S3 AI 判定数据")
+        clauses = copy.deepcopy(judged_data["clauses"])
+        candidates = order_candidates(clauses)
+        config = plugin_config if plugin_config is not None else plugin_configuration()
+        p_cfg = prune_config(config)
+        if not p_cfg.get("enabled"):
+            raise PipelineError("去水审校插件已关闭，请重新执行 S4")
+        order_path = os.path.join(workdir, "order.json")
+        existing_order = None
+        if os.path.isfile(order_path):
+            try:
+                with open(order_path, encoding="utf-8") as handle:
+                    existing_order = json.load(handle)
+            except (OSError, ValueError):
+                existing_order = None
+        s4_orig = order_prune.load_s4_original(workdir)
+        if s4_orig is None:
+            if not isinstance(existing_order, dict) or not isinstance(existing_order.get("ordered_ids"), list):
+                raise PipelineError("S4 排序结果不存在，请先执行 S4 排序编排")
+            s4_orig = {
+                "main_product": existing_order.get("main_product") or product_name or "",
+                "sections": existing_order.get("sections") or [],
+                "ordered_ids": existing_order["ordered_ids"],
+                "total_seconds": existing_order.get("total_seconds") or 0.0,
+            }
+            order_prune.save_s4_original(workdir, s4_orig)
+        by_id = {c["id"]: c for c in candidates}
+        s4_ids = s4_orig.get("ordered_ids") or []
+        if not s4_ids or any(type(cid) is not int or cid not in by_id for cid in s4_ids):
+            raise PipelineError("S4 原始排序结果与上游候选不一致，请重新执行 S4 排序编排")
+        main_product = product_name or str(s4_orig.get("main_product") or "主商品")
+        pruned = order_prune.prune(
+            candidates, s4_ids, s4_orig.get("sections") or [], main_product,
+            workdir, model, ai_timeout, ai_call,
+            lambda sid, status, message: _emit(on_stage, sid, status, message), p_cfg,
+        )
+        ordered_ids = pruned["kept_ids"]
+        sections = pruned["kept_sections"]
+        position = {cid: index for index, cid in enumerate(ordered_ids)}
+        member_candidate = {member: candidate["id"]
+                            for candidate in candidates for member in candidate["members"]}
+        for clause in clauses:
+            clause["order"] = position.get(member_candidate.get(clause["id"]))
+        timeline = {"source": media, "duration": float(judged_data.get("duration") or 0.0),
+                    "clauses": clauses}
+        _dump(os.path.join(workdir, "timeline.json"), timeline)
+        cleanup = _clean_s4(candidates, ordered_ids, clauses, workdir, media, virtual_timeline)
+        breath = _calibrate_breath(cleanup["cleaned_candidates"], media, virtual_timeline, workdir)
+        total_seconds = breath["total_seconds"] if breath else cleanup["total_seconds"]
+        result = {
+            "filler_cleanup": cleanup, "stage": stage, "main_product": main_product,
+            "sections": sections, "ordered_ids": ordered_ids,
+            "total_seconds": round(total_seconds, 3), "order_prune": pruned,
+        }
+        if isinstance(existing_order, dict) and existing_order.get("semantic_groups") is not None:
+            result["semantic_groups"] = existing_order["semantic_groups"]
+        if breath is not None:
+            result["breath_detection"] = breath
+        _dump(order_path, result)
+        return result
+
     judged_data = _load_required(os.path.join(workdir, "timeline.json"), "S3 AI 判定数据")
     clauses = copy.deepcopy(judged_data["clauses"])
     usable = [clause for clause in clauses if clause.get("usable")]
     candidates = order_candidates(clauses)
     config = plugin_config if plugin_config is not None else plugin_configuration()
-    if stage in PLUGIN_IDS and not config.get("enabled"):
+    sem_cfg = semantic_config(config)
+    p_cfg = prune_config(config)
+    if stage in SEMANTIC_IDS and not sem_cfg.get("enabled"):
         raise PipelineError("语义归组插件已关闭，请重新执行 S4")
     grouping = semantic_groups.prepare(candidates, workdir, model, ai_timeout, ai_call,
-        lambda sid, status, message: _emit(on_stage, sid, status, message), config,
-        product_name, stop_after=stage if stage in PLUGIN_IDS else None)
-    if stage in PLUGIN_IDS:
+        lambda sid, status, message: _emit(on_stage, sid, status, message), sem_cfg,
+        product_name, stop_after=stage if stage in SEMANTIC_IDS else None)
+    if stage in SEMANTIC_IDS:
         return {"stage": stage, **grouping}
     available = sum(_duration(candidate) for candidate in candidates)
     if available < target_seconds[0] - target_tolerance:
@@ -759,6 +826,11 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
         target_tolerance, available, grouping, workdir, on_stage, ai_timeout)
     main_product, ordered_ids, total_seconds, sections = validated
     main_product = product_name or main_product
+    if p_cfg.get("enabled"):
+        order_prune.save_s4_original(workdir, {
+            "main_product": main_product, "sections": sections,
+            "ordered_ids": ordered_ids, "total_seconds": round(total_seconds, 3),
+        })
     position = {cid: index for index, cid in enumerate(ordered_ids)}
     member_candidate = {member: candidate["id"]
                         for candidate in candidates for member in candidate["members"]}
@@ -966,8 +1038,10 @@ def run_pipeline(media: str, workdir: str, *,
     available = sum(_duration(candidate) for candidate in candidates)
     _emit(on_stage, "judge", "done",
           f"AI 判定后剩 {len(judged)} 条可用子句 / {len(candidates)} 段可用句单元")
+    sem_cfg = semantic_config(config)
+    p_cfg = prune_config(config)
     grouping = semantic_groups.prepare(candidates, workdir, model, ai_timeout, ai_call,
-        lambda sid, status, message: _emit(on_stage, sid, status, message), config, product_name)
+        lambda sid, status, message: _emit(on_stage, sid, status, message), sem_cfg, product_name)
     if grouping is not None:
         ai_calls += grouping["ai_calls"]
 
@@ -985,6 +1059,21 @@ def run_pipeline(media: str, workdir: str, *,
     ai_calls += order_calls
     main_product, ordered_ids, total_seconds, sections = validated
     main_product = product_name or main_product
+    pruned = None
+    if p_cfg.get("enabled"):
+        order_prune.save_s4_original(workdir, {
+            "main_product": main_product, "sections": sections,
+            "ordered_ids": ordered_ids, "total_seconds": round(total_seconds, 3),
+        })
+        _emit(on_stage, "order", "done",
+              f"选出 {len(ordered_ids)} 段、共 {total_seconds:.2f}s，进入去水审校")
+        pruned = order_prune.prune(
+            candidates, ordered_ids, sections, main_product, workdir, model, ai_timeout, ai_call,
+            lambda sid, status, message: _emit(on_stage, sid, status, message), p_cfg,
+        )
+        ai_calls += pruned["ai_calls"]
+        ordered_ids = pruned["kept_ids"]
+        sections = pruned["kept_sections"]
     position = {cid: index for index, cid in enumerate(ordered_ids)}
     member_candidate = {member: candidate["id"]
                         for candidate in candidates for member in candidate["members"]}
@@ -1003,12 +1092,14 @@ def run_pipeline(media: str, workdir: str, *,
     _dump(os.path.join(workdir, "order.json"), {
         **({"breath_detection": breath} if breath is not None else {}),
         **({"semantic_groups": grouping} if grouping is not None else {}),
+        **({"order_prune": pruned} if pruned is not None else {}),
         "filler_cleanup": cleanup, "stage": "order", "main_product": main_product, "sections": sections,
         "ordered_ids": ordered_ids, "total_seconds": round(total_seconds, 3),
     })
-    _emit(on_stage, "order", "done",
-          f"选出 {len(ordered_clauses)} 段、共 {total_seconds:.2f}s；口头词清理 "
-          f"{sum(r['status'] == 'cleaned' for r in cleanup['rows'])} 段")
+    if pruned is None:
+        _emit(on_stage, "order", "done",
+              f"选出 {len(ordered_clauses)} 段、共 {total_seconds:.2f}s；口头词清理 "
+              f"{sum(r['status'] == 'cleaned' for r in cleanup['rows'])} 段")
 
     # S6 —— 渲染（确定性）
     _emit(on_stage, "render", "start", "ffmpeg 逐段剪切并拼接")

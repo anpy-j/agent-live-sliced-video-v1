@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from .pipeline_versions import normalize_version, stages_for
-from .pipeline_plugins import PLUGIN_IDS, PLUGIN_STAGES, configuration, extend_stages
+from .pipeline_plugins import (PLUGIN_IDS, PRUNE_STAGES, SEMANTIC_STAGES,
+                               configuration, extend_stages, prune_config,
+                               semantic_config)
 
 
 # 精简管线的唯一阶段序列：ASR → 规则筛 → AI 判定 → AI 排序 → 渲染。
@@ -233,7 +235,7 @@ class Store:
             raise ValueError("成片重组仅支持 V1 流程")
         stage_definitions = stages_for(pipeline_version, STAGE_DEFINITIONS)
         stage_definitions = extend_stages(stage_definitions,
-            configuration(self.path.parent / "rule_pipeline.json")["enabled"], pipeline_version, job_type)
+            configuration(self.path.parent / "rule_pipeline.json"), pipeline_version, job_type)
         job_id = f"job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         now = utc_now()
         first_stage = STAGE_DEFINITIONS[0][0]
@@ -494,18 +496,25 @@ class Store:
         self.update_job(job_id, progress=position)
         self.add_event(job_id, stage_id, "success", "stage_completed", message, result)
 
-    def configure_plugin_stages(self, job_id: str, enabled: bool) -> None:
+    def configure_plugin_stages(self, job_id: str, enabled: bool | dict[str, Any]) -> None:
         """Synchronize only optional rows; never reset or renumber base stages."""
         job = self.get_job(job_id)
-        enabled = bool(enabled and job and job.get("pipeline_version", "v1") == "v1"
-                       and job.get("job_type") != "remix")
+        eligible = bool(job and job.get("pipeline_version", "v1") == "v1"
+                        and job.get("job_type") != "remix")
+        if isinstance(enabled, dict):
+            semantic_on = bool(eligible and semantic_config(enabled).get("enabled"))
+            prune_on = bool(eligible and prune_config(enabled).get("enabled"))
+        else:
+            semantic_on = bool(eligible and enabled)
+            prune_on = False
         with self.connect() as con:
-            for sid, name, position in PLUGIN_STAGES:
-                if enabled:
-                    con.execute("INSERT OR IGNORE INTO stages(job_id,stage_id,name,position) VALUES(?,?,?,?)",
-                                (job_id, sid, name, position))
-                else:
-                    con.execute("DELETE FROM stages WHERE job_id=? AND stage_id=?", (job_id, sid))
+            for stages_group, active in ((SEMANTIC_STAGES, semantic_on), (PRUNE_STAGES, prune_on)):
+                for sid, name, position in stages_group:
+                    if active:
+                        con.execute("INSERT OR IGNORE INTO stages(job_id,stage_id,name,position) VALUES(?,?,?,?)",
+                                    (job_id, sid, name, position))
+                    else:
+                        con.execute("DELETE FROM stages WHERE job_id=? AND stage_id=?", (job_id, sid))
 
     def add_event(self, job_id: str, stage_id: str | None, level: str, kind: str,
                   message: str, payload: Any = None) -> None:

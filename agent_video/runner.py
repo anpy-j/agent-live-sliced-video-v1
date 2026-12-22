@@ -23,7 +23,10 @@ from typing import Any, Iterator
 
 from .db import Store, utc_now, STAGE_DEFINITIONS
 from .pipeline_versions import stages_for
-from .pipeline_plugins import PLUGIN_IDS, configuration as plugin_configuration
+from .pipeline_plugins import (
+    PLUGIN_IDS, PRUNE_IDS, SEMANTIC_IDS,
+    configuration as plugin_configuration, prune_config, semantic_config,
+)
 from .pipeline import (PipelineError, next_available_dir, next_available_output,
                        group_segments_for_export, render_segment, run_pipeline,
                        run_pipeline_stage)
@@ -536,31 +539,40 @@ class JobRunner:
         }
         if job.get("pipeline_version", "v1") == "v1" and job.get("job_type") != "remix":
             config = plugin_configuration(self.project_root / "data" / "rule_pipeline.json")
-            if stage_id in PLUGIN_IDS and not config["enabled"]:
+            if stage_id in SEMANTIC_IDS and not semantic_config(config)["enabled"]:
                 raise ValueError("语义归组插件已关闭，请重新执行 S4")
-            required.update({sid: ("timeline.json", "S3 AI 可用性判定") for sid in PLUGIN_IDS})
+            if stage_id in PRUNE_IDS and not prune_config(config)["enabled"]:
+                raise ValueError("去水审校插件已关闭，请重新执行 S4")
+            required.update({sid: ("timeline.json", "S3 AI 可用性判定") for sid in SEMANTIC_IDS})
+            required.update({sid: ("order.json", "S4 AI 排序编排") for sid in PRUNE_IDS})
         filename, label = required[stage_id]
         if not (workspace / filename).is_file():
             raise ValueError(f"{label}数据不存在，不能单独重跑该节点")
         self._refresh_ai_configuration(job_id, "手动重新执行节点")
         if job.get("pipeline_version", "v1") == "v1" and job.get("job_type") != "remix" and stage_id != "render":
             (workspace / "plugins.snapshot.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
-            self.store.configure_plugin_stages(job_id, config["enabled"])
+            self.store.configure_plugin_stages(job_id, config)
             if stage_id in {"filter", "judge", "claim_extract"}:
                 (workspace / "plugins/semantic_groups/extract.json").unlink(missing_ok=True)
                 (workspace / "plugins/semantic_groups/groups.json").unlink(missing_ok=True)
             elif stage_id == "claim_group":
                 (workspace / "plugins/semantic_groups/groups.json").unlink(missing_ok=True)
+            if stage_id in {"filter", "judge", "claim_extract", "claim_group", "order"}:
+                (workspace / "plugins/order_prune/s4_original.json").unlink(missing_ok=True)
+                (workspace / "plugins/order_prune/prune.json").unlink(missing_ok=True)
+            elif stage_id == "order_prune":
+                (workspace / "plugins/order_prune/prune.json").unlink(missing_ok=True)
         for name in {
             "filter": ("clauses.filtered.json", "clauses.judged.json", "judge.progress.json", "order.json"),
             "judge": ("clauses.judged.json", "judge.progress.json", "order.json"),
             "order": ("order.json",),
             "claim_extract": ("order.json",),
             "claim_group": ("order.json",),
+            "order_prune": (),
             "render": (),
         }[stage_id]:
             (workspace / name).unlink(missing_ok=True)
-        if stage_id in {"judge", "order"} | PLUGIN_IDS:
+        if stage_id in {"judge", "order"} | SEMANTIC_IDS:
             timeline_path = workspace / "timeline.json"
             if timeline_path.is_file():
                 try:
@@ -673,8 +685,11 @@ class JobRunner:
             else:
                 self.store.stage_done(job_id, stage, message)
                 if stage in PLUGIN_IDS:
-                    filename = "extract.json" if stage == "claim_extract" else "groups.json"
-                    path = workspace / "plugins" / "semantic_groups" / filename
+                    if stage in SEMANTIC_IDS:
+                        filename = "extract.json" if stage == "claim_extract" else "groups.json"
+                        path = workspace / "plugins" / "semantic_groups" / filename
+                    else:
+                        path = workspace / "plugins" / "order_prune" / "prune.json"
                     if path.is_file():
                         result = json.loads(path.read_text(encoding="utf-8"))
                         self.store.update_stage(job_id, stage, result=result)
@@ -691,7 +706,7 @@ class JobRunner:
                     else:
                         config = plugin_configuration()
                         snapshot.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
-                    self.store.configure_plugin_stages(job_id, config["enabled"])
+                    self.store.configure_plugin_stages(job_id, config)
                 manifest = self._execute_pipeline(
                     job_id, str(source), str(workspace), target_seconds, on_stage,
                     only_stage=only_stage, output_stem=output_stem,
@@ -1120,6 +1135,7 @@ class JobRunner:
             "order": ("AI 编排结果", workspace / "order.json"),
             "claim_extract": ("信息提取结果", workspace / "plugins/semantic_groups/extract.json"),
             "claim_group": ("语义归组结果", workspace / "plugins/semantic_groups/groups.json"),
+            "order_prune": ("去水审校结果", workspace / "plugins/order_prune/prune.json"),
         }
         title, path = outputs[stage_id]
         if path.is_file():
@@ -1129,9 +1145,13 @@ class JobRunner:
         # 单节点重跑不再停在 waiting_input：自动优先推进当前计划的下游节点直到出片，
         # 批量恢复时优先完成当前计划，再执行下一个计划。
         next_stage = {"filter": "judge", "judge": "order", "order": "render",
-                      "claim_extract": "claim_group", "claim_group": "order"}[stage_id]
-        if stage_id == "judge" and any(s["stage_id"] == "claim_extract" for s in self.store.get_job(job_id)["stages"]):
+                      "claim_extract": "claim_group", "claim_group": "order",
+                      "order_prune": "render"}[stage_id]
+        job_stages = {s["stage_id"] for s in self.store.get_job(job_id)["stages"]}
+        if stage_id == "judge" and "claim_extract" in job_stages:
             next_stage = "claim_extract"
+        if stage_id == "order" and "order_prune" in job_stages:
+            next_stage = "order_prune"
         self.store.prepare_stage_rerun(job_id, next_stage)
         if job_id in self._pause_requested:
             self.store.update_job(job_id, status="paused")

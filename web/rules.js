@@ -27,7 +27,7 @@ window.renderRules = async function () {
     <button type="button" class="button primary" id="pinyinTest">开始测试</button></div>
     ${jobData.jobs.length ? '' : '<p>暂无带 S2 数据的已完成任务。</p>'}
     <div id="pinyinResults" aria-live="polite"></div></section></div>
-    <div id="repetitionPanel" role="tabpanel" aria-labelledby="repetitionTab" hidden>${rulePipelinePanel("semantic_groups", "语义归组插件", "S3–S4")}
+    <div id="repetitionPanel" role="tabpanel" aria-labelledby="repetitionTab" hidden>${rulePipelinePanel("semantic_groups", "语义归组插件", "S3–S4")}${rulePipelinePanel("order_prune", "去水审校插件（S4.5）", "S4–S5")}
       <section class="panel rules-panel"><h2>全局重复表达试匹配</h2>
       <p>在任务内原 S2 通过的全部子句中全局查重，不限制相隔距离。已剔除的子句不计次数，也不作为首次出现。除有效短语和完整语句外，新增颜色信息点检测：不同说法的“两个色／两种颜色”可归为同组，区分明确的商品和颜色集合。</p>
       <p>使用脚本词表与句式规则，不调用 AI。同一句内的强调或口吃不计为重复；至少出现在两条不同子句中。试匹配包含第一次出现，不修改任务。V1 S2 开关开启后，仅删除后续出现的完整重复子句；短语和颜色信息点重复只记录提示，现有基础粗筛继续执行。</p>
@@ -168,6 +168,15 @@ function rulePipelinePanel(name, title, stage) {
     <p>默认关闭。关闭时不显示这两个节点，不增加 AI 调用，S1–S5 沿用原流程。开启会新增 AI 调用与耗时；重新编排可复用有效分组。</p>
     <button type="button" class="button ghost" role="switch" aria-checked="false" aria-label="语义归组插件" data-rule-pipeline="semantic_groups" disabled>读取开关…</button>
     <p id="semantic_groupsPipelineMessage" role="status">设置用于下次新任务或手动重跑；执行中的任务固定使用本次配置，已有成片不会自动重算。仅重新渲染会复用原编排。V2、V3 和成片重组保持原流程。</p></section>`;
+  if (name === 'order_prune') return `<section class="panel rules-panel"><h2>去水审校插件（S4.5）</h2>
+    <p>开启后，在 V1 的 S4 编排之后加入“去水审校”可选节点，对成片脚本做纯减法：剔除同卖点车轱辘重复、纯空夸、看画面过渡和残句/串商品，不改写、不重排，并保护开头 Hook。</p>
+    <p>默认关闭。程序强制保留不少于保底时长的片段，为人工删画面废片留出余量；原 S4 选片结果会单独保留。</p>
+    <div class="rules-test-controls">
+      <button type="button" class="button ghost" role="switch" aria-checked="false" aria-label="去水审校插件" data-rule-pipeline="order_prune" disabled>读取开关…</button>
+      <label class="field">保底时长（秒）<input id="orderPruneMinSeconds" type="number" min="30" max="300" step="5" value="80" aria-label="去水审校保底时长"></label>
+      <button type="button" class="button ghost" id="orderPruneSaveMin" disabled>保存时长</button>
+    </div>
+    <p id="order_prunePipelineMessage" role="status">设置用于下次新任务或手动重跑；执行中的任务固定使用本次配置，已有成片不会自动重算。仅重新渲染会复用原编排。V2、V3 和成片重组保持原流程。</p></section>`;
   if (name === 'breath') return `<section class="panel breath-switch-panel">
     <div><div class="breath-eyebrow">PIPELINE INTEGRATION</div><h2>加入 V1 · S4</h2><p>开启后，下次 S4 在口头词清理之后校准切点。关闭时跳过检测，沿用原有 S4 处理。</p><p id="breathPipelineMessage" role="status">已生成的切点随任务保存；重新渲染复用当次结果。</p></div>
     <button type="button" class="button ghost" role="switch" aria-checked="false" aria-label="气口检测加入 V1 S4" data-rule-pipeline="breath" disabled>读取开关…</button></section>`;
@@ -180,15 +189,24 @@ function rulePipelinePanel(name, title, stage) {
 async function setupRulePipeline() {
   let settings, saving = false;
   const switches = [...document.querySelectorAll('[data-rule-pipeline]')];
+  const minInput = $('#orderPruneMinSeconds'), minSave = $('#orderPruneSaveMin');
+  const isPlugin = name => name === 'semantic_groups' || name === 'order_prune';
   const refresh = () => {
     switches.forEach(button => {
-      const feature = settings.features[button.dataset.rulePipeline] || {enabled:false, stage:"S3–S4"};
+      const name = button.dataset.rulePipeline;
+      const fallbackStage = name === 'order_prune' ? 'S4–S5' : 'S3–S4';
+      const feature = settings.features[name] || {enabled:false, stage:fallbackStage, min_seconds:80};
       button.setAttribute('aria-checked', String(feature.enabled));
       button.classList.toggle('primary', feature.enabled); button.classList.toggle('ghost', !feature.enabled);
-      button.textContent = feature.enabled ? `已开启 · 加入 V1 ${feature.stage}` : button.dataset.rulePipeline === 'semantic_groups' ? '已关闭 · 保持原流程' : '已关闭 · 仅试匹配';
+      button.textContent = feature.enabled ? `已开启 · 加入 V1 ${feature.stage}` : isPlugin(name) ? '已关闭 · 保持原流程' : '已关闭 · 仅试匹配';
       button.disabled = saving;
     });
-
+    if (minInput && minSave) {
+      const prune = settings.features.order_prune || {min_seconds: 80};
+      if (document.activeElement !== minInput) minInput.value = String(prune.min_seconds ?? 80);
+      minInput.disabled = saving;
+      minSave.disabled = saving;
+    }
   };
   const save = async (name, payload) => {
     if (!settings || saving) return;
@@ -197,7 +215,7 @@ async function setupRulePipeline() {
     try {
       settings = await api('/api/rules/pipeline/' + name, {method:'PUT', body:JSON.stringify(payload)});
       if (!message.isConnected) return;
-      message.textContent = name === 'semantic_groups'
+      message.textContent = isPlugin(name)
         ? '已保存，下次新任务或手动重跑时生效；执行中任务和已有成片保持本次配置。'
         : `已保存，下次执行 V1 ${settings.features[name].stage} 生效；试匹配始终可用。`;
     } catch (error) { message.textContent = error.message; }
@@ -205,8 +223,23 @@ async function setupRulePipeline() {
   };
   switches.forEach(button => button.onclick = () => {
     const name = button.dataset.rulePipeline;
-    save(name, {enabled:!(settings.features[name]?.enabled)});
+    const payload = {enabled:!(settings.features[name]?.enabled)};
+    if (name === 'order_prune' && minInput) {
+      const val = Number(minInput.value);
+      if (Number.isFinite(val)) payload.min_seconds = val;
+    }
+    save(name, payload);
   });
+  if (minSave && minInput) {
+    minSave.onclick = () => {
+      const val = Number(minInput.value);
+      if (!Number.isFinite(val) || val < 30 || val > 300) {
+        $('#order_prunePipelineMessage').textContent = '保底时长需在 30–300 秒之间。';
+        return;
+      }
+      save('order_prune', {enabled: Boolean(settings?.features?.order_prune?.enabled), min_seconds: Math.round(val)});
+    };
+  }
   try {
     settings = await api('/api/rules/pipeline');
     if (!switches[0].isConnected) return;

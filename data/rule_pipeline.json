@@ -1,10 +1,16 @@
 {
-  "revision": "0398622a25f4a577",
+  "revision": "b01e11e9e051ff0b",
   "features": {
     "semantic_groups": {
       "version": "v1",
       "stage": "S3–S4",
       "enabled": false
+    },
+    "order_prune": {
+      "version": "v1",
+      "stage": "S4–S5",
+      "enabled": false,
+      "min_seconds": 90
     },
     "breath": {
       "version": "v1",
