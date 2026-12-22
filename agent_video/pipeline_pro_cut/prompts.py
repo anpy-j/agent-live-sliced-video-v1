@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 女装垂类 S3 / S4 Schema、Prompt 与判定校验。"""
+"""爆款精剪（pro_cut）女装垂类 S3 / S4 Schema、Prompt 与判定校验。"""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ MAX_HOOK_SECONDS = 5.0
 HOOK_MIN_SECONDS = 1.5
 HOOK_MAX_SECONDS = 4.5
 
-V1B_DECISION_SCHEMA: dict[str, Any] = {
+PRO_CUT_DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
@@ -57,7 +57,7 @@ def is_empty_praise(text: str) -> bool:
     )
 
 
-def build_v1b_judge_prompt(units: list[dict[str, Any]], product_name: str | None = None) -> str:
+def build_pro_cut_judge_prompt(units: list[dict[str, Any]], product_name: str | None = None) -> str:
     payload = [
         {
             "unit": unit["id"],
@@ -73,13 +73,13 @@ def build_v1b_judge_prompt(units: list[dict[str, Any]], product_name: str | None
         for unit in units
     ]
     if product_name:
-        headline = f"你在对一条抖音女装直播口播的候选子句做 V1-b 量化可用性判定，本次主商品是「{product_name}」。\n"
+        headline = f"你在对一条抖音女装直播口播的候选子句做爆款精剪量化可用性判定，本次主商品是「{product_name}」。\n"
         product_rule = (
             f"主商品判定以「{product_name}」为准：主推其他商品或与「{product_name}」无关的内容判 usable=false；"
             f"把「{product_name}」作为搭配、对比或上身参照来讲时保留。\n"
         )
     else:
-        headline = "你在对一条抖音女装直播口播的候选子句做 V1-b 量化可用性判定。\n"
+        headline = "你在对一条抖音女装直播口播的候选子句做爆款精剪量化可用性判定。\n"
         product_rule = ""
     return (
         "直接分析，不调用外部工具或执行命令行。若平台要求通过 StructuredOutput "
@@ -107,21 +107,21 @@ def build_v1b_judge_prompt(units: list[dict[str, Any]], product_name: str | None
     )
 
 
-def validate_v1b_decisions(data: dict[str, Any],
-                           candidates: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+def validate_pro_cut_decisions(data: dict[str, Any],
+                               candidates: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     decisions = data.get("decisions") if isinstance(data, dict) else None
     if not isinstance(decisions, list):
-        raise AIReturnError("V1-b S3 返回缺少 decisions 数组")
+        raise AIReturnError("爆款精剪 S3 返回缺少 decisions 数组")
     by_clause_id = {clause["id"]: clause for clause in candidates}
     expected = set(by_clause_id)
     seen: list[int] = []
     result: dict[int, dict[str, Any]] = {}
     for decision in decisions:
         if not isinstance(decision, dict):
-            raise AIReturnError(f"V1-b S3 decision 不是对象：{decision!r}")
+            raise AIReturnError(f"爆款精剪 S3 decision 不是对象：{decision!r}")
         cid = decision.get("id")
         if not isinstance(cid, int) or isinstance(cid, bool):
-            raise AIReturnError(f"V1-b S3 decision id 非法：{cid!r}")
+            raise AIReturnError(f"爆款精剪 S3 decision id 非法：{cid!r}")
         if cid not in expected:
             continue
         usable = decision.get("usable")
@@ -131,19 +131,19 @@ def validate_v1b_decisions(data: dict[str, Any],
         pain_point = decision.get("pain_point")
         reason = decision.get("reason")
         if not isinstance(usable, bool):
-            raise AIReturnError(f"V1-b S3 decision {cid} 的 usable 不是布尔值")
+            raise AIReturnError(f"爆款精剪 S3 decision {cid} 的 usable 不是布尔值")
         if not isinstance(asr_reliable, bool):
-            raise AIReturnError(f"V1-b S3 decision {cid} 的 asr_reliable 不是布尔值")
+            raise AIReturnError(f"爆款精剪 S3 decision {cid} 的 asr_reliable 不是布尔值")
         if (not isinstance(hook_strength, int) or isinstance(hook_strength, bool)
                 or not 0 <= hook_strength <= 10):
-            raise AIReturnError(f"V1-b S3 decision {cid} 的 hook_strength 须为 0-10 整数")
+            raise AIReturnError(f"爆款精剪 S3 decision {cid} 的 hook_strength 须为 0-10 整数")
         if (not isinstance(information_gain, int) or isinstance(information_gain, bool)
                 or not 0 <= information_gain <= 10):
-            raise AIReturnError(f"V1-b S3 decision {cid} 的 information_gain 须为 0-10 整数")
+            raise AIReturnError(f"爆款精剪 S3 decision {cid} 的 information_gain 须为 0-10 整数")
         if not isinstance(pain_point, str):
-            raise AIReturnError(f"V1-b S3 decision {cid} 的 pain_point 须为字符串")
+            raise AIReturnError(f"爆款精剪 S3 decision {cid} 的 pain_point 须为字符串")
         if not isinstance(reason, str):
-            raise AIReturnError(f"V1-b S3 decision {cid} 的 reason 须为字符串")
+            raise AIReturnError(f"爆款精剪 S3 decision {cid} 的 reason 须为字符串")
 
         # 强规则兜底：asr_reliable=false 或纯空泛夸赞直接判不可用
         normalized_reason = reason.strip()
@@ -166,14 +166,14 @@ def validate_v1b_decisions(data: dict[str, Any],
             "reason": normalized_reason,
         }
     if len(seen) != len(set(seen)):
-        raise AIReturnError("V1-b S3 返回的 id 有重复")
+        raise AIReturnError("爆款精剪 S3 返回的 id 有重复")
     missing = sorted(expected - set(seen))
     if missing:
-        raise AIReturnError(f"V1-b S3 id 覆盖不符：缺少 {missing}")
+        raise AIReturnError(f"爆款精剪 S3 id 覆盖不符：缺少 {missing}")
     return result
 
 
-def build_v1b_order_prompt(hook_candidates: list[dict[str, Any]],
+def build_pro_cut_order_prompt(hook_candidates: list[dict[str, Any]],
                            body_candidates: list[dict[str, Any]],
                            target: tuple[float, float],
                            *,

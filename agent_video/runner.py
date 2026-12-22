@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .db import Store, utc_now, STAGE_DEFINITIONS
-from .pipeline_versions import V1B_DEFAULT_TARGET, stages_for
+from .pipeline_versions import PRO_CUT_DEFAULT_TARGET, stages_for
 from .pipeline_plugins import PLUGIN_IDS, configuration as plugin_configuration
 from .pipeline import (PipelineError, next_available_dir, next_available_output,
                        group_segments_for_export, render_segment, run_pipeline,
@@ -190,7 +190,7 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
             vt = load_virtual_timeline(vt_file)
 
         remix_config_file = Path(workspace) / "remix_config.json"
-        if vt is not None and only_stage is None and not remix_config_file.is_file() and pipeline_version != "v1-b":
+        if vt is not None and only_stage is None and not remix_config_file.is_file() and pipeline_version != "pro_cut":
             from .s1_cache import prepare
             on_stage("asr", "start", "检查时间线和素材文件，查找可复用的 S1")
             s1_key, s1_reused_from = prepare(Path(workspace), vt, pipeline_version)
@@ -207,13 +207,13 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
                 source, workspace, virtual_timeline=vt, output_stem=output_stem,
                 dedupe_strength=str(remix_config.get("dedupe_strength") or "standard"),
                 on_stage=on_stage)
-        elif pipeline_version == "v1-b":
-            from .pipeline_v1b.run import run_pipeline as run_v1b, run_pipeline_stage as stage_v1b
+        elif pipeline_version == "pro_cut":
+            from .pipeline_pro_cut.run import run_pipeline as run_pro_cut, run_pipeline_stage as stage_pro_cut
             kwargs = dict(target_seconds=target_seconds, product_name=product_name,
                           output_stem=output_stem, on_stage=on_stage, virtual_timeline=vt)
-            manifest = (stage_v1b(source, workspace, only_stage, **kwargs) if only_stage
-                        else run_v1b(source, workspace, **kwargs))
-            manifest["pipeline_version"] = "v1-b"
+            manifest = (stage_pro_cut(source, workspace, only_stage, **kwargs) if only_stage
+                        else run_pro_cut(source, workspace, **kwargs))
+            manifest["pipeline_version"] = "pro_cut"
         elif pipeline_version == "v2":
             from .pipeline_v2.run import run_pipeline as run_v2
             manifest = run_v2(source, workspace, only_stage=only_stage,
@@ -349,7 +349,7 @@ class JobRunner:
         self._pause_requested.discard(job_id)
         stage = job.get('run_stage')
         resume_stages = {'filter', 'judge', 'order', 'render'}
-        if job.get('pipeline_version', 'v1') in {'v1', 'v1-b'}:
+        if job.get('pipeline_version', 'v1') in {'v1', 'pro_cut'}:
             resume_stages |= PLUGIN_IDS
         if job.get('pipeline_version') == 'v2':
             resume_stages |= {'asr', 'review'}
@@ -434,8 +434,8 @@ class JobRunner:
                              "audio16k.wav.manifest.json", "deliverables"}
                 if job.get("pipeline_version") == "v2":
                     preserved |= {"v2", "clauses.filtered.json"}
-                if job.get("pipeline_version") == "v1-b":
-                    preserved |= {"v1b_config.json"}
+                if job.get("pipeline_version") == "pro_cut":
+                    preserved |= {"pro_cut_config.json"}
                 for item in workspace.iterdir():
                     if item.name not in preserved:
                         if item.is_dir():
@@ -481,9 +481,9 @@ class JobRunner:
             raise KeyError("任务不存在")
         version = job.get("pipeline_version", "v1")
         is_v2 = version == "v2"
-        is_v1b = version == "v1-b"
+        is_pro_cut = version == "pro_cut"
         if stage_id not in ({"filter", "judge", "order", "review", "render"} if is_v2 else
-                            {"filter", "judge", "order", "render"} | (PLUGIN_IDS if version in {"v1", "v1-b"} and job.get("job_type") != "remix" else set())):
+                            {"filter", "judge", "order", "render"} | (PLUGIN_IDS if version in {"v1", "pro_cut"} and job.get("job_type") != "remix" else set())):
             raise ValueError("仅支持重新执行 S2、S3、S4 或渲染")
         if job["status"] in {"queued", "running", "pausing", "paused"} or self._current == job_id:
             self.cancel(job_id)
@@ -514,10 +514,10 @@ class JobRunner:
             if stage_id in PLUGIN_IDS and not config["enabled"]:
                 raise ValueError("语义归组插件已关闭，请重新执行 S4")
             required.update({sid: ("timeline.json", "S3 AI 可用性判定") for sid in PLUGIN_IDS})
-        elif is_v1b and job.get("job_type") != "remix":
-            from .pipeline_v1b.config import load_v1b_job_config, resolve_plugins
-            v1b_plugins = resolve_plugins(load_v1b_job_config(workspace))
-            config = {"version": "v1-b", "stage": "S3–S4", "enabled": bool(v1b_plugins["semantic_groups"])}
+        elif is_pro_cut and job.get("job_type") != "remix":
+            from .pipeline_pro_cut.config import load_pro_cut_job_config, resolve_plugins
+            pro_cut_plugins = resolve_plugins(load_pro_cut_job_config(workspace))
+            config = {"version": "pro_cut", "stage": "S3–S4", "enabled": bool(pro_cut_plugins["semantic_groups"])}
             if stage_id in PLUGIN_IDS and not config["enabled"]:
                 raise ValueError("语义归组插件已关闭，请重新执行 S4")
             required.update({sid: ("timeline.json", "S3 AI 可用性判定") for sid in PLUGIN_IDS})
@@ -525,7 +525,7 @@ class JobRunner:
         if not (workspace / filename).is_file():
             raise ValueError(f"{label}数据不存在，不能单独重跑该节点")
         self._refresh_ai_configuration(job_id, "手动重新执行节点")
-        if version in {"v1", "v1-b"} and job.get("job_type") != "remix" and stage_id != "render":
+        if version in {"v1", "pro_cut"} and job.get("job_type") != "remix" and stage_id != "render":
             if version == "v1":
                 (workspace / "plugins.snapshot.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
             self.store.configure_plugin_stages(job_id, config["enabled"])
@@ -543,9 +543,9 @@ class JobRunner:
             "render": (),
         }[stage_id]:
             (workspace / name).unlink(missing_ok=True)
-        if is_v1b and (stage_id == "judge" or force_refresh):
+        if is_pro_cut and (stage_id == "judge" or force_refresh):
             (workspace / "judge.checkpoint.json").unlink(missing_ok=True)
-            (workspace / "v1b_rerun.json").write_text(
+            (workspace / "pro_cut_rerun.json").write_text(
                 json.dumps({"force_refresh_s3": True}, ensure_ascii=False), encoding="utf-8"
             )
         if stage_id in {"judge", "order"} | PLUGIN_IDS:
@@ -637,7 +637,7 @@ class JobRunner:
         workspace = Path(job["workspace"])
         workspace.mkdir(parents=True, exist_ok=True)
         heartbeat = self._start_heartbeat(job_id)
-        default_target = V1B_DEFAULT_TARGET if job.get("pipeline_version") == "v1-b" else (70.0, 90.0)
+        default_target = PRO_CUT_DEFAULT_TARGET if job.get("pipeline_version") == "pro_cut" else (70.0, 90.0)
         target_seconds = self._parse_target_seconds(job.get("target_seconds"), default=default_target)
         # 成片重组的语义去重、分类和顺序是一个整体决策；局部重跑会让后续结果失配。
         # 即使历史 UI 留下 run_stage，也按完整重组流程执行一次。
@@ -681,10 +681,10 @@ class JobRunner:
                         config = plugin_configuration()
                         snapshot.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
                     self.store.configure_plugin_stages(job_id, config["enabled"])
-                elif job.get("pipeline_version") == "v1-b" and job.get("job_type") != "remix" and only_stage != "render":
-                    from .pipeline_v1b.config import load_v1b_job_config, resolve_plugins
-                    v1b_plugins = resolve_plugins(load_v1b_job_config(workspace))
-                    self.store.configure_plugin_stages(job_id, bool(v1b_plugins["semantic_groups"]))
+                elif job.get("pipeline_version") == "pro_cut" and job.get("job_type") != "remix" and only_stage != "render":
+                    from .pipeline_pro_cut.config import load_pro_cut_job_config, resolve_plugins
+                    pro_cut_plugins = resolve_plugins(load_pro_cut_job_config(workspace))
+                    self.store.configure_plugin_stages(job_id, bool(pro_cut_plugins["semantic_groups"]))
                 manifest = self._execute_pipeline(
                     job_id, str(source), str(workspace), target_seconds, on_stage,
                     only_stage=only_stage, output_stem=output_stem,
@@ -921,7 +921,7 @@ class JobRunner:
                 if job_id and job_id in self._cancelled:
                     raise JobCancelled()
                 target = Path(next_available_output(str(sub), f"{index:02d}"))
-                if manifest.get("pipeline_version") == "v1-b":
+                if manifest.get("pipeline_version") == "pro_cut":
                     render_opts = manifest.get("render_options") or {}
                     render_fn(source, segment_group, str(target), str(workspace), index=index,
                               strip_metadata=bool(render_opts.get("strip_metadata", True)),
@@ -962,10 +962,10 @@ class JobRunner:
         for stage_id, kind, title, path, mime in artifacts:
             if path.is_file():
                 self.store.add_artifact(job_id, stage_id, kind, title, path, mime)
-        if manifest.get("pipeline_version") == "v1-b":
+        if manifest.get("pipeline_version") == "pro_cut":
             order_path = workspace / "order.json"
             if order_path.is_file():
-                self.store.add_artifact(job_id, "order", "json", "V1-b 编排结果", order_path, "application/json")
+                self.store.add_artifact(job_id, "order", "json", "爆款精剪 编排结果", order_path, "application/json")
         if manifest.get("pipeline_version") == "v2":
             for sid, filename, title in (
                 ("judge", "candidates.json", "V2 完整表达候选"),

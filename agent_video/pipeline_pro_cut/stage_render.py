@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b S6 渲染（元数据清洗 + 轻微防重画面微调）与抖音去重配乐后处理。"""
+"""爆款精剪（pro_cut）S6 渲染（元数据清洗 + 轻微防重画面微调）与抖音去重配乐后处理。"""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,7 @@ from ..pipeline.errors import PipelineError
 from ..pipeline.render import build_segments, build_virtual_segments, render_video
 from ..pipeline.run import _next_render_output, _restore_s4_cleaning
 from .config import StageCallback, dump_json, emit
-from .postprocess import apply_v1b_postprocess
+from .postprocess import apply_pro_cut_postprocess
 
 
 def _deterministic_seed(value: str) -> int:
@@ -24,11 +24,11 @@ def restore_order_clips(order_data: dict[str, Any]) -> list[dict[str, Any]]:
     """从 order.json 严格恢复已通过口头词清理 + 气口快剪的最终片段列表。"""
     selected = order_data.get("selected_candidates")
     if not isinstance(selected, list) or not selected:
-        raise PipelineError("V1-b S4 排序结果缺少 selected_candidates，请重新执行 S4")
+        raise PipelineError("爆款精剪 S4 排序结果缺少 selected_candidates，请重新执行 S4")
     clips = _restore_s4_cleaning(order_data, selected)
     clips = breath_mod.restore(order_data.get("breath_detection"), clips)
     if not clips:
-        raise PipelineError("V1-b S4 排序结果为空，无法渲染成片")
+        raise PipelineError("爆款精剪 S4 排序结果为空，无法渲染成片")
     return clips
 
 
@@ -57,8 +57,8 @@ def run_s6_render(media: str,
                   cache_status: dict[str, Any] | None = None,
                   extra_manifest: dict[str, Any] | None = None,
                   on_stage: StageCallback | None = None) -> dict[str, Any]:
-    """执行 V1-b 基础去重渲染 + 自动后处理（无素材时优雅降级），落盘 manifest.json。"""
-    emit(on_stage, "render", "start", "V1-b 渲染基础去重成片（清洗元数据 + 轻微防重缩放调色）")
+    """执行爆款精剪基础去重渲染 + 自动后处理（无素材时优雅降级），落盘 manifest.json。"""
+    emit(on_stage, "render", "start", "爆款精剪 渲染基础去重成片（清洗元数据 + 轻微防重缩放调色）")
 
     base_output = _next_render_output(workdir, output_stem)
     seed = _deterministic_seed(f"{Path(workdir).name}:{base_output}")
@@ -86,7 +86,7 @@ def run_s6_render(media: str,
             dedup_seed=seed,
         )
 
-    post_info = apply_v1b_postprocess(
+    post_info = apply_pro_cut_postprocess(
         base_output, workdir, project_root=project_root,
         enabled=postprocess_enabled,
         seed_key=f"{Path(workdir).name}:{Path(base_output).name}",
@@ -98,7 +98,7 @@ def run_s6_render(media: str,
     post_output_rel = post_info["postprocessed_output"]
 
     manifest: dict[str, Any] = {
-        "pipeline_version": "v1-b",
+        "pipeline_version": "pro_cut",
         "source": source_name,
         "timeline_id": virtual_timeline.timeline_id if virtual_timeline else None,
         "virtual_timeline": virtual_timeline.to_dict() if virtual_timeline else None,

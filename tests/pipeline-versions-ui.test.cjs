@@ -14,7 +14,7 @@ const server=http.createServer(async(req,res)=>{
   const route=new URL(req.url,'http://localhost').pathname;
   if(route.startsWith('/api/')){
     res.setHeader('Content-Type','application/json');
-    if(route==='/api/jianying/drafts')return res.end(JSON.stringify({pipeline_versions:supportsV2?['v1','v2','v3']:undefined,drafts:[{id:'one',name:'版本测试素材',suggested_title:'版本测试素材1010',recommended_timeline:{path:'fixture.json',timeline_duration:300}}],defaults:{target_min:110,target_max:125,export_mode:'segments'}}));
+    if(route==='/api/jianying/drafts')return res.end(JSON.stringify({pipeline_versions:supportsV2?['v1','pro_cut','v2','v3']:undefined,drafts:[{id:'one',name:'版本测试素材',suggested_title:'版本测试素材1010',recommended_timeline:{path:'fixture.json',timeline_duration:300}}],defaults:{target_min:110,target_max:125,export_mode:'segments'}}));
     if(route==='/api/jobs'&&req.method==='POST'){
       let body='';for await(const chunk of req)body+=chunk;
       const data=JSON.parse(body);submissions.push(data);
@@ -40,13 +40,19 @@ async function run(){
   const page=await browser.newPage({viewport:{width:1280,height:900}});
   page.on('pageerror',e=>errors.push(e.message));
   await page.goto(origin+'/#/jianying');
-  const v1=page.locator('[data-pipeline-version="v1"]'),v2=page.locator('[data-pipeline-version="v2"]');
+  const v1=page.locator('[data-pipeline-version="v1"]'),proCut=page.locator('[data-pipeline-version="pro_cut"]'),v2=page.locator('[data-pipeline-version="v2"]');
   await v1.waitFor();assert.equal(await v1.getAttribute('aria-pressed'),'true');
+  await proCut.waitFor();assert.equal((await proCut.textContent()).trim(),'爆款精剪');
   const v3=page.locator('[data-pipeline-version="v3"]');
   await v3.waitFor();
   await page.locator('[data-edit-jianying]').click();
   await page.waitForFunction(()=>!document.querySelector('[data-edit-jianying]').disabled);
   assert.equal(submissions.at(-1).pipeline_version,'v1');
+  await proCut.click();await page.locator('[data-edit-jianying]').click();
+  await page.waitForFunction(()=>!document.querySelector('[data-edit-jianying]').disabled);
+  assert.equal(submissions.at(-1).pipeline_version,'pro_cut');
+  assert.equal(submissions.at(-1).target_min,80);
+  assert.equal(submissions.at(-1).target_max,100);
   await v2.click();holdPost=true;await page.locator('[data-edit-jianying]').click();
   await page.waitForFunction(()=>document.querySelector('[data-edit-jianying]').disabled);
   await v1.click();resolvePost();holdPost=false;
@@ -72,7 +78,7 @@ async function run(){
   supportsV2=false;await page.locator('[data-refresh-jianying]').click();
   await page.locator('[data-pipeline-version="v2"]:disabled').waitFor();
   assert.equal(await page.locator('[data-pipeline-version="v1"]').getAttribute('aria-pressed'),'true');
-  assert.deepEqual(submissions.map(s=>s.pipeline_version),['v1','v2','v1','v3']);
+  assert.deepEqual(submissions.map(s=>s.pipeline_version),['v1','pro_cut','v2','v1','v3']);
   await page.setViewportSize({width:1280,height:900});
   await page.goto(origin+'/#/jobs/review-fixture');
   await page.locator('[data-stage-select="review"]').waitFor();

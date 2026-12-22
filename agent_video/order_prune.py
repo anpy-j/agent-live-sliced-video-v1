@@ -2,7 +2,7 @@
 """S4 编排审校与去水精简（order_prune）。
 
 - 默认 ``protect_hook=True``（保持 V1 兼容语义，不动 Hook）；
-- V1-b 传入 ``protect_hook=False``：允许对弱 Hook / 啰嗦 Hook 做审校精简，
+- 爆款精剪（``pro_cut``）传入 ``protect_hook=False``：允许对弱 Hook / 啰嗦 Hook 做审校精简，
   同时硬性保证成片始终保留至少 1 段有效 Hook，绝不把开头删空；
 - 支持去重/去空泛夸赞/去低信息增益水段，以及总时长硬上限下的非核心段尾部优先安全裁剪。
 """

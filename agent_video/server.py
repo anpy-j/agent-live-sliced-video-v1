@@ -277,7 +277,7 @@ class Application:
         return self._create_direct_job(payload)
 
     @staticmethod
-    def _extract_v1b_config(payload: dict[str, Any], job_id: str) -> dict[str, Any]:
+    def _extract_pro_cut_config(payload: dict[str, Any], job_id: str) -> dict[str, Any]:
         cfg: dict[str, Any] = {"version": 1, "job_id": job_id}
         for key in ("angle", "force_refresh", "force_refresh_s1", "force_refresh_s3",
                     "plugins", "postprocess", "strip_metadata", "dedup_visual"):
@@ -286,7 +286,7 @@ class Application:
         return cfg
 
     def _create_direct_job(self, payload: dict[str, Any]) -> dict[str, Any]:
-        from .pipeline_versions import V1B_DEFAULT_TARGET_STR, normalize_version
+        from .pipeline_versions import PRO_CUT_DEFAULT_TARGET_STR, normalize_version
         version = normalize_version(payload.get("pipeline_version"))
         source = Path(str(payload.get("source_path", ""))).expanduser().resolve()
         if not source.is_file():
@@ -309,7 +309,7 @@ class Application:
         elif target_seconds_str:
             target_seconds = target_seconds_str
         else:
-            target_seconds = V1B_DEFAULT_TARGET_STR if version == "v1-b" else "70-90"
+            target_seconds = PRO_CUT_DEFAULT_TARGET_STR if version == "pro_cut" else "70-90"
         raw_export = payload.get("export_dir")
         if raw_export is None or not str(raw_export).strip():
             raw_export = self.store.get_setting("export_dir")
@@ -332,20 +332,20 @@ class Application:
         edit_name = f"{job_id}-{self._path_slug(title, 48)}"
         workspace = source_workspace / "edits" / edit_name
         workspace.mkdir(parents=True, exist_ok=True)
-        if version == "v1-b":
-            v1b_cfg = self._extract_v1b_config(payload, job_id)
-            (workspace / "v1b_config.json").write_text(
-                json.dumps(v1b_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+        if version == "pro_cut":
+            pro_cut_cfg = self._extract_pro_cut_config(payload, job_id)
+            (workspace / "pro_cut_config.json").write_text(
+                json.dumps(pro_cut_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            from .pipeline_v1b.config import resolve_plugins
-            self.store.configure_plugin_stages(job_id, bool(resolve_plugins(v1b_cfg)["semantic_groups"]))
+            from .pipeline_pro_cut.config import resolve_plugins
+            self.store.configure_plugin_stages(job_id, bool(resolve_plugins(pro_cut_cfg)["semantic_groups"]))
         self.store.update_job(job_id, workspace=str(workspace))
         self.runner.enqueue(job_id)
         return self.store.get_job(job_id) or {"id": job_id}
 
     def _create_timeline_job(self, payload: dict[str, Any], *,
                              job_type: str = "timeline") -> dict[str, Any]:
-        from .pipeline_versions import V1B_DEFAULT_TARGET_STR, normalize_version
+        from .pipeline_versions import PRO_CUT_DEFAULT_TARGET_STR, normalize_version
         from .timeline import load_virtual_timeline
         version = normalize_version(payload.get("pipeline_version"))
         target = (payload.get("draft_path") or payload.get("timeline_path") or
@@ -389,7 +389,7 @@ class Application:
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"目标时长格式错误: {exc}") from exc
             else:
-                target_seconds = target_seconds_str or (V1B_DEFAULT_TARGET_STR if version == "v1-b" else "70-90")
+                target_seconds = target_seconds_str or (PRO_CUT_DEFAULT_TARGET_STR if version == "pro_cut" else "70-90")
 
         raw_export = payload.get("export_dir")
         if raw_export is None or not str(raw_export).strip():
@@ -445,13 +445,13 @@ class Application:
                 "check_compliance": False,
                 "dedupe_visual": False,
             }, ensure_ascii=False, indent=2), encoding="utf-8")
-        if version == "v1-b":
-            v1b_cfg = self._extract_v1b_config(payload, job_id)
-            (workspace / "v1b_config.json").write_text(
-                json.dumps(v1b_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+        if version == "pro_cut":
+            pro_cut_cfg = self._extract_pro_cut_config(payload, job_id)
+            (workspace / "pro_cut_config.json").write_text(
+                json.dumps(pro_cut_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            from .pipeline_v1b.config import resolve_plugins
-            self.store.configure_plugin_stages(job_id, bool(resolve_plugins(v1b_cfg)["semantic_groups"]))
+            from .pipeline_pro_cut.config import resolve_plugins
+            self.store.configure_plugin_stages(job_id, bool(resolve_plugins(pro_cut_cfg)["semantic_groups"]))
         self.store.update_job(job_id, workspace=str(workspace))
         self.runner.enqueue(job_id)
         return self.store.get_job(job_id) or {"id": job_id}
@@ -541,7 +541,7 @@ class Application:
         return {
             "drafts": drafts,
             "folders": library["folders"],
-            "pipeline_versions": ["v1", "v1-b", "v2", "v3"],
+            "pipeline_versions": ["v1", "pro_cut", "v2", "v3"],
             "default_pipeline_version": "v1",
             "defaults": {
                 "target_min": 120,

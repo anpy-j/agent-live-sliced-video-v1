@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 跨任务共享缓存（S1 / S3 落盘至素材根目录 shared/）。"""
+"""爆款精剪（pro_cut）跨任务共享缓存（S1 / S3 落盘至素材根目录 shared/）。"""
 from __future__ import annotations
 
 import copy
@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from .. import s1_cache
 
-S3_SCHEMA_VERSION = "v1b-s3-v1"
+S3_SCHEMA_VERSION = "pro-cut-s3-v1"
 
 
 def _utc_now() -> str:
@@ -113,7 +113,7 @@ def load_s1_timeline(shared_dir: Path, workspace: Path,
         except (OSError, ValueError, TypeError, KeyError):
             pass
 
-    # 兼容复用已有 V1 / V1-b 的 edits/*/s1-cache.json（及迁移后的同源草稿目录）
+    # 兼容复用已有 V1 / 爆款精剪的 edits/*/s1-cache.json（及迁移后的同源草稿目录）
     prepared_key, reused_from = s1_cache.prepare(workspace, virtual_timeline, "v1")
     clauses_path = workspace / "clauses.json"
     if reused_from is not None and clauses_path.is_file():
@@ -163,10 +163,10 @@ def s3_cache_key(filtered_clauses: list[dict[str, Any]],
                  merge_max: float,
                  vocab_fingerprint: str | None = None,
                  schema_version: str = S3_SCHEMA_VERSION) -> str:
-    """计算 V1-b S3 确定性缓存指纹。
+    """计算爆款精剪（pro_cut）S3 确定性缓存指纹。
 
     覆盖：S2 过滤后的子句集合哈希 + 规则快照哈希 + product_name +
-    AI engine/provider/model + merge 区间 + V1-b S3 prompt/schema 版本号。
+    AI engine/provider/model + merge 区间 + 爆款精剪 S3 prompt/schema 版本号。
     """
     canonical_clauses = [
         {

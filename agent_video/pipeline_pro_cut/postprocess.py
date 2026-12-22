@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 抖音去重与配乐后处理接通（复用 agent_video/postprocess/，无素材时优雅降级）。"""
+"""爆款精剪（pro_cut）抖音去重与配乐后处理接通（复用 agent_video/postprocess/，无素材时优雅降级）。"""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,7 @@ from ..pipeline.run import next_available_output
 
 SETUP_HINT = (
     "补配方法：在「视频后处理」页面（#/postprocess）生成或扫描画中画视频/图片素材文件夹，"
-    "并导入或生成配乐（BGM）音频后，V1-b 将自动叠加画中画、旋转图、进度条、贴纸与低音量 BGM。"
+    "并导入或生成配乐（BGM）音频后，爆款精剪将自动叠加画中画、旋转图、进度条、贴纸与低音量 BGM。"
 )
 
 _BUILTIN_STICKER_NAMES = {"闪烁星星.gif", "呼吸光环.gif"}
@@ -170,14 +170,14 @@ def _discover_options(service: Any, *, seed_key: str,
     return options, applied, missing
 
 
-def apply_v1b_postprocess(base_video: str | Path,
-                          workdir: str | Path,
-                          project_root: str | Path | None = None,
-                          *,
-                          enabled: bool = True,
-                          seed_key: str = "",
-                          overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-    """在 V1-b 基础去重成片完成后自动执行抖音去重 + 配乐后处理。
+def apply_pro_cut_postprocess(base_video: str | Path,
+                              workdir: str | Path,
+                              project_root: str | Path | None = None,
+                              *,
+                              enabled: bool = True,
+                              seed_key: str = "",
+                              overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """在爆款精剪基础去重成片完成后自动执行抖音去重 + 配乐后处理。
 
     - 若后处理素材池未就绪或执行出错，绝不抛出异常中断任务，优雅降级输出基础去重成片；
     - 成功时同时保留基础成片 ``base_output`` 与后处理成片 ``final_output``，方便对比。
@@ -250,7 +250,7 @@ def apply_v1b_postprocess(base_video: str | Path,
             "final_output": post_rel,
             "postprocessed_output": post_rel,
         }
-    except Exception as exc:  # noqa: BLE001 - 后处理异常必须优雅降级，不得导致 V1-b 任务失败
+    except Exception as exc:  # noqa: BLE001 - 后处理异常必须优雅降级，不得导致爆款精剪任务失败
         return {
             "status": "degraded",
             "applied_effects": [],

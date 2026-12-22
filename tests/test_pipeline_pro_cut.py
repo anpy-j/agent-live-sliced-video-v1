@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Comprehensive tests for V1-b independent pipeline and V1 zero-regression."""
+"""Comprehensive tests for 爆款精剪 (pro_cut) independent pipeline and V1 zero-regression."""
 from __future__ import annotations
 
 import copy
@@ -19,15 +19,15 @@ from agent_video import breath, order_prune, rule_pipeline
 from agent_video.db import Store
 from agent_video.engine.scripts import render_multi
 from agent_video.pipeline import render as pipeline_render
-from agent_video.pipeline_v1b import cache as v1b_cache
-from agent_video.pipeline_v1b import history as v1b_history
-from agent_video.pipeline_v1b import postprocess as v1b_postprocess
-from agent_video.pipeline_v1b import prompts as v1b_prompts
-from agent_video.pipeline_v1b import run as v1b_run
-from agent_video.pipeline_v1b import selection as v1b_selection
+from agent_video.pipeline_pro_cut import cache as pro_cut_cache
+from agent_video.pipeline_pro_cut import history as pro_cut_history
+from agent_video.pipeline_pro_cut import postprocess as pro_cut_postprocess
+from agent_video.pipeline_pro_cut import prompts as pro_cut_prompts
+from agent_video.pipeline_pro_cut import run as pro_cut_run
+from agent_video.pipeline_pro_cut import selection as pro_cut_selection
 from agent_video.pipeline_versions import (
-    V1B_DEFAULT_TARGET,
-    V1B_DEFAULT_TARGET_STR,
+    PRO_CUT_DEFAULT_TARGET,
+    PRO_CUT_DEFAULT_TARGET_STR,
     normalize_version,
     stages_for,
 )
@@ -87,14 +87,14 @@ def _mock_judge_response(ids: list[int]) -> dict:
 
 
 class Module0VersionRegistrationTest(unittest.TestCase):
-    def test_normalize_version_supports_v1b_variants_and_keeps_v1_default(self):
+    def test_normalize_version_supports_pro_cut_variants_and_keeps_v1_default(self):
         self.assertEqual(normalize_version(), "v1")
-        for raw in ("v1-b", "V1-b", "V1-B", "v1_b", "V1_B"):
-            self.assertEqual(normalize_version(raw), "v1-b")
+        for raw in ("pro_cut", "PRO_CUT", "pro-cut", "PRO-CUT", "Pro-Cut"):
+            self.assertEqual(normalize_version(raw), "pro_cut")
         with self.assertRaises(ValueError):
             normalize_version("v4")
 
-    def test_v1b_job_creation_defaults_and_v1_untouched(self):
+    def test_pro_cut_job_creation_defaults_and_v1_untouched(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "clip.mp4"
@@ -114,44 +114,44 @@ class Module0VersionRegistrationTest(unittest.TestCase):
             with patch.dict(os.environ, {"LIVECUT_RULE_PIPELINE": str(rules_path)}):
                 app = Application(root)
                 v1_job = app.create_job({"source_path": str(source)})
-                v1b_job = app.create_job({
+                pro_cut_job = app.create_job({
                     "source_path": str(source),
-                    "pipeline_version": "V1-b",
+                    "pipeline_version": "pro-cut",
                     "angle": "显瘦反差",
                 })
                 self.assertEqual(v1_job["pipeline_version"], "v1")
                 self.assertEqual(v1_job["target_seconds"], "70-90")
                 self.assertEqual(len(v1_job["stages"]), 5)
 
-                self.assertEqual(V1B_DEFAULT_TARGET, (80.0, 100.0))
-                self.assertEqual(V1B_DEFAULT_TARGET_STR, "80-100")
-                self.assertEqual(v1b_job["pipeline_version"], "v1-b")
-                self.assertEqual(v1b_job["target_seconds"], "80-100")
-                stage_ids = [s["stage_id"] for s in v1b_job["stages"]]
+                self.assertEqual(PRO_CUT_DEFAULT_TARGET, (80.0, 100.0))
+                self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, "80-100")
+                self.assertEqual(pro_cut_job["pipeline_version"], "pro_cut")
+                self.assertEqual(pro_cut_job["target_seconds"], "80-100")
+                stage_ids = [s["stage_id"] for s in pro_cut_job["stages"]]
                 self.assertEqual(stage_ids, ["asr", "filter", "judge", "claim_extract", "claim_group", "order", "render"])
                 # Verify rule_pipeline.json was NOT modified
                 self.assertEqual(json.loads(rules_path.read_text(encoding="utf-8")), original_rules)
-                # Verify v1b_config.json saved
-                cfg = json.loads((Path(v1b_job["workspace"]) / "v1b_config.json").read_text(encoding="utf-8"))
+                # Verify pro_cut_config.json saved
+                cfg = json.loads((Path(pro_cut_job["workspace"]) / "pro_cut_config.json").read_text(encoding="utf-8"))
                 self.assertEqual(cfg["angle"], "显瘦反差")
-                # Remix rejected on v1-b
+                # Remix rejected on pro_cut
                 with self.assertRaises(ValueError):
-                    app.create_job({"job_type": "remix", "pipeline_version": "v1-b"})
+                    app.create_job({"job_type": "remix", "pipeline_version": "pro_cut"})
 
-    def test_child_router_dispatches_v1b_full_and_stage(self):
+    def test_child_router_dispatches_pro_cut_full_and_stage(self):
         with tempfile.TemporaryDirectory() as temp:
             for stage in (None, "judge"):
                 queue = Mock()
                 with patch("agent_video.runner.os.setsid", create=True), \
-                     patch("agent_video.pipeline_v1b.run.run_pipeline", return_value={"ok": True}) as full_v1b, \
-                     patch("agent_video.pipeline_v1b.run.run_pipeline_stage", return_value={"ok": True}) as stage_v1b:
-                    _run_pipeline_child(queue, "fixture.mp4", temp, (80.0, 100.0), stage, pipeline_version="v1-b")
+                     patch("agent_video.pipeline_pro_cut.run.run_pipeline", return_value={"ok": True}) as full_pro_cut, \
+                     patch("agent_video.pipeline_pro_cut.run.run_pipeline_stage", return_value={"ok": True}) as stage_pro_cut:
+                    _run_pipeline_child(queue, "fixture.mp4", temp, (80.0, 100.0), stage, pipeline_version="pro_cut")
                 if stage:
-                    stage_v1b.assert_called_once()
-                    full_v1b.assert_not_called()
+                    stage_pro_cut.assert_called_once()
+                    full_pro_cut.assert_not_called()
                 else:
-                    full_v1b.assert_called_once()
-                    stage_v1b.assert_not_called()
+                    full_pro_cut.assert_called_once()
+                    stage_pro_cut.assert_not_called()
                 self.assertEqual(queue.put.call_args.args[0][0], "success")
 
 
@@ -216,12 +216,12 @@ class Module1SharedCacheTest(unittest.TestCase):
 
             with patch.dict(os.environ, {"LIVECUT_PINYIN_RULES": str(root / "empty_pinyin.json"),
                                          "LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}), \
-                 patch("agent_video.pipeline_v1b.stages_prepare._default_asr", side_effect=fake_asr), \
-                 patch("agent_video.pipeline_v1b.run.ai_call", side_effect=fake_ai), \
-                 patch("agent_video.pipeline_v1b.stage_render.render_video", side_effect=fake_render), \
+                 patch("agent_video.pipeline_pro_cut.stages_prepare._default_asr", side_effect=fake_asr), \
+                 patch("agent_video.pipeline_pro_cut.run.ai_call", side_effect=fake_ai), \
+                 patch("agent_video.pipeline_pro_cut.stage_render.render_video", side_effect=fake_render), \
                  patch("agent_video.breath.pauses", return_value=[]):
                 # Job 1: cold miss -> runs ASR + S3 judge, writes shared/s1 and shared/s3
-                m1 = v1b_run.run_pipeline(
+                m1 = pro_cut_run.run_pipeline(
                     str(media), str(ws1), product_name="阔腿裤", ai_model="test-model",
                     project_root=root, postprocess_enabled=False,
                 )
@@ -229,11 +229,12 @@ class Module1SharedCacheTest(unittest.TestCase):
                 self.assertEqual(len(judge_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-s3-v1")
                 self.assertTrue(any((source_root / "shared" / "s1").glob("direct-*.json")))
                 self.assertTrue(any((source_root / "shared" / "s3").glob("*.json")))
 
                 # Job 2: same material + same product + same model -> BOTH S1 and S3 HIT!
-                m2 = v1b_run.run_pipeline(
+                m2 = pro_cut_run.run_pipeline(
                     str(media), str(ws2), product_name="阔腿裤", ai_model="test-model",
                     project_root=root, postprocess_enabled=False,
                 )
@@ -243,7 +244,7 @@ class Module1SharedCacheTest(unittest.TestCase):
                 self.assertTrue(m2["cache"]["s3"]["hit"])
 
                 # Job 3: different product_name -> S1 hits, S3 misses (fingerprint changed)
-                m3 = v1b_run.run_pipeline(
+                m3 = pro_cut_run.run_pipeline(
                     str(media), str(ws3), product_name="针织开衫", ai_model="test-model",
                     project_root=root, postprocess_enabled=False,
                 )
@@ -256,12 +257,12 @@ class Module1SharedCacheTest(unittest.TestCase):
                 (ws2 / "judge.checkpoint.json").write_text('{"version": 1, "batches": {"stale": []}}', encoding="utf-8")
                 store = Store(root / "agent.db")
                 jid = store.create_job(title="j2", source_path=str(media), workspace=str(ws2),
-                                       pipeline_version="v1-b", product_name="阔腿裤")
+                                       pipeline_version="pro_cut", product_name="阔腿裤")
                 runner = JobRunner(store, root)
                 runner.rerun_stage(jid, "judge")
                 self.assertFalse((ws2 / "judge.checkpoint.json").exists(), "rerun judge must clear checkpoint")
-                self.assertTrue((ws2 / "v1b_rerun.json").is_file())
-                res = v1b_run.run_pipeline_stage(
+                self.assertTrue((ws2 / "pro_cut_rerun.json").is_file())
+                res = pro_cut_run.run_pipeline_stage(
                     str(media), str(ws2), "judge", product_name="阔腿裤", ai_model="test-model",
                 )
                 self.assertEqual(len(judge_calls), 3, "rerun judge must bypass shared/s3/ and call LLM fresh")
@@ -286,7 +287,7 @@ class Module2GoldenHookQualityAndHistoryTest(unittest.TestCase):
                  "pain_point": "微胖遮胯", "asr_reliable": True, "reason": "强痛点"},
             ]
         }
-        validated = v1b_prompts.validate_v1b_decisions(raw, clauses)
+        validated = pro_cut_prompts.validate_pro_cut_decisions(raw, clauses)
         self.assertFalse(validated[0]["usable"])
         self.assertFalse(validated[1]["usable"])
         self.assertTrue(validated[2]["usable"])
@@ -306,7 +307,7 @@ class Module2GoldenHookQualityAndHistoryTest(unittest.TestCase):
                 c.update(unit=idx, hook_strength=8 if c["id"] == 2 else (2 if c["id"] == 6 else 6),
                          information_gain=7, pain_point="版型", asr_reliable=True)
 
-            all_by_id, body, hooks = v1b_selection.build_v1b_candidates(clauses)
+            all_by_id, body, hooks = pro_cut_selection.build_pro_cut_candidates(clauses)
             # Unit 0 is 7.05s in body, but its 3.0s sub-clause must appear in hook_candidates!
             self.assertGreater(body[0]["end"] - body[0]["start"], 6.0)
             short_hook_for_c0 = next((h for h in hooks if h["members"] == [0]), None)
@@ -326,7 +327,7 @@ class Module2GoldenHookQualityAndHistoryTest(unittest.TestCase):
                     return {"main_product": "阔腿裤", "sections": [{"role": "hook", "ids": [6]}, {"role": "selling_point", "ids": [3, 4]}], "ordered_ids": [6, 3, 4]}
                 return {"main_product": "阔腿裤", "sections": [{"role": "hook", "ids": [short_hook_for_c0["id"]]}, {"role": "selling_point", "ids": [3, 4, 5]}], "ordered_ids": [short_hook_for_c0["id"], 3, 4, 5]}
 
-            from agent_video.pipeline_v1b.stage_order import run_s4_order
+            from agent_video.pipeline_pro_cut.stage_order import run_s4_order
             with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
                 res = run_s4_order(
                     clauses, str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 30.0,
@@ -347,26 +348,26 @@ class Module2GoldenHookQualityAndHistoryTest(unittest.TestCase):
                 {"id": 101, "start": 4.0, "end": 7.0, "text": "小个子显高秘诀", "members": [1], "hook_strength": 8, "information_gain": 7},
             ]
             # Round 1
-            entries0 = v1b_history.load_edit_history(shared)
-            self.assertEqual(v1b_history.choose_angle(entries0), "身材痛点")
-            pool1, info1 = v1b_history.filter_hooks_against_history(hooks, entries0)
+            entries0 = pro_cut_history.load_edit_history(shared)
+            self.assertEqual(pro_cut_history.choose_angle(entries0), "身材痛点")
+            pool1, info1 = pro_cut_history.filter_hooks_against_history(hooks, entries0)
             self.assertEqual([h["id"] for h in pool1], [100, 101])
             self.assertFalse(info1["exhausted"])
-            v1b_history.record_edit_history(shared, job_id="j1", angle="身材痛点", hook_ids=[100], ordered_ids=[100, 2, 3], hook_member_ids=[0], ordered_member_ids=[0, 2, 3])
+            pro_cut_history.record_edit_history(shared, job_id="j1", angle="身材痛点", hook_ids=[100], ordered_ids=[100, 2, 3], hook_member_ids=[0], ordered_member_ids=[0, 2, 3])
 
             # Round 2: hard excludes 100, auto-rotates angle to 显瘦反差
-            entries1 = v1b_history.load_edit_history(shared)
-            self.assertEqual(v1b_history.choose_angle(entries1), "显瘦反差")
-            self.assertEqual(v1b_history.choose_angle(entries1, explicit_angle="场景穿搭"), "场景穿搭")
-            pool2, info2 = v1b_history.filter_hooks_against_history(hooks, entries1)
+            entries1 = pro_cut_history.load_edit_history(shared)
+            self.assertEqual(pro_cut_history.choose_angle(entries1), "显瘦反差")
+            self.assertEqual(pro_cut_history.choose_angle(entries1, explicit_angle="场景穿搭"), "场景穿搭")
+            pool2, info2 = pro_cut_history.filter_hooks_against_history(hooks, entries1)
             self.assertEqual([h["id"] for h in pool2], [101])
             self.assertFalse(info2["exhausted"])
-            v1b_history.record_edit_history(shared, job_id="j2", angle="显瘦反差", hook_ids=[101], ordered_ids=[101, 4], hook_member_ids=[1], ordered_member_ids=[1, 4])
+            pro_cut_history.record_edit_history(shared, job_id="j2", angle="显瘦反差", hook_ids=[101], ordered_ids=[101, 4], hook_member_ids=[1], ordered_member_ids=[1, 4])
 
             # Round 3: pool exhausted -> rotates by least-used without crashing, records note
-            entries2 = v1b_history.load_edit_history(shared)
-            self.assertEqual(v1b_history.choose_angle(entries2), "场景穿搭")
-            pool3, info3 = v1b_history.filter_hooks_against_history(hooks, entries2)
+            entries2 = pro_cut_history.load_edit_history(shared)
+            self.assertEqual(pro_cut_history.choose_angle(entries2), "场景穿搭")
+            pool3, info3 = pro_cut_history.filter_hooks_against_history(hooks, entries2)
             self.assertEqual(len(pool3), 2)
             self.assertTrue(info3["exhausted"])
             self.assertIn("轮换", info3["note"])
@@ -392,23 +393,23 @@ class Module3PruneBreathAndDurationCapTest(unittest.TestCase):
         v1_res = order_prune.prune_order(sections, by_id, protect_hook=True, max_total_seconds=None)
         self.assertEqual(v1_res["sections"][0]["ids"], [1, 2])
 
-        # V1-b: protect_hook=False prunes weak greeting prefix 1 from hook & enforces 100s hard cap!
-        v1b_res = order_prune.prune_order(sections, by_id, protect_hook=False, max_hook_seconds=5.0, max_total_seconds=100.0)
-        self.assertEqual(v1b_res["sections"][0]["ids"], [2])
-        self.assertLessEqual(v1b_res["total_seconds"], 100.0)
+        # pro_cut: protect_hook=False prunes weak greeting prefix 1 from hook & enforces 100s hard cap!
+        pro_cut_res = order_prune.prune_order(sections, by_id, protect_hook=False, max_hook_seconds=5.0, max_total_seconds=100.0)
+        self.assertEqual(pro_cut_res["sections"][0]["ids"], [2])
+        self.assertLessEqual(pro_cut_res["total_seconds"], 100.0)
         # Non-core cta (6) and styling (5) dropped before core selling_point (3, 4)
-        self.assertNotIn(6, v1b_res["ordered_ids"])
-        self.assertNotIn(5, v1b_res["ordered_ids"])
-        self.assertIn(2, v1b_res["ordered_ids"])
-        self.assertIn(3, v1b_res["ordered_ids"])
-        self.assertIn(4, v1b_res["ordered_ids"])
+        self.assertNotIn(6, pro_cut_res["ordered_ids"])
+        self.assertNotIn(5, pro_cut_res["ordered_ids"])
+        self.assertIn(2, pro_cut_res["ordered_ids"])
+        self.assertIn(3, pro_cut_res["ordered_ids"])
+        self.assertIn(4, pro_cut_res["ordered_ids"])
 
         # Safety guarantee: never empties hook even if all hook items are weak
         weak_only = [{"role": "hook", "ids": [1]}]
         safe_res = order_prune.prune_order(weak_only, by_id, protect_hook=False, max_total_seconds=100.0)
         self.assertEqual(safe_res["sections"][0]["ids"], [1])
 
-    def test_breath_interior_jump_cut_and_v1_backward_compat(self):
+    def test_breath_interior_jump_cut_and_v1_compat(self):
         clips = [{"id": 10, "text": "高腰设计非常显瘦", "start": 0.0, "end": 4.0}]
         words = [{"s": 0.2, "e": 1.4}, {"s": 2.3, "e": 3.7}]
         # Detected pauses: 0.9s interior pause [1.4, 2.3]
@@ -418,18 +419,18 @@ class Module3PruneBreathAndDurationCapTest(unittest.TestCase):
             self.assertEqual(len(v1_report["cleaned_candidates"]), 1)
             self.assertEqual(breath.restore(v1_report, clips), v1_report["cleaned_candidates"])
 
-            v1b_report = breath.calibrate(
+            pro_cut_report = breath.calibrate(
                 clips, "dummy.mp4", words=words,
                 trim_interior_pauses=True, interior_pause_min_sec=0.35,
             )
-            self.assertEqual(v1b_report["version"], 2)
-            self.assertEqual(len(v1b_report["cleaned_candidates"]), 2)
-            p1, p2 = v1b_report["cleaned_candidates"]
+            self.assertEqual(pro_cut_report["version"], 2)
+            self.assertEqual(len(pro_cut_report["cleaned_candidates"]), 2)
+            p1, p2 = pro_cut_report["cleaned_candidates"]
             # Must preserve word boundaries with breathing pad (never cut into [0.2, 1.4] or [2.3, 3.7])
             self.assertGreaterEqual(p1["end"], 1.44)
             self.assertLessEqual(p2["start"], 2.26)
-            self.assertLess(v1b_report["total_seconds"], 3.5)
-            self.assertEqual(breath.restore(v1b_report, clips), v1b_report["cleaned_candidates"])
+            self.assertLess(pro_cut_report["total_seconds"], 3.5)
+            self.assertEqual(breath.restore(pro_cut_report, clips), pro_cut_report["cleaned_candidates"])
 
             # Filler-split consecutive clips sharing the same id must also restore cleanly in v2
             split_clips = [
@@ -446,7 +447,7 @@ class Module3PruneBreathAndDurationCapTest(unittest.TestCase):
 
 
 class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
-    def test_render_multi_flags_default_off_and_v1b_enables_metadata_strip_and_dedup(self):
+    def test_render_multi_flags_default_off_and_pro_cut_enables_metadata_strip_and_dedup(self):
         flt = render_multi.dedup_visual_filter(1080, 1920, seed=12345)
         self.assertIn("scale=", flt)
         self.assertIn("crop=1080:1920", flt)
@@ -468,7 +469,7 @@ class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
             self.assertNotIn("--dedup-visual", captured[-1])
 
             pipeline_render.render_video(
-                "src.mp4", segs, str(Path(temp) / "v1b.mp4"), temp,
+                "src.mp4", segs, str(Path(temp) / "pro_cut.mp4"), temp,
                 strip_metadata=True, dedup_visual=True, dedup_seed=77,
             )
             self.assertIn("--strip-metadata", captured[-1])
@@ -502,7 +503,7 @@ class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
             self.assertNotIn("comment", tags)
 
             # 2) Postprocess with EMPTY/unconfigured material pool -> graceful degradation!
-            degraded = v1b_postprocess.apply_v1b_postprocess(base_out, ws, project_root=root / "empty_proj")
+            degraded = pro_cut_postprocess.apply_pro_cut_postprocess(base_out, ws, project_root=root / "empty_proj")
             self.assertEqual(degraded["status"], "degraded")
             self.assertIn("后处理素材池未就绪", degraded["reason"])
             self.assertTrue(degraded["setup_hint"])
@@ -530,7 +531,7 @@ class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
             finally:
                 svc.close()
 
-            applied = v1b_postprocess.apply_v1b_postprocess(base_out, ws, project_root=proj_root)
+            applied = pro_cut_postprocess.apply_pro_cut_postprocess(base_out, ws, project_root=proj_root)
             self.assertEqual(applied["status"], "applied", applied)
             self.assertIsNotNone(applied["postprocessed_output"])
             self.assertNotEqual(applied["final_output"], applied["base_output"])
@@ -547,11 +548,11 @@ class AdditionalEdgeCasesTest(unittest.TestCase):
         clauses[1].update(unit=0, hook_strength=6, information_gain=7, pain_point="遮小肚子", asr_reliable=True)
         for idx, c in enumerate(clauses[2:], start=1):
             c.update(unit=idx, hook_strength=8 if c["id"] == 2 else 5, information_gain=7, pain_point="版型", asr_reliable=True)
-        all_by_id, _, hooks = v1b_selection.build_v1b_candidates(clauses)
+        all_by_id, _, hooks = pro_cut_selection.build_pro_cut_candidates(clauses)
 
         # Oversized 7.05s hook (unit 0) gets rectified from pool to <= 5.0s
         sections = [{"role": "hook", "ids": [0]}, {"role": "selling_point", "ids": [3, 4]}]
-        fixed_sections, fixed_ids, rectified, note = v1b_selection.rectify_hook_from_pool(
+        fixed_sections, fixed_ids, rectified, note = pro_cut_selection.rectify_hook_from_pool(
             sections, all_by_id, hooks, "阔腿裤", max_hook_seconds=5.0,
         )
         self.assertTrue(rectified)
@@ -573,10 +574,10 @@ class AdditionalEdgeCasesTest(unittest.TestCase):
             )
             tl_root = root / "workspaces" / "timelines" / "tl_demo-abc"
             v1_ws = tl_root / "edits" / "job_v1"
-            v1b_ws = tl_root / "edits" / "job_v1b"
+            pro_cut_ws = tl_root / "edits" / "job_pro_cut"
             shared = tl_root / "shared"
             v1_ws.mkdir(parents=True)
-            v1b_ws.mkdir(parents=True)
+            pro_cut_ws.mkdir(parents=True)
             shared.mkdir(parents=True)
 
             with patch("agent_video.s1_cache.validate_audio_timeline"):
@@ -592,21 +593,21 @@ class AdditionalEdgeCasesTest(unittest.TestCase):
                 (v1_ws / "clauses.json").write_text(json.dumps(clauses_data, ensure_ascii=False), encoding="utf-8")
                 s1_cache.save(v1_ws, key)
 
-                loaded_key, data, reused = v1b_cache.load_s1_timeline(shared, v1b_ws, vt)
+                loaded_key, data, reused = pro_cut_cache.load_s1_timeline(shared, pro_cut_ws, vt)
                 self.assertEqual(loaded_key, key)
                 self.assertIsNotNone(data)
                 self.assertIsNotNone(reused)
-                self.assertTrue(v1b_cache.s1_timeline_cache_path(shared, key).is_file())
+                self.assertTrue(pro_cut_cache.s1_timeline_cache_path(shared, key).is_file())
 
-    def test_jianying_drafts_lists_v1b_while_keeping_v1_default(self):
+    def test_jianying_drafts_lists_pro_cut_while_keeping_v1_default(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             app = Application(root)
             with patch("agent_video.jianying.list_jianying_drafts", return_value=[]):
                 info = app.list_jianying_drafts()
             self.assertEqual(info["default_pipeline_version"], "v1")
-            self.assertIn("v1-b", info["pipeline_versions"])
-            self.assertEqual(info["pipeline_versions"], ["v1", "v1-b", "v2", "v3"])
+            self.assertIn("pro_cut", info["pipeline_versions"])
+            self.assertEqual(info["pipeline_versions"], ["v1", "pro_cut", "v2", "v3"])
 
 
 if __name__ == "__main__":

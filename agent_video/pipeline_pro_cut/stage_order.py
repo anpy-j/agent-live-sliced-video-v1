@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b S3.5（语义归组）与 S4（黄金前 3 秒、防撞车、质量门禁、去水、口头词、句内气口快剪）。"""
+"""爆款精剪（pro_cut）S3.5（语义归组）与 S4（黄金前 3 秒、防撞车、质量门禁、去水、口头词、句内气口快剪）。"""
 from __future__ import annotations
 
 import copy
@@ -15,40 +15,40 @@ from ..pipeline.errors import AIReturnError
 from ..pipeline.run import _sanitize_order_ids
 from . import history
 from .config import StageCallback, dump_json, emit
-from .prompts import MAX_HOOK_SECONDS, build_v1b_order_prompt
+from .prompts import MAX_HOOK_SECONDS, build_pro_cut_order_prompt
 from .selection import (
     audit_order_quality,
-    build_v1b_candidates,
+    build_pro_cut_candidates,
     rectify_hook_from_pool,
-    validate_v1b_order_structure,
+    validate_pro_cut_order_structure,
 )
 
 MAX_QUALITY_REWRITES = 2
 
 
-def _clean_v1b_fillers(selected: list[dict[str, Any]],
-                       clauses: list[dict[str, Any]],
-                       workdir: str,
-                       enabled: bool,
-                       media: str | None = None,
-                       virtual_timeline: Any | None = None) -> dict[str, Any]:
+def _clean_pro_cut_fillers(selected: list[dict[str, Any]],
+                           clauses: list[dict[str, Any]],
+                           workdir: str,
+                           enabled: bool,
+                           media: str | None = None,
+                           virtual_timeline: Any | None = None) -> dict[str, Any]:
     snapshot = filler_rules.load_rules() if enabled else {"revision": "disabled", "rules": []}
     words = filler_rules.load_words(workdir, clauses) if enabled else []
     report = filler_rules.clean_selection(selected, words, snapshot)
     if enabled and media is not None and os.path.isfile(str(media)):
         from ..filler_audio import refine_cleanup
         report = refine_cleanup(report, words, media, virtual_timeline)
-    report["integration"] = {"version": "v1-b", "stage": "S4", "enabled": bool(enabled)}
+    report["integration"] = {"version": "pro_cut", "stage": "S4", "enabled": bool(enabled)}
     dump_json(os.path.join(workdir, "filler-rules.snapshot.json"), report["rules"])
     return report
 
 
-def _calibrate_v1b_breath(clips: list[dict[str, Any]],
-                          media: str,
-                          virtual_timeline: Any | None,
-                          workdir: str,
-                          enabled: bool,
-                          interior_pause_min_sec: float = 0.35) -> dict[str, Any] | None:
+def _calibrate_pro_cut_breath(clips: list[dict[str, Any]],
+                              media: str,
+                              virtual_timeline: Any | None,
+                              workdir: str,
+                              enabled: bool,
+                              interior_pause_min_sec: float = 0.35) -> dict[str, Any] | None:
     if not enabled:
         return None
     words = filler_rules.load_words(workdir, [])
@@ -59,19 +59,19 @@ def _calibrate_v1b_breath(clips: list[dict[str, Any]],
     )
 
 
-def _request_v1b_order(call_fn: Callable,
-                       model: str,
-                       base_prompt: str,
-                       all_by_id: dict[int, dict[str, Any]],
-                       active_hook_pool: list[dict[str, Any]],
-                       target_seconds: tuple[float, float],
-                       grouping: dict[str, Any] | None,
-                       history_sigs: dict[str, Any],
-                       history_exhausted: bool,
-                       product_name: str | None,
-                       workdir: str,
-                       on_stage: StageCallback | None,
-                       ai_timeout: int) -> tuple[dict[str, Any], tuple, dict[str, Any], int]:
+def _request_pro_cut_order(call_fn: Callable,
+                           model: str,
+                           base_prompt: str,
+                           all_by_id: dict[int, dict[str, Any]],
+                           active_hook_pool: list[dict[str, Any]],
+                           target_seconds: tuple[float, float],
+                           grouping: dict[str, Any] | None,
+                           history_sigs: dict[str, Any],
+                           history_exhausted: bool,
+                           product_name: str | None,
+                           workdir: str,
+                           on_stage: StageCallback | None,
+                           ai_timeout: int) -> tuple[dict[str, Any], tuple, dict[str, Any], int]:
     """带 Hook ≤5s、防撞车、global_quality 质量门禁（最多 2 轮自动重写）与时长上限拦截的 S4 请求。"""
     all_candidates_list = list(all_by_id.values())
     _, high = target_seconds
@@ -82,7 +82,7 @@ def _request_v1b_order(call_fn: Callable,
 
     def _structural_validate(raw_data: dict[str, Any]) -> tuple[dict[str, Any], tuple]:
         normalized, _ = _sanitize_order_ids(raw_data, all_candidates_list)
-        validated = validate_v1b_order_structure(
+        validated = validate_pro_cut_order_structure(
             normalized,
             all_by_id,
             excluded_hook_first_ids=history_sigs["first_ids"] if not history_exhausted else None,
@@ -108,7 +108,7 @@ def _request_v1b_order(call_fn: Callable,
             attempts.append({"attempt": attempt + 1, "stage": "structure", "error": str(exc)})
             dump_json(os.path.join(workdir, "order.recovery.json"), {"attempts": attempts})
             if attempt + 1 < max_attempts:
-                emit(on_stage, "order", "start", f"V1-b S4 校验未通过，第 {attempt + 1} 次自动重写：{exc}")
+                emit(on_stage, "order", "start", f"爆款精剪 S4 校验未通过，第 {attempt + 1} 次自动重写：{exc}")
                 feedback = (
                     f"\n【上次编排未通过硬性校验】{exc}。\n"
                     f"请严格遵守：hook 总时长 ≤ {MAX_HOOK_SECONDS:g}s、总时长 ≤ {high:g}s、"
@@ -147,7 +147,7 @@ def _request_v1b_order(call_fn: Callable,
 
         if attempt + 1 < max_attempts:
             reason_text = "；".join(issues_for_retry)
-            emit(on_stage, "order", "start", f"V1-b 质量/时长门禁触发第 {attempt + 1} 轮重写：{reason_text}")
+            emit(on_stage, "order", "start", f"爆款精剪 质量/时长门禁触发第 {attempt + 1} 轮重写：{reason_text}")
             feedback = (
                 f"\n【上次编排未通过质量/时长门禁】{reason_text}。\n"
                 "请更换强身材痛点/显瘦反差/场景痛点开头（严禁寒暄、空泛夸赞、叫卖或悬空指代），"
@@ -179,13 +179,13 @@ def run_s4_order(clauses: list[dict[str, Any]],
                  timeline_extra: dict[str, Any] | None = None,
                  stop_after: str | None = None,
                  on_stage: StageCallback | None = None) -> dict[str, Any]:
-    """执行 V1-b S3.5（语义归组）与 S4（黄金前 3 秒编排、去水、口头词、句内气口快剪）。"""
-    all_by_id, body_candidates, hook_candidates = build_v1b_candidates(clauses)
+    """执行爆款精剪（pro_cut）S3.5（语义归组）与 S4（黄金前 3 秒编排、去水、口头词、句内气口快剪）。"""
+    all_by_id, body_candidates, hook_candidates = build_pro_cut_candidates(clauses)
     if not body_candidates:
-        raise AIReturnError("V1-b 没有可供 S4 编排的候选句单元")
+        raise AIReturnError("爆款精剪没有可供 S4 编排的候选句单元")
 
-    # S3.5 语义归组（V1-b 默认开启，不依赖 data/rule_pipeline.json）
-    sg_config = {"version": "v1-b", "stage": "S3–S4", "enabled": bool(plugins.get("semantic_groups", True))}
+    # S3.5 语义归组（爆款精剪默认开启，不依赖 data/rule_pipeline.json）
+    sg_config = {"version": "pro_cut", "stage": "S3–S4", "enabled": bool(plugins.get("semantic_groups", True))}
     grouping = semantic_groups.prepare(
         body_candidates, workdir, model, ai_timeout, call_fn,
         lambda sid, status, msg: emit(on_stage, sid, status, msg),
@@ -207,12 +207,12 @@ def run_s4_order(clauses: list[dict[str, Any]],
     available = sum(float(c["end"]) - float(c["start"]) for c in body_candidates)
     emit(
         on_stage, "order", "start",
-        f"V1-b 黄金钩子编排（角度：{chosen_angle}，目标 {target_seconds[0]:g}~{target_seconds[1]:g}s，"
+        f"爆款精剪 黄金钩子编排（角度：{chosen_angle}，目标 {target_seconds[0]:g}~{target_seconds[1]:g}s，"
         f"Hook 候选 {len(active_hooks)} 条）",
     )
 
     prompt = (
-        build_v1b_order_prompt(
+        build_pro_cut_order_prompt(
             active_hooks, body_candidates, target_seconds,
             angle=chosen_angle, product_name=product_name,
             available=available, body_usage=body_usage,
@@ -220,7 +220,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         + semantic_groups.order_suffix(grouping)
     )
 
-    _, validated, quality, order_calls = _request_v1b_order(
+    _, validated, quality, order_calls = _request_pro_cut_order(
         call_fn, model, prompt, all_by_id, active_hooks, target_seconds,
         grouping, history_sigs, bool(hook_history_info.get("exhausted")),
         product_name, workdir, on_stage, ai_timeout,
@@ -236,7 +236,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
     if hook_rectified:
         emit(on_stage, "order", "start", rectify_note)
 
-    # order_prune：V1-b 传入 protect_hook=False + 硬时长上限拦截（绝不放行超长成片）
+    # order_prune：爆款精剪传入 protect_hook=False + 硬时长上限拦截（绝不放行超长成片）
     if plugins.get("order_prune", True):
         prune_report = order_prune.prune_order(
             sections, all_by_id,
@@ -277,13 +277,13 @@ def run_s4_order(clauses: list[dict[str, Any]],
 
     # S4 后置：口头词清理 + 气口快剪（含句内停顿 Jump Cut）
     selected_candidates = [copy.deepcopy(all_by_id[cid]) for cid in ordered_ids]
-    cleanup = _clean_v1b_fillers(
+    cleanup = _clean_pro_cut_fillers(
         selected_candidates, clauses, workdir,
         enabled=bool(plugins.get("filler", True)),
         media=media, virtual_timeline=virtual_timeline,
     )
     cleaned_clips = cleanup["cleaned_candidates"]
-    breath_report = _calibrate_v1b_breath(
+    breath_report = _calibrate_pro_cut_breath(
         cleaned_clips, media, virtual_timeline, workdir,
         enabled=bool(plugins.get("breath", True)),
         interior_pause_min_sec=0.35,
@@ -308,7 +308,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
 
     result = {
         "stage": "order",
-        "pipeline_version": "v1-b",
+        "pipeline_version": "pro_cut",
         "main_product": main_product,
         "angle": chosen_angle,
         "sections": sections,
@@ -335,6 +335,6 @@ def run_s4_order(clauses: list[dict[str, Any]],
     dump_json(os.path.join(workdir, "order.json"), result)
     emit(
         on_stage, "order", "done",
-        f"V1-b 编排完成（角度：{chosen_angle}，Hook {hook_duration:.2f}s，共 {len(final_clips)} 段 / {total_seconds:.2f}s）",
+        f"爆款精剪编排完成（角度：{chosen_angle}，Hook {hook_duration:.2f}s，共 {len(final_clips)} 段 / {total_seconds:.2f}s）",
     )
     return result

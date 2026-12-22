@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 上游阶段：S1 共享缓存转写、S2 规则粗筛、S3 女装量化评分与共享缓存。"""
+"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、S3 女装量化评分与共享缓存。"""
 from __future__ import annotations
 
 import copy
@@ -28,7 +28,7 @@ from ..pipeline.units import DEFAULT_MERGE_MAX, DEFAULT_MERGE_MIN, DEFAULT_SILEN
 from ..s1_cache import direct_input_key, seal_direct_snapshot
 from . import cache
 from .config import StageCallback, ai_config_snapshot, dump_json, emit
-from .prompts import V1B_DECISION_SCHEMA, build_v1b_judge_prompt, validate_v1b_decisions
+from .prompts import PRO_CUT_DECISION_SCHEMA, build_pro_cut_judge_prompt, validate_pro_cut_decisions
 
 
 def run_s1_with_cache(media: str,
@@ -45,7 +45,7 @@ def run_s1_with_cache(media: str,
                       force_refresh_s1: bool = False,
                       on_stage: StageCallback | None = None
                       ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict] | None, dict[str, Any]]:
-    """执行 V1-b S1：优先命中 shared/s1/（支持 timeline 与 direct），跳过重复 ASR。"""
+    """执行爆款精剪 S1：优先命中 shared/s1/（支持 timeline 与 direct），跳过重复 ASR。"""
     ws = Path(workdir)
     timeline_path = ws / "timeline.json"
     clauses_path = ws / "clauses.json"
@@ -72,7 +72,7 @@ def run_s1_with_cache(media: str,
                 reused_source = str(cached_path)
 
     if cached is not None:
-        emit(on_stage, "asr", "start", "命中 V1-b S1 共享缓存，复用已有转写与子句切分")
+        emit(on_stage, "asr", "start", "命中爆款精剪 S1 共享缓存，复用已有转写与子句切分")
         timeline = copy.deepcopy(cached)
         timeline["source"] = source_name
         clauses = timeline["clauses"]
@@ -137,7 +137,7 @@ def run_s1_with_cache(media: str,
     dump_json(timeline_path, timeline)
     dump_json(clauses_path, timeline)
 
-    # 写入 shared/s1/ 供后续同素材 V1-b 任务复用
+    # 写入 shared/s1/ 供后续同素材爆款精剪任务复用
     if virtual_timeline is not None:
         if timeline_key is None:
             from .. import s1_cache
@@ -161,7 +161,7 @@ def run_s2_filter(clauses: list[dict[str, Any]],
                   pinyin_enabled: bool = True,
                   on_stage: StageCallback | None = None
                   ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    emit(on_stage, "filter", "start", "V1-b 规则粗筛（违禁/价格/尺码/库存/品牌/去重）")
+    emit(on_stage, "filter", "start", "爆款精剪 规则粗筛（违禁/价格/尺码/库存/品牌/去重）")
     pinyin_snapshot = load_pinyin_rules() if pinyin_enabled else {"revision": "disabled", "rules": []}
     dump_json(os.path.join(workdir, "pinyin-rules.snapshot.json"), pinyin_snapshot)
     filter_clauses(clauses, min_duration=min_duration, pinyin_rules=pinyin_snapshot)
@@ -179,9 +179,9 @@ def run_s2_filter(clauses: list[dict[str, Any]],
 def _judge_batch_once(call_fn: Callable, model: str, batch: list[dict[str, Any]],
                       product_name: str | None, timeout: int) -> dict[int, dict[str, Any]]:
     members = [clause for unit in batch for clause in unit["members"]]
-    with response_check(lambda data: validate_v1b_decisions(data, members)):
-        data = call_fn(model, build_v1b_judge_prompt(batch, product_name), V1B_DECISION_SCHEMA, timeout)
-    return validate_v1b_decisions(data, members)
+    with response_check(lambda data: validate_pro_cut_decisions(data, members)):
+        data = call_fn(model, build_pro_cut_judge_prompt(batch, product_name), PRO_CUT_DECISION_SCHEMA, timeout)
+    return validate_pro_cut_decisions(data, members)
 
 
 def _run_judge_batches(call_fn: Callable, model: str, batches: list[list[dict[str, Any]]],
@@ -199,15 +199,15 @@ def _run_judge_batches(call_fn: Callable, model: str, batches: list[list[dict[st
             from ..ai_contract import json_prompt
             checkpoint_key = on_batch.key(
                 model,
-                json_prompt(build_v1b_judge_prompt(batch, product_name), V1B_DECISION_SCHEMA),
-                V1B_DECISION_SCHEMA,
+                json_prompt(build_pro_cut_judge_prompt(batch, product_name), PRO_CUT_DECISION_SCHEMA),
+                PRO_CUT_DECISION_SCHEMA,
             )
             with lock:
                 cached = on_batch.lookup(checkpoint_key)
             if cached is not None:
                 members = [clause for unit in batch for clause in unit["members"]]
                 try:
-                    result = validate_v1b_decisions({"decisions": cached}, members)
+                    result = validate_pro_cut_decisions({"decisions": cached}, members)
                 except AIReturnError:
                     pass
                 else:
@@ -265,7 +265,7 @@ def run_s3_judge(clauses: list[dict[str, Any]],
                  timeline_extra: dict[str, Any] | None = None,
                  on_stage: StageCallback | None = None
                  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, dict[str, Any]]:
-    """执行 V1-b S3：优先命中 shared/s3/；强刷/重跑时先清 judge.checkpoint.json 并绕过旧缓存。"""
+    """执行爆款精剪 S3：优先命中 shared/s3/；强刷/重跑时先清 judge.checkpoint.json 并绕过旧缓存。"""
     usable = [c for c in clauses if c.get("usable")]
     if not usable:
         raise RuleFilterEmpty("S2 数据中没有可供 AI 判定的子句")
@@ -290,11 +290,11 @@ def run_s3_judge(clauses: list[dict[str, Any]],
     decisions: dict[int, dict[str, Any]] | None = None
     hit_path: Path | None = None
     if not force_refresh_s3:
-        decisions, hit_path = cache.load_s3_cache(shared_dir, fingerprint, usable, validate_v1b_decisions)
+        decisions, hit_path = cache.load_s3_cache(shared_dir, fingerprint, usable, validate_pro_cut_decisions)
 
     judge_calls = 0
     if decisions is not None:
-        emit(on_stage, "judge", "start", f"命中 V1-b S3 共享缓存（{len(usable)} 条子句），跳过 LLM 重跑")
+        emit(on_stage, "judge", "start", f"命中爆款精剪 S3 共享缓存（{len(usable)} 条子句），跳过 LLM 重跑")
         s3_status.update({"hit": True, "path": str(hit_path)})
         writer = progress_writer(workdir)
         writer(decisions)
@@ -303,7 +303,7 @@ def run_s3_judge(clauses: list[dict[str, Any]],
         refresh_note = "（强制刷新，已清理旧断点并绕过 shared/s3/）" if force_refresh_s3 else ""
         emit(
             on_stage, "judge", "start",
-            f"V1-b 女装语义评分判定（{len(usable)} 条子句 / {len(units)} 个句单元 / {len(batches)} 批）{refresh_note}",
+            f"爆款精剪 女装语义评分判定（{len(usable)} 条子句 / {len(units)} 个句单元 / {len(batches)} 批）{refresh_note}",
         )
         decisions, judge_calls = _run_judge_batches(
             call_fn, model, batches, product_name, ai_timeout,
@@ -334,8 +334,8 @@ def run_s3_judge(clauses: list[dict[str, Any]],
 
     judged = [c for c in clauses if c.get("usable")]
     if not judged:
-        raise AIReturnError("V1-b S3 判定后没有任何可用子句")
+        raise AIReturnError("爆款精剪 S3 判定后没有任何可用子句")
 
     cache_label = "（命中 shared/s3/ 缓存）" if s3_status["hit"] else "（已写入 shared/s3/）"
-    emit(on_stage, "judge", "done", f"V1-b 判定后剩 {len(judged)}/{len(usable)} 条可用子句 {cache_label}")
+    emit(on_stage, "judge", "done", f"爆款精剪 判定后剩 {len(judged)}/{len(usable)} 条可用子句 {cache_label}")
     return judged, units, judge_calls, s3_status

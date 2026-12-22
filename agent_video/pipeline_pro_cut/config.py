@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 默认插件配置、任务级配置加载与通用工具。"""
+"""爆款精剪（pro_cut）默认插件配置、任务级配置加载与通用工具。"""
 from __future__ import annotations
 
 import copy
@@ -10,12 +10,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..pipeline.errors import PipelineError
-from ..pipeline_versions import V1B_DEFAULT_TARGET
+from ..pipeline_versions import PRO_CUT_DEFAULT_TARGET
 
-DEFAULT_TARGET = V1B_DEFAULT_TARGET
+DEFAULT_TARGET = PRO_CUT_DEFAULT_TARGET
 StageCallback = Callable[[str, str, str], None]
 
-V1B_DEFAULT_PLUGINS: dict[str, bool] = {
+PRO_CUT_DEFAULT_PLUGINS: dict[str, bool] = {
     "semantic_groups": True,
     "order_prune": True,
     "filler": True,
@@ -63,9 +63,9 @@ def load_required(path: str | Path, label: str) -> dict[str, Any]:
     return value
 
 
-def load_v1b_job_config(workdir: str | Path) -> dict[str, Any]:
-    """读取任务目录内可选的 v1b_config.json（不影响 data/rule_pipeline.json）。"""
-    path = Path(workdir) / "v1b_config.json"
+def load_pro_cut_job_config(workdir: str | Path) -> dict[str, Any]:
+    """读取任务目录内可选的 pro_cut_config.json（不影响 data/rule_pipeline.json）。"""
+    path = Path(workdir) / "pro_cut_config.json"
     if not path.is_file():
         return {}
     try:
@@ -77,7 +77,7 @@ def load_v1b_job_config(workdir: str | Path) -> dict[str, Any]:
 
 def consume_rerun_flags(workdir: str | Path) -> dict[str, Any]:
     """读取并消费单次重跑标志（如 rerun_stage('judge') 写入的 force_refresh_s3）。"""
-    path = Path(workdir) / "v1b_rerun.json"
+    path = Path(workdir) / "pro_cut_rerun.json"
     if not path.is_file():
         return {}
     try:
@@ -91,8 +91,8 @@ def consume_rerun_flags(workdir: str | Path) -> dict[str, Any]:
 
 def resolve_plugins(job_cfg: dict[str, Any] | None = None,
                     overrides: dict[str, Any] | None = None) -> dict[str, bool]:
-    """合并 V1-b 默认插件开关（全开）与任务级覆写，完全隔离于 V1 的 rule_pipeline.json。"""
-    resolved = copy.deepcopy(V1B_DEFAULT_PLUGINS)
+    """合并爆款精剪默认插件开关（全开）与任务级覆写，完全隔离于 V1 的 rule_pipeline.json。"""
+    resolved = copy.deepcopy(PRO_CUT_DEFAULT_PLUGINS)
     for source in ((job_cfg or {}).get("plugins"), overrides):
         if isinstance(source, dict):
             for key in resolved:

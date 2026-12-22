@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 黄金前 3 秒候选池、质量门禁（global_quality）与编排校验/纠偏。"""
+"""爆款精剪（pro_cut）黄金前 3 秒候选池、质量门禁（global_quality）与编排校验/纠偏。"""
 from __future__ import annotations
 
 import copy
@@ -16,9 +16,9 @@ def _duration(item: dict[str, Any]) -> float:
     return max(0.0, float(item["end"]) - float(item["start"]))
 
 
-def build_v1b_candidates(clauses: list[dict[str, Any]]
-                         ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """构建 V1-b 双层候选池：
+def build_pro_cut_candidates(clauses: list[dict[str, Any]]
+                             ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """构建爆款精剪双层候选池：
     - ``body_candidates``：完整句单元候选（保持正文流畅）
     - ``hook_candidates``：额外提供的短句/子句级（1.5–4.5s）Hook 专用池，打破 4–8s 单元不可拆限制。
 
@@ -220,24 +220,24 @@ def audit_order_quality(sections: list[dict[str, Any]],
     }
 
 
-def validate_v1b_order_structure(data: dict[str, Any],
-                                 all_by_id: dict[int, dict[str, Any]],
-                                 *,
-                                 excluded_hook_first_ids: set[int] | None = None,
-                                 excluded_hook_first_members: set[int] | None = None,
-                                 excluded_hook_combos: set[tuple[int, ...]] | None = None,
-                                 excluded_hook_member_combos: set[tuple[int, ...]] | None = None,
-                                 max_hook_seconds: float = MAX_HOOK_SECONDS,
-                                 enforce_hook_history: bool = True,
-                                 enforce_max_hook: bool = True
-                                 ) -> tuple[str, list[int], float, list[dict[str, Any]], float]:
-    """校验 V1-b S4 结构、成员无重叠、Hook ≤5.0s 与 Hook 防撞车约束。"""
+def validate_pro_cut_order_structure(data: dict[str, Any],
+                                     all_by_id: dict[int, dict[str, Any]],
+                                     *,
+                                     excluded_hook_first_ids: set[int] | None = None,
+                                     excluded_hook_first_members: set[int] | None = None,
+                                     excluded_hook_combos: set[tuple[int, ...]] | None = None,
+                                     excluded_hook_member_combos: set[tuple[int, ...]] | None = None,
+                                     max_hook_seconds: float = MAX_HOOK_SECONDS,
+                                     enforce_hook_history: bool = True,
+                                     enforce_max_hook: bool = True
+                                     ) -> tuple[str, list[int], float, list[dict[str, Any]], float]:
+    """校验爆款精剪 S4 结构、成员无重叠、Hook ≤5.0s 与 Hook 防撞车约束。"""
     main_product = data.get("main_product")
     if not isinstance(main_product, str) or not main_product.strip():
-        raise AIReturnError("V1-b S4 返回缺少 main_product")
+        raise AIReturnError("爆款精剪 S4 返回缺少 main_product")
     raw_sections = data.get("sections")
     if not isinstance(raw_sections, list) or not raw_sections:
-        raise AIReturnError("V1-b S4 返回缺少非空 sections")
+        raise AIReturnError("爆款精剪 S4 返回缺少非空 sections")
 
     sections: list[dict[str, Any]] = []
     flat: list[int] = []
@@ -245,22 +245,22 @@ def validate_v1b_order_structure(data: dict[str, Any],
     hook_count = 0
     for section in raw_sections:
         if not isinstance(section, dict):
-            raise AIReturnError(f"V1-b S4 section 不是对象：{section!r}")
+            raise AIReturnError(f"爆款精剪 S4 section 不是对象：{section!r}")
         role = section.get("role")
         if role not in ORDER_SECTION_ROLES:
-            raise AIReturnError(f"V1-b S4 section role 非法：{role!r}")
+            raise AIReturnError(f"爆款精剪 S4 section role 非法：{role!r}")
         ids = section.get("ids")
         if not isinstance(ids, list) or not ids:
-            raise AIReturnError(f"V1-b S4 section {role} 缺少非空 ids")
+            raise AIReturnError(f"爆款精剪 S4 section {role} 缺少非空 ids")
         section_ids: list[int] = []
         for cid in ids:
             if not isinstance(cid, int) or isinstance(cid, bool) or cid not in all_by_id:
-                raise AIReturnError(f"V1-b S4 sections 含非法/越界 id：{cid!r}")
+                raise AIReturnError(f"爆款精剪 S4 sections 含非法/越界 id：{cid!r}")
             cand_members = [int(m) for m in (all_by_id[cid].get("members") or [cid])]
             overlap = seen_members.intersection(cand_members)
             if overlap:
                 raise AIReturnError(
-                    f"V1-b S4 片段 {cid} 与已选片段存在底层子句重叠 {sorted(overlap)}，禁止同一句话重复出现"
+                    f"爆款精剪 S4 片段 {cid} 与已选片段存在底层子句重叠 {sorted(overlap)}，禁止同一句话重复出现"
                 )
             seen_members.update(cand_members)
             section_ids.append(cid)
@@ -270,17 +270,17 @@ def validate_v1b_order_structure(data: dict[str, Any],
         flat.extend(section_ids)
 
     if len(flat) != len(set(flat)):
-        raise AIReturnError("V1-b S4 sections 的 id 有重复")
+        raise AIReturnError("爆款精剪 S4 sections 的 id 有重复")
     if hook_count != 1 or sections[0]["role"] != "hook":
-        raise AIReturnError("V1-b S4 必须恰好有一个 hook，且位于第一个 section")
+        raise AIReturnError("爆款精剪 S4 必须恰好有一个 hook，且位于第一个 section")
     if any(section["role"] == "cta" for section in sections[:-1]):
-        raise AIReturnError("V1-b S4 cta 只能作为最后一个 section")
+        raise AIReturnError("爆款精剪 S4 cta 只能作为最后一个 section")
 
     ordered_ids = data.get("ordered_ids")
     if not isinstance(ordered_ids, list) or not ordered_ids:
-        raise AIReturnError("V1-b S4 返回缺少非空 ordered_ids")
+        raise AIReturnError("爆款精剪 S4 返回缺少非空 ordered_ids")
     if ordered_ids != flat:
-        raise AIReturnError("V1-b S4 ordered_ids 与 sections 的 ids 拼接不一致")
+        raise AIReturnError("爆款精剪 S4 ordered_ids 与 sections 的 ids 拼接不一致")
 
     hook_ids = sections[0]["ids"]
     hook_duration = round(sum(_duration(all_by_id[cid]) for cid in hook_ids), 3)

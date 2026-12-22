@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 同素材防撞车历史记录（shared/edit_history.json）。"""
+"""爆款精剪（pro_cut）同素材防撞车历史记录（shared/edit_history.json）。"""
 from __future__ import annotations
 
 import json
@@ -43,7 +43,7 @@ def record_edit_history(shared_dir: Path, *,
                         ordered_ids: list[int],
                         hook_member_ids: list[int] | None = None,
                         ordered_member_ids: list[int] | None = None) -> dict[str, Any]:
-    """原子追加本次 V1-b 成片编排记录到 shared/edit_history.json。"""
+    """原子追加本次爆款精剪成片编排记录到 shared/edit_history.json。"""
     entry = {
         "job_id": str(job_id),
         "created_at": _utc_now(),

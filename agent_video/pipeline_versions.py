@@ -11,31 +11,31 @@ V2_STAGES = [
 ]
 
 
-V1B_STAGE_NAMES = {
+PRO_CUT_STAGE_NAMES = {
     "asr": "语音转写与切分",
     "filter": "规则粗筛",
-    "judge": "V1-b 语义评分判定",
-    "order": "V1-b 黄金钩子编排",
-    "render": "V1-b 渲染与后处理",
+    "judge": "爆款精剪 语义评分判定",
+    "order": "爆款精剪 黄金钩子编排",
+    "render": "爆款精剪 渲染与后处理",
 }
 
-V1B_DEFAULT_TARGET = (80.0, 100.0)
-V1B_DEFAULT_TARGET_STR = "80-100"
+PRO_CUT_DEFAULT_TARGET = (80.0, 100.0)
+PRO_CUT_DEFAULT_TARGET_STR = "80-100"
 
 
 def normalize_version(value: object = None) -> str:
     version = "v1" if value is None else str(value).strip().lower()
-    if version == "v1_b":
-        version = "v1-b"
-    if version not in {"v1", "v1-b", "v2", "v3"}:
-        raise ValueError("剪辑版本必须是 V1、V1-b、V2 或 V3")
+    if version == "pro-cut":
+        version = "pro_cut"
+    if version not in {"v1", "pro_cut", "v2", "v3"}:
+        raise ValueError("剪辑版本必须是 V1、爆款精剪(pro_cut)、V2 或 V3")
     return version
 
 
 def stages_for(version: object, legacy: list) -> list:
     version = normalize_version(version)
-    if version == "v1-b":
-        return [(sid, V1B_STAGE_NAMES.get(sid, name), pos) for sid, name, pos in legacy]
+    if version == "pro_cut":
+        return [(sid, PRO_CUT_STAGE_NAMES.get(sid, name), pos) for sid, name, pos in legacy]
     if version == "v2":
         return V2_STAGES
     if version == "v3":

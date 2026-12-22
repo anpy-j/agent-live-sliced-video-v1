@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V1-b 独立管线入口（薄编排层，不修改原 V1 任何逻辑与默认配置）。"""
+"""爆款精剪（pro_cut）独立管线入口（薄编排层，不修改原 V1 任何逻辑与默认配置）。"""
 from __future__ import annotations
 
 import copy
@@ -26,7 +26,7 @@ from .config import (
     consume_rerun_flags,
     dump_json,
     load_required,
-    load_v1b_job_config,
+    load_pro_cut_job_config,
     resolve_plugins,
 )
 from .stage_order import run_s4_order
@@ -70,15 +70,15 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
                        dedup_visual: bool | None = None,
                        postprocess_enabled: bool | None = None,
                        job_id: str | None = None) -> dict[str, Any]:
-    """V1-b 单节点重跑（filter / judge / claim_extract / claim_group / order / render）。"""
+    """爆款精剪（pro_cut）单节点重跑（filter / judge / claim_extract / claim_group / order / render）。"""
     if stage not in {"filter", "judge", "order", "render"} | PLUGIN_IDS:
-        raise PipelineError(f"V1-b 不支持单节点重跑：{stage}")
+        raise PipelineError(f"爆款精剪不支持单节点重跑：{stage}")
 
     media = os.path.abspath(media)
     workdir = os.path.abspath(workdir)
     activate_account_vocab()
 
-    job_cfg = load_v1b_job_config(workdir)
+    job_cfg = load_pro_cut_job_config(workdir)
     rerun_flags = consume_rerun_flags(workdir)
     resolved_plugins = resolve_plugins(job_cfg, plugins)
     shared = cache.resolve_shared_dir(workdir, shared_dir)
@@ -102,7 +102,7 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
             "source": source_name, "duration": duration,
             "clauses": copy.deepcopy(base["clauses"]),
         })
-        return {"stage": stage, "pipeline_version": "v1-b", "clauses": len(clauses), "usable": len(usable)}
+        return {"stage": stage, "pipeline_version": "pro_cut", "clauses": len(clauses), "usable": len(usable)}
 
     if stage == "judge":
         filtered = load_required(os.path.join(workdir, "clauses.filtered.json"), "S2 规则粗筛数据")
@@ -113,7 +113,7 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
             json.loads(Path(pinyin_path).read_text(encoding="utf-8"))
             if os.path.isfile(pinyin_path) else {"revision": "unknown", "rules": []}
         )
-        # V1-b 单节点重跑 judge 默认强制刷新：清 judge.checkpoint.json 并绕过 shared/s3/ 旧缓存
+        # 爆款精剪单节点重跑 judge 默认强制刷新：清 judge.checkpoint.json 并绕过 shared/s3/ 旧缓存
         refresh = True if force_refresh_s3 is None else bool(force_refresh_s3)
         if rerun_flags.get("force_refresh_s3"):
             refresh = True
@@ -125,7 +125,7 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
             force_refresh_s3=refresh, on_stage=on_stage,
         )
         return {
-            "stage": stage, "pipeline_version": "v1-b",
+            "stage": stage, "pipeline_version": "pro_cut",
             "usable": len(judged), "units": len(units),
             "ai_calls": judge_calls, "s3_cache": s3_status,
         }
@@ -136,7 +136,7 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
         usable = [c for c in clauses if c.get("usable")]
         order_path = os.path.join(workdir, "order.json")
         if not os.path.isfile(order_path):
-            raise PipelineError("V1-b S4 排序结果不存在，请先执行 S4 编排")
+            raise PipelineError("爆款精剪 S4 排序结果不存在，请先执行 S4 编排")
         order_data = json.loads(Path(order_path).read_text(encoding="utf-8"))
         clips = restore_order_clips(order_data)
         post_cfg = job_cfg.get("postprocess")
@@ -211,13 +211,13 @@ def run_pipeline(media: str, workdir: str, *,
                  dedup_visual: bool | None = None,
                  postprocess_enabled: bool | None = None,
                  job_id: str | None = None) -> dict[str, Any]:
-    """执行完整 V1-b 管线：S1(共享缓存) → S2 → S3(共享缓存) → S3.5 → S4(黄金3秒/防撞车/去水/气口) → S6(去重渲染+后处理)。"""
+    """执行完整爆款精剪（pro_cut）管线：S1(共享缓存) → S2 → S3(共享缓存) → S3.5 → S4(黄金3秒/防撞车/去水/气口) → S6(去重渲染+后处理)。"""
     media = os.path.abspath(media)
     workdir = os.path.abspath(workdir)
     os.makedirs(workdir, exist_ok=True)
     activate_account_vocab()
 
-    job_cfg = load_v1b_job_config(workdir)
+    job_cfg = load_pro_cut_job_config(workdir)
     rerun_flags = consume_rerun_flags(workdir)
     resolved_plugins = resolve_plugins(job_cfg, plugins)
     shared = cache.resolve_shared_dir(workdir, shared_dir)
