@@ -28,6 +28,29 @@ from agent_video.engine.scripts.prep import is_cjk
 DEFAULT_MIN_DURATION = 0.8
 DEFAULT_MAX_SIMILARITY = 0.9
 _NORMALIZE_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+_NEGATIONS_RE = re.compile(r"[不没无未非]")
+_NUMBERS_RE = re.compile(r"\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万亿]+")
+_HEIGHT_RE = re.compile(r"(\d+)\s*米\s*(\d+)")
+_COLORS_RE = re.compile(
+    r"(?:象牙白|牛油果绿|安可拉红|美拉德|雾霾蓝|复古蓝|水洗蓝|巧克力|"
+    r"奶白色?|米白色?|本白色?|米黄色?|米灰色?|米杏色?|燕麦色?|焦糖色?|"
+    r"卡其色?|奶茶色?|香槟色?|摩卡色?|咖啡色?|豆沙色?|藕粉色?|裸粉色?|"
+    r"皮粉色?|酒红色?|砖红色?|玫红色?|枣红色?|姜黄色?|鹅黄色?|藏青色?|"
+    r"藏蓝色?|宝蓝色?|天蓝色?|水蓝色?|深蓝色?|浅蓝色?|军绿色?|墨绿色?|"
+    r"浅灰色?|深灰色?|炭灰色?|花灰色?|麻灰色?|银灰色?|青灰色?|"
+    r"米色|杏色|卡色|咖色|驼色|棕色|褐色|黑色|白色|灰色|红色|粉色|"
+    r"紫色|蓝色|绿色|黄色|橙色|橘色|金色|银色|青色|"
+    r"黑|白|灰|红|粉|蓝|绿|黄|紫|棕|驼|咖|杏|橙|橘)"
+)
+_CONTENT_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9%]")
+_EFFECTIVE_NON_CJK_RE = re.compile(
+    r"(?<![A-Za-z])oversize(?![A-Za-z])"
+    r"|\d+(?:\.\d+)?%"
+    r"|\d+(?:\.\d+)?\s*(?:cm|mm|kg|g)(?![A-Za-z])"
+    r"|\d+(?:\.\d+)?\s*(?:克|微米)"
+    r"|(?<![A-Za-z])(?:cm|mm|kg|g)(?![A-Za-z])",
+    re.I,
+)
 
 # 显式关闭账号词表（只用通用基础层）的取值。
 _PROFILE_OFF = {"none", "off", "no", "0"}
@@ -60,25 +83,50 @@ def activate_account_vocab(path: str | None = None) -> str | None:
 
 def normalize(text: str) -> str:
     """去掉标点/空白/大小写差异，只留可比较的字符。"""
-    return _NORMALIZE_RE.sub("", text or "").lower()
+    simplified = textnorm.to_simplified(text or "")
+    return _NORMALIZE_RE.sub("", simplified).lower()
+
+
+def _is_non_chinese(text: str) -> bool:
+    """检查有效中文占比：分母去除标点空白，将版型/配比/单位计入有效内容。"""
+    cjk_indices = {idx for idx, char in enumerate(text) if is_cjk(char)}
+    if not cjk_indices:
+        return True
+    content_indices = {m.start() for m in _CONTENT_CHAR_RE.finditer(text)}
+    if not content_indices:
+        return True
+    effective = set(cjk_indices)
+    for match in _EFFECTIVE_NON_CJK_RE.finditer(text):
+        for idx in range(match.start(), match.end()):
+            if idx in content_indices:
+                effective.add(idx)
+    return len(effective) / len(content_indices) < 0.5
+
+
+def _dedup_signature(text: str) -> tuple[str, tuple]:
+    """生成去重键与语义保护签名（否定词、归一后数字、服装颜色词）。"""
+    simplified = textnorm.to_simplified(text or "")
+    normalized_height = _HEIGHT_RE.sub(r"\1.\2", simplified)
+    key = normalize(normalized_height)
+    protected = (
+        tuple(_NEGATIONS_RE.findall(normalized_height)),
+        tuple(_NUMBERS_RE.findall(normalized_height)),
+        tuple(_COLORS_RE.findall(normalized_height)),
+    )
+    return key, protected
 
 
 def _rule_reason(clause: dict[str, Any], min_duration: float) -> str | None:
-    text = str(clause.get("text") or "")
+    text = textnorm.to_simplified(str(clause.get("text") or ""))
     if len(text.strip()) < 2:
         return "too_short"
-    cjk = sum(1 for char in text if is_cjk(char))
-    if cjk == 0:
-        return "non_chinese"
-    if cjk / max(1, len(text)) < 0.5:
+    if _is_non_chinese(text):
         return "non_chinese"
     if badvocab.BAD_RE.search(text):
         return "hard_vocab"
-    rejection = textnorm.content_rejection(text)
-    if rejection == "stage_chatter":
-        return "stage_chatter"
-    if rejection == "malformed_speech":
-        return "malformed_speech"
+    rejection = textnorm.stage_or_malformed_rejection(text)
+    if rejection:
+        return rejection
     try:
         if float(clause["end"]) - float(clause["start"]) < min_duration - 1e-9:
             return "duration_gate"
@@ -103,23 +151,23 @@ def filter_clauses(clauses: list[dict[str, Any]],
 
     apply_rules(clauses, pinyin_rules if pinyin_rules is not None else load_rules())
 
-    kept: list[str] = []
+    kept: list[tuple[str, tuple]] = []
     for clause in clauses:
         if not clause["usable"]:
             continue
-        key = normalize(str(clause.get("text") or ""))
+        key, protected = _dedup_signature(str(clause.get("text") or ""))
         duplicate = False
-        for previous in kept:
-            if key and (key == previous
-                        or difflib.SequenceMatcher(None, key, previous).ratio()
-                        >= max_similarity):
+        for previous, previous_protected in kept:
+            if key and protected == previous_protected and (
+                    key == previous or difflib.SequenceMatcher(None, key, previous).ratio()
+                    >= max_similarity):
                 duplicate = True
                 break
         if duplicate:
             clause["usable"] = False
             clause["reason"] = "duplicate"
         else:
-            kept.append(key)
+            kept.append((key, protected))
     return clauses
 
 
@@ -131,4 +179,4 @@ def reject_hit(clause: dict[str, Any]) -> str | None:
     """
     if str(clause.get("reason") or "") != "hard_vocab":
         return None
-    return badvocab.hit(str(clause.get("text") or ""))
+    return badvocab.hit(textnorm.to_simplified(str(clause.get("text") or "")))

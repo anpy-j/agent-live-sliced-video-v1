@@ -12,7 +12,12 @@ from pathlib import Path
 
 from pypinyin import Style, lazy_pinyin
 
+from agent_video.engine.scripts.textnorm import to_simplified
+
 _LOCK = threading.RLock()
+_BAI_FEN_BAI_FABRIC_WHITELIST_RE = re.compile(
+    r"^.{0,4}(?:棉|毛|绒|丝|醋酸|羊|麻|真皮|皮马|桑蚕|内衬|真丝|鹅绒|鸭绒|羊绒|羊毛)"
+)
 
 
 def rules_path() -> Path:
@@ -168,6 +173,8 @@ def match_text(text, snapshot):
         for i in range(len(tokens) - len(syllables) + 1):
             if tokens[i:i + len(syllables)] == syllables:
                 start, end = positions[i], positions[i + len(syllables) - 1] + 1
+                if rule["pinyin"] == "bai fen bai" and _BAI_FEN_BAI_FABRIC_WHITELIST_RE.match(to_simplified(text[end:])):
+                    continue
                 hits.append({"rule_id": rule["id"], "name": rule["name"],
                              "pinyin": rule["pinyin"], "text": text[start:end],
                              "start": start, "end": end})
@@ -182,7 +189,8 @@ def apply_rules(rows, snapshot):
     for row in rows:
         result = match_text(str(row.get("text") or ""), snapshot)
         if result["hits"]:
-            row["usable"] = False
-            row["reason"] = "pinyin_rule"
             row["pinyin_hits"] = result["hits"]
+            if row.get("usable", True):
+                row["usable"] = False
+                row["reason"] = "pinyin_rule"
     return rows

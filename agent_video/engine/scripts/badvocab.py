@@ -28,6 +28,11 @@ import json
 import os
 import re
 
+try:
+    from .textnorm import to_simplified as _to_simplified
+except ImportError:
+    from textnorm import to_simplified as _to_simplified
+
 HARD_PLAIN = [
     # 链接及引流
     "上链接", "放链接", "开链接", "挂链接", "一号链接", "链接上车", "小黄车",
@@ -62,8 +67,8 @@ HARD_REGEX = [
     r"\d+\s*单",          # 300单 / 上100单
     r"[一二三四五六七八九十百千]+\s*单",
     r"\d{1,3}(?:,\d{3})+",  # 逗号千分位数字几乎都是报价，例如 5,980专柜售价
-    # 「小香」只在品牌语境命中；「小香风」是风格词，放行。
-    r"小香(?!风)",
+    # 「小香」只在品牌语境命中；「小香风/小香外套/小香款/小香的羊毛」放行。
+    r"小香(?![风風]|外套|款|的羊毛)",
 ]
 REVIEW_REGEX = [r"多少\s*钱", r"多钱", r"几\s*折"]
 
@@ -216,13 +221,13 @@ _refresh()
 
 def hit(text):
     """返回命中的违禁词，无命中返回 None。"""
-    m = BAD_RE.search(text or "")
+    m = BAD_RE.search(_to_simplified(text or ""))
     return m.group(0) if m else None
 
 
 def review_hits(text):
     """返回所有需上下文复核的命中，去重且保留出现顺序。"""
-    return list(dict.fromkeys(m.group(0) for m in REVIEW_RE.finditer(text or "")))
+    return list(dict.fromkeys(m.group(0) for m in REVIEW_RE.finditer(_to_simplified(text or ""))))
 
 
 def summary():

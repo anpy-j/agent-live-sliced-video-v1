@@ -1,5 +1,5 @@
 {
-  "revision": "46a7b0e1147541e8",
+  "revision": "4dc2a75898289cac",
   "rules": [
     {
       "id": "d506da9c304c4016a79f2449bae2bd21",
@@ -72,13 +72,6 @@
       "enabled": true
     },
     {
-      "id": "48dee5d75a19401f99148dbe33ae8c8b",
-      "pinyin": "ge di",
-      "name": "ge di",
-      "note": "",
-      "enabled": true
-    },
-    {
       "id": "2fcc4c81bc1d42ceacbb196bec3c714f",
       "pinyin": "he ben",
       "name": "he ben",
@@ -132,6 +125,20 @@
       "pinyin": "di ao",
       "name": "di ao",
       "note": "",
+      "enabled": true
+    },
+    {
+      "id": "96db309194574030a14727f8081f8cb9",
+      "pinyin": "ka ma",
+      "name": "ka ma",
+      "note": "卡码",
+      "enabled": true
+    },
+    {
+      "id": "1dd5b25c6bdc4b7da822028571a2804b",
+      "pinyin": "zheng ma",
+      "name": "zheng ma",
+      "note": "正码",
       "enabled": true
     }
   ]

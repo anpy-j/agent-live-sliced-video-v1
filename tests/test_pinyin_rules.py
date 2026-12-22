@@ -168,6 +168,24 @@ class PinyinRulesTest(unittest.TestCase):
         finally:
             server.shutdown(); thread.join(); server.server_close()
 
+    def test_bai_fen_bai_fabric_whitelist_and_default_rules(self):
+        snapshot = save_rule(self.path, {'pinyin': 'bai fen bai', 'note': '百分百'})
+        for allowed in ('里面的整个里程做的是百分百醋酸的', '面料是百分百羊毛很软',
+                        '百分百純棉親膚', '百分百羊絨大衣', '百分百真丝内衬',
+                        '百分百白鹅绒填充', '百分百桑蚕丝'):
+            self.assertFalse(match_text(allowed, snapshot)['hits'], allowed)
+        for blocked in ('百分百好评', '百分百回头率', '百分百不会出错'):
+            self.assertTrue(match_text(blocked, snapshot)['hits'], blocked)
+
+        shipped = load_rules(Path(__file__).parents[1] / 'data/pinyin_rules.json')
+        pinyins = {r['pinyin'] for r in shipped['rules'] if r['enabled']}
+        self.assertNotIn('ge di', pinyins)
+        self.assertIn('ka ma', pinyins)
+        self.assertIn('zheng ma', pinyins)
+        self.assertFalse(match_text('那个底边我做的老费劲了', shipped)['hits'])
+        self.assertTrue(match_text('卡马了往大选', shipped)['hits'])
+        self.assertTrue(match_text('全部正马选购', shipped)['hits'])
+
 
 if __name__ == '__main__':
     unittest.main()

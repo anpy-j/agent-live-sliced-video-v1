@@ -56,6 +56,15 @@ class EngineValidationTest(unittest.TestCase):
                          "你随便搭半裙就可以了")
         self.assertEqual(correct_terms("对待你的一个渣感"), "对待你的一个扎感")
         self.assertEqual(correct_terms("整个做到桑残丝羊毛"), "整个做到桑蚕丝羊毛")
+        self.assertEqual(correct_terms("再配合着这个桑残寺和桑财寺的原料"), "再配合着这个桑蚕丝和桑蚕丝的原料")
+        self.assertEqual(correct_terms("这是养反容皮的"), "这是羊反绒皮的")
+        self.assertEqual(correct_terms("它是五胆的排骨"), "它是无胆的排骨")
+        self.assertEqual(correct_terms("我给大家做的是90额"), "我给大家做的是90鹅")
+        self.assertEqual(correct_terms("这一件也是压容的"), "这一件也是鸭绒的")
+        self.assertEqual(correct_terms("简单大方简零又有气质"), "简单大方减龄又有气质")
+        self.assertEqual(correct_terms("给到的客众非常高"), "给到的克重非常高")
+        self.assertEqual(correct_terms("这种破根鞋很舒服"), "这种坡跟鞋很舒服")
+        self.assertEqual(correct_terms("这个是强颜的干爽工艺"), "这个是强捻的干爽工艺")
         self.assertEqual(correct_terms("他要穿一下打体衫的"), "他要穿一下打底衫的")
         self.assertEqual(correct_terms("你都很出篇明白吗"), "你都很出片明白吗")
 
@@ -66,7 +75,7 @@ class EngineValidationTest(unittest.TestCase):
         self.assertEqual(correct_terms("全部真皮大底，你在做tpr胶质地复合"),
                          "全部真皮大底，你在做tpr胶质地复合")
         self.assertEqual(correct_terms("你看这是大版型"), "你看这是大版型")
-        fixed = correct_terms("裸口 长蹄 安伦 背信 一件提取")
+        fixed = correct_terms("裸口 长蹄 安伦 背信 一件提取 桑残寺 桑财寺 养反容 五胆 90额 压容 简零 客众 破根 强颜")
         self.assertEqual(correct_terms(fixed), fixed)
 
     def test_glossary_only_rewrites_big_bottom_before_tshirt(self):
