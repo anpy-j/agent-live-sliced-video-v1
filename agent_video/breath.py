@@ -204,7 +204,10 @@ def restore(report, clips):
         expected_meta = {k: v for k, v in before.items() if k not in ('start', 'end')}
         last_end = float(before['start'])
         count = 0
-        while index < len(cleaned) and cleaned[index].get('id') == before['id']:
+        while (index < len(cleaned)
+               and cleaned[index].get('id') == before['id']
+               and float(cleaned[index]['start']) >= float(before['start']) - 1e-6
+               and float(cleaned[index]['end']) <= float(before['end']) + 1e-6):
             after = cleaned[index]
             if ({k: v for k, v in after.items() if k not in ('start', 'end')} != expected_meta
                     or not last_end - 1e-6 <= float(after['start']) < float(after['end']) <= float(before['end']) + 1e-6):

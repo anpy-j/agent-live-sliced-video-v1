@@ -431,6 +431,19 @@ class Module3PruneBreathAndDurationCapTest(unittest.TestCase):
             self.assertLess(v1b_report["total_seconds"], 3.5)
             self.assertEqual(breath.restore(v1b_report, clips), v1b_report["cleaned_candidates"])
 
+            # Filler-split consecutive clips sharing the same id must also restore cleanly in v2
+            split_clips = [
+                {"id": 72, "text": "前段", "start": 10.0, "end": 12.0},
+                {"id": 72, "text": "后段", "start": 12.4, "end": 14.5},
+            ]
+            split_words = [{"s": 10.1, "e": 11.9}, {"s": 12.5, "e": 14.4}]
+            with patch.object(breath, "pauses", return_value=[]):
+                split_report = breath.calibrate(
+                    split_clips, "dummy.mp4", words=split_words,
+                    trim_interior_pauses=True, interior_pause_min_sec=0.35,
+                )
+            self.assertEqual(breath.restore(split_report, split_clips), split_report["cleaned_candidates"])
+
 
 class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
     def test_render_multi_flags_default_off_and_v1b_enables_metadata_strip_and_dedup(self):
