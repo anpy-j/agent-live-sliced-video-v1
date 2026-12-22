@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/postprocess.css?v=postprocess-1">
   <link rel="stylesheet" href="/product.css?v=queue-pagination-1">
   <link rel="stylesheet" href="/vocab-sanctum.css?v=vocab-sanctum-1">
+  <link rel="stylesheet" href="/cinematic.css?v=cinematic-1">
 </head>
 <body>
   <a class="skip-link" href="#app">跳到主要内容</a>
@@ -91,6 +92,33 @@
               </select>
               <small class="version-select-hint" id="directVersionHint" style="display:none">纯净粗剪跳过 AI，复用 S1/S2 词表去杂与 0.5s 区间合并，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。</small>
             </label>
+            <div class="pipeline-cards" id="directPipelineCards" role="group" aria-label="剪辑版本特性一览">
+              <button type="button" class="pipeline-card" data-pipeline-card="v1" data-sync-select="directPipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V1 经典</b><em>默认</em></span>
+                <small>经典 AI 剪辑主线</small>
+                <span class="pipeline-card-tags"><i>句单元</i><i>时长约束</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="directPipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b><em>推荐</em></span>
+                <small>黄金前 3 秒 + 去重后处理</small>
+                <span class="pipeline-card-tags"><i>80–100s</i><i>共享缓存</i><i>防撞车</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="directPipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
+                <small>规则去杂直出，最快出片</small>
+                <span class="pipeline-card-tags"><i>规则去杂</i><i>SRT</i><i>TXT</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="v2" data-sync-select="directPipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V2 编排</b></span>
+                <small>完整表达编排与成片验收</small>
+                <span class="pipeline-card-tags"><i>表达编排</i><i>验收</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="v3" data-sync-select="directPipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V3 逐句</b></span>
+                <small>逐子句 AI 精选，软时长目标</small>
+                <span class="pipeline-card-tags"><i>逐子句</i><i>软时长</i></span>
+              </button>
+            </div>
             <label class="field" id="directProductField">商品名称<input name="product_name" placeholder="本次要剪辑的商品，如：毛衣、裤子（可留空）"><small>用于判定主商品：主推其它商品的句子会被剔除，把该商品当搭配/对比的会保留。</small></label>
             <label class="field" id="directExportModeField">输出形态
               <select name="export_mode">
@@ -151,6 +179,33 @@
             </select>
             <small class="version-select-hint" id="timelineVersionHint" style="display:none">纯净粗剪跳过 AI，与 V1 共享 S1 转写缓存，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。</small>
           </label>
+          <div class="pipeline-cards" id="timelinePipelineCards" role="group" aria-label="剪辑版本特性一览">
+            <button type="button" class="pipeline-card" data-pipeline-card="v1" data-sync-select="timelinePipelineVersion">
+              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V1 经典</b><em>默认</em></span>
+              <small>经典 AI 剪辑主线</small>
+              <span class="pipeline-card-tags"><i>句单元</i><i>时长约束</i></span>
+            </button>
+            <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="timelinePipelineVersion">
+              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b><em>推荐</em></span>
+              <small>黄金前 3 秒 + 去重后处理</small>
+              <span class="pipeline-card-tags"><i>80–100s</i><i>共享缓存</i><i>防撞车</i></span>
+            </button>
+            <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="timelinePipelineVersion">
+              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
+              <small>复用时间线，规则直出</small>
+              <span class="pipeline-card-tags"><i>规则去杂</i><i>SRT</i><i>TXT</i></span>
+            </button>
+            <button type="button" class="pipeline-card" data-pipeline-card="v2" data-sync-select="timelinePipelineVersion">
+              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V2 编排</b></span>
+              <small>完整表达编排与成片验收</small>
+              <span class="pipeline-card-tags"><i>表达编排</i><i>验收</i></span>
+            </button>
+            <button type="button" class="pipeline-card" data-pipeline-card="v3" data-sync-select="timelinePipelineVersion">
+              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V3 逐句</b></span>
+              <small>逐子句 AI 精选，软时长目标</small>
+              <span class="pipeline-card-tags"><i>逐子句</i><i>软时长</i></span>
+            </button>
+          </div>
           <label class="field" id="timelineProductField">商品名称<input name="timeline_product_name" placeholder="本次要剪辑的商品，如：毛衣、裤子（可留空）"><small>与原素材方式相同，用于 AI 判断主商品并过滤跑题内容。</small></label>
           <label class="field" id="timelineExportModeField">输出形态
             <select name="timeline_export_mode">
@@ -213,5 +268,6 @@
   <script src="/rules.js?v=order-prune-1"></script>
   <script src="/vocab-sanctum.js?v=vocab-sanctum-1" defer></script>
   <script src="/app.js?v=order-prune-1" defer></script>
+  <script src="/cinematic.js?v=cinematic-1" defer></script>
 </body>
 </html>
