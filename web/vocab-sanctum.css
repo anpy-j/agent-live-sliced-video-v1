@@ -831,7 +831,8 @@
   .draft-folder-button { padding: 0 6px; min-width: 28px; }
   .draft-refresh { padding: 0 6px; min-width: 28px; }
   .pipeline-version-picker button { padding: 4px 6px; min-width: 44px; min-height: 44px; font-size: 11px; }
-  .pipeline-version-picker button[data-pipeline-version="clean_cut"] {
+  .pipeline-version-picker button[data-pipeline-version="clean_cut"],
+  .pipeline-version-picker button[data-pipeline-version="pro_cut"] {
     width: 44px;
     padding: 2px 3px;
     font-size: 10px;

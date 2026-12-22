@@ -25,11 +25,11 @@ def prune_config(config=None):
 
 
 def extend_stages(stages, enabled=False, version="v1", job_type="direct"):
-    if version != "v1" or job_type == "remix":
+    if version not in {"v1", "pro_cut"} or job_type == "remix":
         return stages
     if isinstance(enabled, dict):
         semantic_on = bool(semantic_config(enabled).get("enabled"))
-        prune_on = bool(prune_config(enabled).get("enabled"))
+        prune_on = bool(version == "v1" and prune_config(enabled).get("enabled"))
     else:
         semantic_on = bool(enabled)
         prune_on = False

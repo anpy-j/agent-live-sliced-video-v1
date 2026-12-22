@@ -112,7 +112,10 @@ def _run_render_multi(rows: list[dict[str, Any]], output: str, workdir: str,
                       src_args: list[str] | None = None,
                       no_loudnorm: bool = False,
                       width: int | None = None, height: int | None = None,
-                      fps: float | None = None, preset: str | None = None) -> str:
+                      fps: float | None = None, preset: str | None = None,
+                      strip_metadata: bool = False,
+                      dedup_visual: bool = False,
+                      dedup_seed: int | None = None) -> str:
     timeline_path = os.path.join(workdir, timeline_name)
     with open(timeline_path, "w", encoding="utf-8") as handle:
         json.dump(rows, handle, ensure_ascii=False, indent=1)
@@ -133,6 +136,12 @@ def _run_render_multi(rows: list[dict[str, Any]], output: str, workdir: str,
         command += ["--fps", str(fps)]
     if preset:
         command += ["--preset", preset]
+    if strip_metadata:
+        command.append("--strip-metadata")
+    if dedup_visual:
+        command.append("--dedup-visual")
+        if dedup_seed is not None:
+            command += ["--dedup-seed", str(int(dedup_seed))]
     result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                             errors="replace")
     if result.returncode != 0:
@@ -145,7 +154,10 @@ def _run_render_multi(rows: list[dict[str, Any]], output: str, workdir: str,
 def render_video(media: str, segments: list[dict[str, Any]], output: str, workdir: str,
                  *, width: int | None = None, height: int | None = None,
                  fps: float | None = None, preset: str | None = None,
-                 virtual_timeline: Any | None = None) -> str:
+                 virtual_timeline: Any | None = None,
+                 strip_metadata: bool = False,
+                 dedup_visual: bool = False,
+                 dedup_seed: int | None = None) -> str:
     """调用 render_multi 把片段拼成单个 ``output``。支持单素材直接渲染与虚拟时间线多源映射渲染。"""
     if not segments:
         raise RenderError("渲染片段为空")
@@ -176,18 +188,25 @@ def render_video(media: str, segments: list[dict[str, Any]], output: str, workdi
 
         return _run_render_multi(timeline_rows, output, workdir, "render_timeline.json",
                                  src_args=src_args, width=width, height=height,
-                                 fps=fps, preset=preset)
+                                 fps=fps, preset=preset,
+                                 strip_metadata=strip_metadata,
+                                 dedup_visual=dedup_visual, dedup_seed=dedup_seed)
     else:
         rows = [{"src": 1, "start": row["start"], "end": row["end"]} for row in segments]
         return _run_render_multi(rows, output, workdir, "render_timeline.json",
-                                 media=media, width=width, height=height, fps=fps, preset=preset)
+                                 media=media, width=width, height=height, fps=fps, preset=preset,
+                                 strip_metadata=strip_metadata,
+                                 dedup_visual=dedup_visual, dedup_seed=dedup_seed)
 
 
 def render_segment(media: str, segment: dict[str, Any] | list[dict[str, Any]],
                    output: str, workdir: str,
                    *, width: int | None = None, height: int | None = None,
                    fps: float | None = None, preset: str | None = None,
-                   index: int = 0) -> str:
+                   index: int = 0,
+                   strip_metadata: bool = False,
+                   dedup_visual: bool = False,
+                   dedup_seed: int | None = None) -> str:
     """单独剪出 ``segment``；保持源响度，不做整条 loudnorm。"""
     items = segment if isinstance(segment, list) else [segment]
     if not items:
@@ -218,6 +237,7 @@ def render_segment(media: str, segment: dict[str, Any] | list[dict[str, Any]],
             rows, output, workdir, f"render_segment_{index:03d}.json",
             src_args=src_args, no_loudnorm=True, width=width, height=height,
             fps=fps, preset=preset,
+            strip_metadata=strip_metadata, dedup_visual=dedup_visual, dedup_seed=dedup_seed,
         )
 
     segment = items[0]
@@ -233,4 +253,5 @@ def render_segment(media: str, segment: dict[str, Any] | list[dict[str, Any]],
     rows = [row]
     return _run_render_multi(rows, output, workdir,
                              f"render_segment_{index:03d}.json", media=segment_media,
-                             no_loudnorm=True, width=width, height=height, fps=fps, preset=preset)
+                             no_loudnorm=True, width=width, height=height, fps=fps, preset=preset,
+                             strip_metadata=strip_metadata, dedup_visual=dedup_visual, dedup_seed=dedup_seed)

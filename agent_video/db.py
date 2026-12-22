@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from .pipeline_versions import normalize_version, stages_for
-from .pipeline_plugins import (PLUGIN_IDS, PRUNE_STAGES, SEMANTIC_STAGES,
+from .pipeline_plugins import (PLUGIN_IDS, PRUNE_STAGES, SEMANTIC_IDS, SEMANTIC_STAGES,
                                configuration, extend_stages, prune_config,
                                semantic_config)
 
@@ -234,8 +234,11 @@ class Store:
         if job_type == "remix" and pipeline_version != "v1":
             raise ValueError("成片重组仅支持 V1 流程")
         stage_definitions = stages_for(pipeline_version, STAGE_DEFINITIONS)
-        stage_definitions = extend_stages(stage_definitions,
-            configuration(self.path.parent / "rule_pipeline.json"), pipeline_version, job_type)
+        plugin_cfg: bool | dict[str, Any] = (
+            True if pipeline_version == "pro_cut"
+            else configuration(self.path.parent / "rule_pipeline.json")
+        )
+        stage_definitions = extend_stages(stage_definitions, plugin_cfg, pipeline_version, job_type)
         job_id = f"job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         now = utc_now()
         first_stage = STAGE_DEFINITIONS[0][0]
@@ -439,6 +442,8 @@ class Store:
                 allowed |= {"review", "asr"}
             if version == "v1":
                 allowed |= PLUGIN_IDS.intersection(positions)
+            elif version == "pro_cut":
+                allowed |= SEMANTIC_IDS.intersection(positions)
         if stage_id not in allowed:
             raise ValueError(f"不支持单节点重跑：{stage_id}")
         position = positions[stage_id]
@@ -499,11 +504,12 @@ class Store:
     def configure_plugin_stages(self, job_id: str, enabled: bool | dict[str, Any]) -> None:
         """Synchronize only optional rows; never reset or renumber base stages."""
         job = self.get_job(job_id)
-        eligible = bool(job and job.get("pipeline_version", "v1") == "v1"
+        version = job.get("pipeline_version", "v1") if job else ""
+        eligible = bool(job and version in {"v1", "pro_cut"}
                         and job.get("job_type") != "remix")
         if isinstance(enabled, dict):
             semantic_on = bool(eligible and semantic_config(enabled).get("enabled"))
-            prune_on = bool(eligible and prune_config(enabled).get("enabled"))
+            prune_on = bool(eligible and version == "v1" and prune_config(enabled).get("enabled"))
         else:
             semantic_on = bool(eligible and enabled)
             prune_on = False

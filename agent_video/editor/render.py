@@ -91,7 +91,7 @@ def tempo_filters(speed):
     return ",".join(parts)
 
 
-def build_command(project, output: Path):
+def build_command(project, output: Path, *, strip_metadata: bool = False):
     timeline = project["timelines"][0]
     duration = timeline_duration(timeline)
     if duration <= 0:
@@ -252,12 +252,15 @@ def build_command(project, output: Path):
     command += [_script_option(), str(graph), "-map", f"[{base}]", "-map", "[audio]",
                 "-c:v", "libx264", "-threads", "2", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", project.get("audio_bitrate", "192k"), "-ar", "44100",
-                "-t", str(duration), "-movflags", "+faststart", "-progress", "pipe:1", str(partial)]
+                "-t", str(duration)]
+    if strip_metadata or project.get("strip_metadata"):
+        command += ["-map_metadata", "-1", "-map_chapters", "-1"]
+    command += ["-movflags", "+faststart", "-progress", "pipe:1", str(partial)]
     return command, partial, duration
 
 
-def render(project, output: Path, progress=lambda value: None, process_started=lambda process: None):
-    command, partial, duration = build_command(project, output)
+def render(project, output: Path, progress=lambda value: None, process_started=lambda process: None, *, strip_metadata: bool = False):
+    command, partial, duration = build_command(project, output, strip_metadata=strip_metadata)
     log = partial.with_suffix(".log")
     process = None
     try:

@@ -160,6 +160,23 @@ def loudness_filter(args):
         f"loudnorm=I={args.loudness}:TP=-1.0:LRA=8,alimiter=limit=0.95:level=disabled"
 
 
+def dedup_visual_filter(width, height, seed=0):
+    """Deterministic subtle anti-dedup visual filter: 1.02-1.05x center crop + mild eq."""
+    s = abs(int(seed))
+    zoom = 1.02 + (s % 31) / 1000.0  # 1.020 .. 1.050
+    brightness = round((((s // 7) % 25) - 12) / 1000.0, 4)  # -0.012 .. +0.012
+    contrast = round(1.01 + ((s // 13) % 26) / 1000.0, 4)  # 1.010 .. 1.035
+    saturation = round(1.01 + ((s // 19) % 36) / 1000.0, 4)  # 1.010 .. 1.045
+    scaled_w = max(width + 2, int(round(width * zoom)) // 2 * 2)
+    scaled_h = max(height + 2, int(round(height * zoom)) // 2 * 2)
+    return (
+        f"scale={scaled_w}:{scaled_h}:flags=lanczos,"
+        f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,"
+        f"eq=brightness={brightness:.4f}:contrast={contrast:.4f}:saturation={saturation:.4f},"
+        f"setsar=1"
+    )
+
+
 def render_chunk(timeline, sources, frame_counts, fps, args, destination,
                  budget, initial_state, journal_output, *, intermediate=False,
                  frame_log=None):
@@ -193,11 +210,15 @@ def render_chunk(timeline, sources, frame_counts, fps, args, destination,
         )
     labels = "".join(f"[v{i}][a{i}]" for i in range(len(timeline)))
     filters.append(f"{labels}concat=n={len(timeline)}:v=1:a=1[vcat][acat]")
+    video_out_label = "[vcat]"
+    if getattr(args, "dedup_visual", False):
+        filters.append(f"[vcat]{dedup_visual_filter(args.width, args.height, getattr(args, 'dedup_seed', 0))}[vdedup]")
+        video_out_label = "[vdedup]"
     final_audio_filter = "anull" if intermediate else loudness_filter(args)
     filters.append(f"[acat]{final_audio_filter}[aout]")
 
     filter_args, filter_script = filter_complex_args(filters)
-    command += [*filter_args, "-map", "[vcat]", "-map", "[aout]",
+    command += [*filter_args, "-map", video_out_label, "-map", "[aout]",
                 "-c:v", "libx264", "-threads:v", str(budget.encoder_threads),
                 "-threads:a", "1", "-crf", str(args.crf), "-preset", args.preset,
                 "-pix_fmt", "yuv420p", "-r", f"{fps:.6f}",
@@ -205,6 +226,8 @@ def render_chunk(timeline, sources, frame_counts, fps, args, destination,
     if intermediate:
         command += ["-c:a", "pcm_f32le", "-f", "nut", destination]
     else:
+        if getattr(args, "strip_metadata", False):
+            command += ["-map_metadata", "-1", "-map_chapters", "-1"]
         command += ["-c:a", "aac", "-b:a", args.audio_bitrate,
                     "-movflags", "+faststart", destination]
     try:
@@ -251,8 +274,10 @@ def render_batched(timeline, sources, frame_counts, decoder_costs, fps, args,
                    "-filter_threads", "1", "-f", "concat", "-safe", "0", "-i", manifest,
                    "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af", audio,
                    "-c:a", "aac", "-threads:a", "1", "-b:a", args.audio_bitrate,
-                   "-ar", "48000", "-ac", "2", "-t", f"{duration:.9f}",
-                   "-movflags", "+faststart", destination]
+                   "-ar", "48000", "-ac", "2", "-t", f"{duration:.9f}"]
+        if getattr(args, "strip_metadata", False):
+            command += ["-map_metadata", "-1", "-map_chapters", "-1"]
+        command += ["-movflags", "+faststart", destination]
         print("[render-resources] 正在拼接成片并处理音频", file=sys.stderr, flush=True)
         run_render(command, budget, state, journal_output)
         if frame_log:
@@ -275,6 +300,9 @@ def main():
     parser.add_argument("--loudness", type=float, default=-6.5)
     parser.add_argument("--audio-edge-ms", type=float, default=12.0)
     parser.add_argument("--allow-upscale", action="store_true")
+    parser.add_argument("--strip-metadata", action="store_true")
+    parser.add_argument("--dedup-visual", action="store_true")
+    parser.add_argument("--dedup-seed", type=int, default=0)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--progress-file")
     args = parser.parse_args()
