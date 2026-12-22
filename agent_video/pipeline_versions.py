@@ -19,8 +19,8 @@ V1B_STAGE_NAMES = {
     "render": "V1-b 渲染与后处理",
 }
 
-V1B_DEFAULT_TARGET = (35.0, 60.0)
-V1B_DEFAULT_TARGET_STR = "35-60"
+V1B_DEFAULT_TARGET = (80.0, 100.0)
+V1B_DEFAULT_TARGET_STR = "80-100"
 
 
 def normalize_version(value: object = None) -> str:

@@ -25,7 +25,12 @@ from agent_video.pipeline_v1b import postprocess as v1b_postprocess
 from agent_video.pipeline_v1b import prompts as v1b_prompts
 from agent_video.pipeline_v1b import run as v1b_run
 from agent_video.pipeline_v1b import selection as v1b_selection
-from agent_video.pipeline_versions import normalize_version, stages_for
+from agent_video.pipeline_versions import (
+    V1B_DEFAULT_TARGET,
+    V1B_DEFAULT_TARGET_STR,
+    normalize_version,
+    stages_for,
+)
 from agent_video.postprocess import PostprocessService
 from agent_video.runner import JobRunner, _run_pipeline_child
 from agent_video.server import Application
@@ -118,8 +123,10 @@ class Module0VersionRegistrationTest(unittest.TestCase):
                 self.assertEqual(v1_job["target_seconds"], "70-90")
                 self.assertEqual(len(v1_job["stages"]), 5)
 
+                self.assertEqual(V1B_DEFAULT_TARGET, (80.0, 100.0))
+                self.assertEqual(V1B_DEFAULT_TARGET_STR, "80-100")
                 self.assertEqual(v1b_job["pipeline_version"], "v1-b")
-                self.assertEqual(v1b_job["target_seconds"], "35-60")
+                self.assertEqual(v1b_job["target_seconds"], "80-100")
                 stage_ids = [s["stage_id"] for s in v1b_job["stages"]]
                 self.assertEqual(stage_ids, ["asr", "filter", "judge", "claim_extract", "claim_group", "order", "render"])
                 # Verify rule_pipeline.json was NOT modified
@@ -138,7 +145,7 @@ class Module0VersionRegistrationTest(unittest.TestCase):
                 with patch("agent_video.runner.os.setsid", create=True), \
                      patch("agent_video.pipeline_v1b.run.run_pipeline", return_value={"ok": True}) as full_v1b, \
                      patch("agent_video.pipeline_v1b.run.run_pipeline_stage", return_value={"ok": True}) as stage_v1b:
-                    _run_pipeline_child(queue, "fixture.mp4", temp, (35.0, 60.0), stage, pipeline_version="v1-b")
+                    _run_pipeline_child(queue, "fixture.mp4", temp, (80.0, 100.0), stage, pipeline_version="v1-b")
                 if stage:
                     stage_v1b.assert_called_once()
                     full_v1b.assert_not_called()
@@ -323,7 +330,7 @@ class Module2GoldenHookQualityAndHistoryTest(unittest.TestCase):
             with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
                 res = run_s4_order(
                     clauses, str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 30.0,
-                    call_fn=fake_order_ai, model="test-model", target_seconds=(35.0, 60.0),
+                    call_fn=fake_order_ai, model="test-model", target_seconds=(80.0, 100.0),
                     plugins={"semantic_groups": False, "order_prune": True, "filler": False, "breath": False},
                     product_name="阔腿裤",
                 )
@@ -370,10 +377,10 @@ class Module3PruneBreathAndDurationCapTest(unittest.TestCase):
         by_id = {
             1: {"id": 1, "start": 0.0, "end": 2.5, "text": "姐妹们今天给大家看看", "hook_strength": 2, "information_gain": 2},
             2: {"id": 2, "start": 3.0, "end": 6.0, "text": "微胖梨形直接遮胯显瘦十斤", "hook_strength": 9, "information_gain": 9},
-            3: {"id": 3, "start": 10.0, "end": 35.0, "text": "高腰立体剪裁垂感天丝面料", "information_gain": 9},
-            4: {"id": 4, "start": 40.0, "end": 65.0, "text": "版型流畅遮肉显腿直", "information_gain": 8},
-            5: {"id": 5, "start": 70.0, "end": 95.0, "text": "平时上班约会都能搭很省心", "information_gain": 6},
-            6: {"id": 6, "start": 100.0, "end": 120.0, "text": "喜欢就点关注收藏", "information_gain": 4},
+            3: {"id": 3, "start": 10.0, "end": 55.0, "text": "高腰立体剪裁垂感天丝面料", "information_gain": 9},
+            4: {"id": 4, "start": 60.0, "end": 100.0, "text": "版型流畅遮肉显腿直", "information_gain": 8},
+            5: {"id": 5, "start": 105.0, "end": 135.0, "text": "平时上班约会都能搭很省心", "information_gain": 6},
+            6: {"id": 6, "start": 140.0, "end": 160.0, "text": "喜欢就点关注收藏", "information_gain": 4},
         }
         sections = [
             {"role": "hook", "ids": [1, 2]},
@@ -385,19 +392,20 @@ class Module3PruneBreathAndDurationCapTest(unittest.TestCase):
         v1_res = order_prune.prune_order(sections, by_id, protect_hook=True, max_total_seconds=None)
         self.assertEqual(v1_res["sections"][0]["ids"], [1, 2])
 
-        # V1-b: protect_hook=False prunes weak greeting prefix 1 from hook & enforces 60s hard cap!
-        v1b_res = order_prune.prune_order(sections, by_id, protect_hook=False, max_hook_seconds=5.0, max_total_seconds=60.0)
+        # V1-b: protect_hook=False prunes weak greeting prefix 1 from hook & enforces 100s hard cap!
+        v1b_res = order_prune.prune_order(sections, by_id, protect_hook=False, max_hook_seconds=5.0, max_total_seconds=100.0)
         self.assertEqual(v1b_res["sections"][0]["ids"], [2])
-        self.assertLessEqual(v1b_res["total_seconds"], 60.0)
+        self.assertLessEqual(v1b_res["total_seconds"], 100.0)
         # Non-core cta (6) and styling (5) dropped before core selling_point (3, 4)
         self.assertNotIn(6, v1b_res["ordered_ids"])
         self.assertNotIn(5, v1b_res["ordered_ids"])
         self.assertIn(2, v1b_res["ordered_ids"])
         self.assertIn(3, v1b_res["ordered_ids"])
+        self.assertIn(4, v1b_res["ordered_ids"])
 
         # Safety guarantee: never empties hook even if all hook items are weak
         weak_only = [{"role": "hook", "ids": [1]}]
-        safe_res = order_prune.prune_order(weak_only, by_id, protect_hook=False, max_total_seconds=60.0)
+        safe_res = order_prune.prune_order(weak_only, by_id, protect_hook=False, max_total_seconds=100.0)
         self.assertEqual(safe_res["sections"][0]["ids"], [1])
 
     def test_breath_interior_jump_cut_and_v1_backward_compat(self):

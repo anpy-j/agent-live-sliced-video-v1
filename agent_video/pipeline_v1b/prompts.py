@@ -182,6 +182,7 @@ def build_v1b_order_prompt(hook_candidates: list[dict[str, Any]],
                            available: float | None = None,
                            body_usage: dict[int, int] | None = None) -> str:
     low, high = target
+    mid = round((low + high) / 2.0, 1)
     roles = "/".join(ORDER_SECTION_ROLES)
     usage = body_usage or {}
 
@@ -238,8 +239,8 @@ def build_v1b_order_prompt(hook_candidates: list[dict[str, Any]],
         "严禁包含价格、折扣、优惠券、尺码、库存、现货、发货、品牌名相关话术。\n\n"
         "【成片结构与时长硬约束】\n"
         f"- section 的 role 只能取 {roles}；hook 必须在首位，cta 若存在必须在末尾。\n"
-        "- 建议结构：hook (2-4s) → scene 痛点场景 (0-1段) → selling_point 核心卖点 (2-3段，覆盖版型/面料/显瘦效果，不重复) → proof 信任对比/细节 (0-1段) → styling 穿搭 (0-1段) → cta (0-1段，无合规号召就省略)。\n"
-        f"- 全片总时长目标为 {low:g}~{high:g} 秒，**严格不得超过 {high:g} 秒硬上限**！宁可紧凑高密度，绝不注水凑时长。\n"
+        "- 建议结构：hook (2-4s) → scene 痛点场景 (0-1段) → selling_point 核心卖点 (覆盖版型/面料/显瘦效果/细节工艺，充分展开且不重复) → proof 信任对比/上身细节 (0-2段) → styling 穿搭场景 (0-2段) → cta (0-1段，无合规号召就省略)。\n"
+        f"- 全片总时长目标为 {low:g}~{high:g} 秒（理想约 {mid:g} 秒），请在保持高信息密度的前提下充分展开核心卖点以命中 {low:g}~{high:g} 秒目标区间，同时**严格不得超过 {high:g} 秒硬上限**；宁可紧凑高密度，绝不注水凑时长。\n"
         f"{short_note}"
         "- 优先选用 body_candidates 中没有标记 recently_used_count 的新鲜片段，尽量降低同素材多剪重合度；只有为了补足叙事完整或时长时才可少量复用。\n"
         "- 注意：若某个 hook 片段的 members 与某个 body 片段的 members 有交集，切勿同时选中它们，避免同一句话在开头和正文重复播放！\n"

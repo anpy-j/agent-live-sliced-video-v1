@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .db import Store, utc_now, STAGE_DEFINITIONS
-from .pipeline_versions import stages_for
+from .pipeline_versions import V1B_DEFAULT_TARGET, stages_for
 from .pipeline_plugins import PLUGIN_IDS, configuration as plugin_configuration
 from .pipeline import (PipelineError, next_available_dir, next_available_output,
                        group_segments_for_export, render_segment, run_pipeline,
@@ -637,7 +637,7 @@ class JobRunner:
         workspace = Path(job["workspace"])
         workspace.mkdir(parents=True, exist_ok=True)
         heartbeat = self._start_heartbeat(job_id)
-        default_target = (35.0, 60.0) if job.get("pipeline_version") == "v1-b" else (70.0, 90.0)
+        default_target = V1B_DEFAULT_TARGET if job.get("pipeline_version") == "v1-b" else (70.0, 90.0)
         target_seconds = self._parse_target_seconds(job.get("target_seconds"), default=default_target)
         # 成片重组的语义去重、分类和顺序是一个整体决策；局部重跑会让后续结果失配。
         # 即使历史 UI 留下 run_stage，也按完整重组流程执行一次。

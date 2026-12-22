@@ -344,7 +344,7 @@ async function renderJianyingDrafts(force=false){
     toast(draft.folder?`已加入文件夹「${draft.folder}」`:'草稿整理已保存');
   };
   $('#draftSearch').addEventListener('input',e=>{prefs.query=e.target.value;draw()});
-  const descriptions={v1:"原有流程，保留句单元和时长约束",'v1-b':"V1-b（优化版）：共享缓存、黄金前 3 秒与防撞车、去水气口快剪（默认 35–60s）与去重配乐后处理",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标"};
+  const descriptions={v1:"原有流程，保留句单元和时长约束",'v1-b':"V1-b（优化版）：共享缓存、黄金前 3 秒与防撞车、去水气口快剪（默认 80–100s，约 90s）与去重配乐后处理",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标"};
   $$('[data-pipeline-version]').forEach(button=>button.title=supported.includes(button.dataset.pipelineVersion)?descriptions[button.dataset.pipelineVersion]:"后台尚未支持此版本，请重启后台");
   $$('[data-pipeline-version]').forEach(button=>button.addEventListener('click',()=>{
     prefs.pipelineVersion=button.dataset.pipelineVersion;
@@ -436,8 +436,8 @@ async function enqueueJianyingDraft(draft,defaults,button){
   if(!timeline)return;
   button.disabled=true;button.classList.add('is-queuing');button.innerHTML='<span>加入中…</span>';
   try{
-    const targetMin=pipelineVersion==='v1-b'?35:(defaults.target_min||120);
-    const targetMax=pipelineVersion==='v1-b'?60:(defaults.target_max||180);
+    const targetMin=pipelineVersion==='v1-b'?80:(defaults.target_min||120);
+    const targetMax=pipelineVersion==='v1-b'?100:(defaults.target_max||180);
     const job=await api('/api/jobs',{method:'POST',body:JSON.stringify({job_type:'timeline',pipeline_version:pipelineVersion,draft_path:timeline.path,title:draft.suggested_title,draft_name:draft.name,auto_title:true,product_name:'',export_mode:defaults.export_mode||'segments',export_dir:defaults.export_dir||'',target_min:targetMin,target_max:targetMax})});
     draft.active_job_count=Number(draft.active_job_count||0)+1;
     draft.suggested_title=nextSuggestedTitle(job.title||draft.suggested_title);
@@ -1169,8 +1169,8 @@ $('#directPipelineVersion')?.addEventListener('change', e => {
   const minInput = $('#newJobForm [name="target_min"]');
   const maxInput = $('#newJobForm [name="target_max"]');
   if (minInput && maxInput) {
-    minInput.value = isV1b ? '35' : '70';
-    maxInput.value = isV1b ? '60' : '90';
+    minInput.value = isV1b ? '80' : '70';
+    maxInput.value = isV1b ? '100' : '90';
     syncDurationChips();
   }
 });
@@ -1179,8 +1179,8 @@ $('#timelinePipelineVersion')?.addEventListener('change', e => {
   const minInput = $('#newJobForm [name="timeline_target_min"]');
   const maxInput = $('#newJobForm [name="timeline_target_max"]');
   if (minInput && maxInput) {
-    minInput.value = isV1b ? '35' : '70';
-    maxInput.value = isV1b ? '60' : '90';
+    minInput.value = isV1b ? '80' : '70';
+    maxInput.value = isV1b ? '100' : '90';
     syncTimelineDurationChips();
   }
 });
@@ -1255,8 +1255,8 @@ $('#newJobForm').addEventListener('submit',async e=>{
         };
       }else{
         const tlVersion = $('#timelinePipelineVersion')?.value || 'v1';
-        const targetMin = parseFloat($('#newJobForm [name="timeline_target_min"]')?.value) || (tlVersion === 'v1-b' ? 35 : 70);
-        const targetMax = parseFloat($('#newJobForm [name="timeline_target_max"]')?.value) || (tlVersion === 'v1-b' ? 60 : 90);
+        const targetMin = parseFloat($('#newJobForm [name="timeline_target_min"]')?.value) || (tlVersion === 'v1-b' ? 80 : 70);
+        const targetMax = parseFloat($('#newJobForm [name="timeline_target_max"]')?.value) || (tlVersion === 'v1-b' ? 100 : 90);
         if (targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
         if (targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
         payload = {
@@ -1279,8 +1279,8 @@ $('#newJobForm').addEventListener('submit',async e=>{
       const sourcePath = f.get('source_path')?.trim();
       if(!sourcePath){ error.textContent = '请选择视频或粘贴绝对路径'; submit.disabled=false; submit.textContent='加入队列'; return; }
       const directVersion = String(f.get('pipeline_version') || 'v1');
-      const targetMin = parseFloat(f.get('target_min')) || (directVersion === 'v1-b' ? 35 : 70);
-      const targetMax = parseFloat(f.get('target_max')) || (directVersion === 'v1-b' ? 60 : 90);
+      const targetMin = parseFloat(f.get('target_min')) || (directVersion === 'v1-b' ? 80 : 70);
+      const targetMax = parseFloat(f.get('target_max')) || (directVersion === 'v1-b' ? 100 : 90);
       if (targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
       if (targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
       payload = {
