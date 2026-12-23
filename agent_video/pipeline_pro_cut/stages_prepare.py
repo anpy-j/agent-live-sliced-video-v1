@@ -28,7 +28,15 @@ from ..pipeline.units import DEFAULT_MERGE_MAX, DEFAULT_MERGE_MIN, DEFAULT_SILEN
 from ..s1_cache import direct_input_key, seal_direct_snapshot
 from . import cache
 from .config import StageCallback, ai_config_snapshot, dump_json, emit
-from .prompts import PRO_CUT_DECISION_SCHEMA, build_pro_cut_judge_prompt, validate_pro_cut_decisions
+from .prompts import (
+    PRO_CUT_DECISION_SCHEMA,
+    PRO_CUT_ISOLATED_MIN_INFO_GAIN,
+    build_pro_cut_judge_prompt,
+    is_empty_praise,
+    is_incomplete_fragment,
+    is_visual_deictic_without_entity,
+    validate_pro_cut_decisions,
+)
 
 
 def run_s1_with_cache(media: str,
@@ -245,6 +253,72 @@ def _run_judge_batches(call_fn: Callable, model: str, batches: list[list[dict[st
     return decisions, attempts
 
 
+def postprocess_pro_cut_decisions(
+    decisions: dict[int, dict[str, Any]],
+    units: list[dict[str, Any]],
+    *,
+    isolated_min_info_gain: int = PRO_CUT_ISOLATED_MIN_INFO_GAIN,
+) -> dict[int, dict[str, Any]]:
+    """S3 后处理：基于句单元上下文拦截孤立残句、无实体看画面指代句与低信息孤立碎片。
+
+    - 同单元内连续相邻的多条 usable 子句会合并成一个完整句候选，不被按单句孤立误杀；
+      但合并后的整段若仍是残句或纯看画面指代句，仍予剔除。
+    - 孤立（同单元内无连续 usable 邻句）的子句必须满足完整语义且 ``information_gain >= isolated_min_info_gain``。
+    """
+    updated = copy.deepcopy(decisions)
+    for unit in units:
+        members = unit.get("members") or []
+        runs: list[list[dict[str, Any]]] = []
+        current_run: list[dict[str, Any]] = []
+        for clause in members:
+            cid = int(clause["id"])
+            dec = updated.get(cid)
+            if not dec or not dec.get("usable"):
+                if current_run:
+                    runs.append(current_run)
+                    current_run = []
+                continue
+            if current_run:
+                gap = float(clause["start"]) - float(current_run[-1]["end"])
+                if not (-1e-6 <= gap < DEFAULT_SILENCE_GAP - 1e-9):
+                    runs.append(current_run)
+                    current_run = []
+            current_run.append(clause)
+        if current_run:
+            runs.append(current_run)
+
+        for run in runs:
+            combined_text = "".join(str(c.get("text") or "") for c in run).strip()
+            if len(run) == 1:
+                cid = int(run[0]["id"])
+                dec = updated[cid]
+                info_gain = int(dec.get("information_gain", 0))
+                reject_reason = ""
+                if is_visual_deictic_without_entity(combined_text):
+                    reject_reason = "无实体看画面指代句后处理剔除"
+                elif is_incomplete_fragment(combined_text):
+                    reject_reason = "孤立无谓语残句后处理剔除"
+                elif is_empty_praise(combined_text) or info_gain < isolated_min_info_gain:
+                    reject_reason = f"孤立低信息片段（information_gain={info_gain}）后处理剔除"
+                if reject_reason:
+                    dec["usable"] = False
+                    dec["reason"] = (str(dec.get("reason") or "").strip() + f"；{reject_reason}").strip("；")
+            else:
+                reject_reason = ""
+                if is_visual_deictic_without_entity(combined_text):
+                    reject_reason = "无实体看画面指代段后处理剔除"
+                elif is_incomplete_fragment(combined_text):
+                    reject_reason = "不完整残句段后处理剔除"
+                elif max(int(updated[int(c["id"])].get("information_gain", 0)) for c in run) <= 2:
+                    reject_reason = "整段低信息碎片后处理剔除"
+                if reject_reason:
+                    for clause in run:
+                        dec = updated[int(clause["id"])]
+                        dec["usable"] = False
+                        dec["reason"] = (str(dec.get("reason") or "").strip() + f"；{reject_reason}").strip("；")
+    return updated
+
+
 def run_s3_judge(clauses: list[dict[str, Any]],
                  workdir: str,
                  shared_dir: Path,
@@ -294,6 +368,7 @@ def run_s3_judge(clauses: list[dict[str, Any]],
 
     judge_calls = 0
     if decisions is not None:
+        decisions = postprocess_pro_cut_decisions(decisions, units)
         emit(on_stage, "judge", "start", f"命中爆款精剪 S3 共享缓存（{len(usable)} 条子句），跳过 LLM 重跑")
         s3_status.update({"hit": True, "path": str(hit_path)})
         writer = progress_writer(workdir)
@@ -309,6 +384,7 @@ def run_s3_judge(clauses: list[dict[str, Any]],
             call_fn, model, batches, product_name, ai_timeout,
             judge_concurrency, judge_retries, on_batch=progress_writer(workdir),
         )
+        decisions = postprocess_pro_cut_decisions(decisions, units)
         saved_path = cache.save_s3_cache(
             shared_dir, fingerprint, decisions,
             meta={"product_name": product_name or "", "ai": ai_cfg},

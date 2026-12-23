@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from ..engine.scripts import global_quality
+from ..engine.scripts.textnorm import incomplete_ending
 from ..pipeline.ai import ORDER_SECTION_ROLES
 from ..pipeline.errors import AIReturnError
 
@@ -46,6 +47,43 @@ _EMPTY_PRAISE_RE = re.compile(
     r"^(?:(?:真的|非常|特别|超级|巨|太|好|蛮|挺|很)*(?:好看|漂亮|高级|绝了|喜欢|爱了|温柔|气质|百搭|洋气|精致|舒服|不错|可以|小细节)[啊呀哦吧呢啦了！!。，,\s]*)+$"
 )
 
+# 服装/卖点实体词：用于区分“有具体卖点的讲解”与“无实体信息的纯看画面指代句”
+_GARMENT_ENTITY_RE = re.compile(
+    r"(?:面料|材质|成分|羊绒|羊毛|真丝|桑蚕丝|宋锦|送紧|天丝|纯棉|全棉|亚麻|苎麻|醋酸|香云纱|强捻|强年|针织|牛仔|雪纺|蕾丝|提花|缎面|莫代尔|"
+    r"版型|剪裁|裁剪|工艺|走线|褶皱|压褶|双褶|百褶|暗扣|拉链|口袋|内衬|"
+    r"显瘦|显高|显白|显腿长|显腿直|遮胯|藏胯|遮肉|遮肚|小肚子|拜拜肉|粗腿|宽肩|溜肩|微胖|梨形|苹果型|小个子|高个子|黄黑皮|冷白皮|"
+    r"高腰|中腰|低腰|垂感|垂坠|透气|亲肤|保暖|抗皱|不起球|不掉色|不缩水|不贴腿|不闷汗|不勒|弹力|微弹|立体|收腰|拉长|比例|包容|"
+    r"腰头|领口|袖口|下摆|裤腿|裤脚|裙摆|开叉|肩线|腰线|臀围|屯围|胯宽|胸围|"
+    r"衬衫|白衬衫|针织衫|打底|卫衣|毛衣|大衣|西装|风衣|外套|开衫|马甲|T恤|半身裙|连衣裙|长裙|短裙|阔腿裤|直筒裤|牛仔裤|西装裤|裙子|裤子|上衣|"
+    r"通勤|约会|职场|日常|度假|出游|聚会|上班|逛街|穿搭|搭法|叠穿)"
+)
+
+_VISUAL_DEICTIC_RE = re.compile(
+    r"^(?:这里|这边|这个位置|这个地方|这一块|这一片|大家看|你看|看这里|看这个|拉近看|近距离看|给你们看|给大家看)|"
+    r"(?:整个位置|这个位置|这个地方).{0,6}(?:断开|连着|在这|这样|那样|是空的|做的)"
+)
+
+_DANGLING_OBJECTLESS_VERB_RE = re.compile(
+    r"^(?:这|这个|这种|这样|那|那个|那种|它|它们)?(?:个|种|样)?(?:都|也|就|还|全)?(?:能|可以|会|能够)?(?:来|去)?(?:搭|配|穿|看|买|入|选|用|做)(?:的|了|着|啊|呀|哦|吧|呢)?$"
+)
+
+_PREDICATELESS_MODIFIER_HEAD_RE = re.compile(
+    r"^(?:它|它们|这|这个|这种|这款|这条|这件|那|那个).{0,10}(?:做出来的|出来的|做的|上面的|里面的|本身的|自带的|的)[\u4e00-\u9fff]{1,8}$"
+)
+
+_PREDICATE_MARKER_RE = re.compile(
+    r"(?:是|有|很|非常|特别|超级|太|更|最|不|没|能|会|可以|显|遮|藏|穿|搭|配|带|给|让|把|像|比|越|"
+    r"直接|轻松|自然|舒服|舒适|软|硬|滑|亮|挺|垂|轻|厚|薄|宽|紧|高|长|大|小|好|绝|高级|柔和|细腻|立体|流畅|凉爽|透气|保暖|友好|抗皱|亲肤)"
+)
+
+_TRAILING_TOPIC_RE = re.compile(r"(?:的话|来说|来讲|方面|上面|里面|这边|这里)$")
+
+PRO_CUT_ISOLATED_MIN_INFO_GAIN = 4
+
+
+def _strip_punct(text: str) -> str:
+    return re.sub(r"[\s。！？!?…，,；;：:、\"'“”‘’（）()]+", "", str(text or "").strip())
+
 
 def is_empty_praise(text: str) -> bool:
     cleaned = str(text or "").strip()
@@ -55,6 +93,38 @@ def is_empty_praise(text: str) -> bool:
         global_quality.EMPTY_PRAISE_OPENING.match(cleaned)
         or _EMPTY_PRAISE_RE.match(cleaned)
     )
+
+
+def is_visual_deictic_without_entity(text: str) -> bool:
+    """识别无实体卖点信息的纯看画面指代句（如「这里整个位置是全部断开的」「你看这个地方」）。"""
+    cleaned = _strip_punct(text)
+    if not cleaned:
+        return False
+    if _GARMENT_ENTITY_RE.search(cleaned):
+        return False
+    return bool(_VISUAL_DEICTIC_RE.search(cleaned))
+
+
+def is_incomplete_fragment(text: str) -> bool:
+    """识别明显无谓语/缺宾语/未说完的孤立残句（如「这种都能来搭」「它做出来的面料光泽」）。"""
+    raw = str(text or "").strip()
+    cleaned = _strip_punct(raw)
+    if len(cleaned) < 4:
+        return True
+    if incomplete_ending(raw) is not None:
+        return True
+    if global_quality.CONDITION_START.match(cleaned) and not re.search(r"(?:就|那|会|可以|建议|适合|穿|选|搭)", cleaned):
+        return True
+    if _DANGLING_OBJECTLESS_VERB_RE.match(cleaned):
+        return True
+    if _TRAILING_TOPIC_RE.search(cleaned) and len(cleaned) <= 10 and not _PREDICATE_MARKER_RE.search(cleaned):
+        return True
+    if len(cleaned) <= 16 and _PREDICATELESS_MODIFIER_HEAD_RE.match(cleaned):
+        # 去掉「做出来的 / 出来的 / 做的」等定语本身后再判断是否含有谓语
+        body_check = re.sub(r"(?:做出来的|出来的|做的|上面的|里面的|本身的|自带的)", "", cleaned)
+        if not _PREDICATE_MARKER_RE.search(body_check):
+            return True
+    return False
 
 
 def build_pro_cut_judge_prompt(units: list[dict[str, Any]], product_name: str | None = None) -> str:
@@ -97,12 +167,20 @@ def build_pro_cut_judge_prompt(units: list[dict[str, Any]], product_name: str | 
         "- pain_point: string，核心解决的痛点或卖点标签（如「微胖遮胯」「小肚子隐形」「小个子显腿长」「黄黑皮显白」「面料质感」，无则写「无」）。\n"
         "- asr_reliable: bool，转写文本是否清晰可信。\n"
         "- reason: string，简短判定依据。\n\n"
-        "严苛红线（务必遵守）：\n"
-        "1. 严禁脑补或自行修复乱码/同音错乱/断裂不通的 ASR 文本！只要文本疑似识别错乱读不通，必须标 asr_reliable=false 且 usable=false。\n"
-        "2. 空泛夸赞与水词（如「真的很好看」「太绝了」「高级」「小细节」「特别喜欢」且没有具体面料/版型/身材效果支撑）必须判 usable=false，information_gain<=2。\n"
-        "3. 抖音账号红线（douyin-strict）：严禁包含价格、折扣、优惠券、尺码、库存、现货、发货、品牌名、直播催拍/场控/寒暄（「姐妹们」「今天给大家」），命中一律 usable=false。\n"
+        "严苛红线与准入原则（务必遵守）：\n"
+        "1. ASR 可靠性（防误杀同音错字）：Whisper 转写常见同音/近音错字（如「臀围→屯围」「强捻→强年」「宋锦→送紧」「显瘦→现瘦」「垂感→锤感」等）；"
+        "只要结合整句语境可清晰理解真实卖点、且口播原意完整通顺，**不得判 asr_reliable=false**，应按真实语义正常评分并保留！"
+        "仅当文本确实听不清、完全乱码、语义严重断裂无法还原或明显杂音干扰时，才标 asr_reliable=false 且 usable=false。\n"
+        "2. 直播称呼不误杀（区分称呼与水话）：句首或句中带有「姐妹们/宝贝/宝贝们/宝宝/宝宝们/家人们/姑娘们」等普通直播称呼，"
+        "**只要紧跟实质版型/面料/显瘦/工艺/穿搭卖点，不得因称呼整句淘汰**（可正常判 usable=true，仅适当压低 hook_strength，避免带寒暄称呼的句子当开头）；"
+        "仅淘汰纯场控互动、打招呼、问好、催单、拉停留等无实质卖点的水话（如「姐妹们早上好」「今天给大家看一款」「家人们扣1」）。\n"
+        "3. 抖音账号合规红线（douyin-strict）：严禁包含价格、折扣、优惠券、尺码、库存、现货、发货、品牌名、直播催拍/场控互动，命中一律 usable=false。\n"
+        "4. 严挡低信息残句、悬空看画面句与空泛夸赞（满足以下任一条判 usable=false，information_gain<=2）：\n"
+        "   - 无谓语/缺宾语的孤立残句（如「这种都能来搭」「它做出来的面料光泽」「像这个的话」），除非同句单元内相邻子句紧密连成一个完整主谓卖点；\n"
+        "   - 无实体卖点信息的纯看画面指代句（如「这里整个位置是全部断开的」「你看这个地方」「大家看这里」），脱离画面听众完全听不懂具体指什么；\n"
+        "   - 空泛夸赞与水词（如「真的很好看」「太绝了」「高级」「小细节」「特别喜欢」且没有具体面料/版型/身材效果支撑）。\n"
         f"{product_rule}"
-        "4. 不要因为子句短就误杀：若在同单元内语义连贯且有实质卖点，可判 usable=true。\n\n"
+        "5. 完整卖点不因短被误杀：若在同单元内语义连贯且有实质卖点，可判 usable=true。\n\n"
         f"输入句单元（JSON）：\n{json.dumps(payload, ensure_ascii=False)}"
     )
 
@@ -145,7 +223,7 @@ def validate_pro_cut_decisions(data: dict[str, Any],
         if not isinstance(reason, str):
             raise AIReturnError(f"爆款精剪 S3 decision {cid} 的 reason 须为字符串")
 
-        # 强规则兜底：asr_reliable=false 或纯空泛夸赞直接判不可用
+        # 强规则兜底：asr_reliable=false、纯空泛夸赞或无实体纯看画面指代句直接判不可用
         normalized_reason = reason.strip()
         text = str(by_clause_id[cid].get("text") or "")
         if not asr_reliable and usable:
@@ -154,6 +232,9 @@ def validate_pro_cut_decisions(data: dict[str, Any],
         elif usable and is_empty_praise(text) and information_gain <= 3:
             usable = False
             normalized_reason = (normalized_reason + "；空泛夸赞强制剔除").strip("；")
+        elif usable and is_visual_deictic_without_entity(text):
+            usable = False
+            normalized_reason = (normalized_reason + "；无实体看画面指代句强制剔除").strip("；")
 
         seen.append(cid)
         result[cid] = {
@@ -237,9 +318,13 @@ def build_pro_cut_order_prompt(hook_candidates: list[dict[str, Any]],
         "   - 悬空指代或因果残句开头（这/这个/它/所以/因此/但是/然后）\n\n"
         "【抖音女装合规红线（douyin-strict）】\n"
         "严禁包含价格、折扣、优惠券、尺码、库存、现货、发货、品牌名相关话术。\n\n"
-        "【成片结构与时长硬约束】\n"
+        "【成片结构、去重控水与时长硬约束】\n"
         f"- section 的 role 只能取 {roles}；hook 必须在首位，cta 若存在必须在末尾。\n"
-        "- 建议结构：hook (2-4s) → scene 痛点场景 (0-1段) → selling_point 核心卖点 (覆盖版型/面料/显瘦效果/细节工艺，充分展开且不重复) → proof 信任对比/上身细节 (0-2段) → styling 穿搭场景 (0-2段) → cta (0-1段，无合规号召就省略)。\n"
+        "- 建议结构：hook (2-4s) → scene 痛点场景 (0-1段) → selling_point 核心卖点 (覆盖版型/面料/显瘦效果/细节工艺，充分展开且不重复) → proof 信任对比/上身细节 (0-2段) → styling 穿搭场景 (占比严格 ≤ 20%，最多 2-3 段具体场景) → cta (0-1段，无合规号召就省略)。\n"
+        "- 严控同卖点重复：同一个核心卖点（如同一面料特性、同一版型/显瘦效果）全片最多选用 1–2 个互补表达，**严禁紧邻车轱辘复读**或换个说法反复车轱辘凑时长。\n"
+        "- 严控泛场景注水：styling（穿搭/场景）总时长占比严格控制在 **≤ 20%**（最多 2–3 段具体穿搭或场合片段），绝不堆砌泛泛的“上班约会逛街都能穿”水话凑时长。\n"
+        "- 锁定单一主商品、严禁串品：整片严格围绕单一主商品展开（如主商品是半身裙时，绝不可混入主推牛仔裤/连衣裙/上衣等其他单品的片段；仅当其他单品作为本主商品的明确搭配参照时才可保留）。\n"
+        "- 优先完整句单元：优先选用语义完整、自洽流畅的完整句单元，尽量减少跨段碎跳、无主语残句和悬空条件句。\n"
         f"- 全片总时长目标为 {low:g}~{high:g} 秒（理想约 {mid:g} 秒），请在保持高信息密度的前提下充分展开核心卖点以命中 {low:g}~{high:g} 秒目标区间，同时**严格不得超过 {high:g} 秒硬上限**；宁可紧凑高密度，绝不注水凑时长。\n"
         f"{short_note}"
         "- 优先选用 body_candidates 中没有标记 recently_used_count 的新鲜片段，尽量降低同素材多剪重合度；只有为了补足叙事完整或时长时才可少量复用。\n"

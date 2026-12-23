@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from .. import s1_cache
 
-S3_SCHEMA_VERSION = "pro-cut-s3-v1"
+S3_SCHEMA_VERSION = "pro-cut-s3-v2"
 
 
 def _utc_now() -> str:

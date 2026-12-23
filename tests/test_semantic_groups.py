@@ -202,6 +202,45 @@ class SemanticGroupsTest(unittest.TestCase):
         runner.rerun_stage(jid, 'order')
         self.assertFalse(PLUGIN_IDS.intersection(s['stage_id'] for s in store.get_job(jid)['stages']))
 
+    def test_opt_in_allow_unknown_subject_grouping_keeps_v1_default_intact(self):
+        # V1 default: unknown subject cannot be grouped; return dict keeps exact V1 keys
+        unknown_rows = [
+            dict(id=0, text='高腰垂感面料穿上去显瘦十斤。', start=0, end=4, usable=True, unit=0),
+            dict(id=1, text='高腰垂感剪裁上身直接显瘦十斤。', start=5, end=9, usable=True, unit=1),
+        ]
+        cands = pipeline.order_candidates(unknown_rows)
+        seen_group_prompts = []
+
+        def fake_unknown_ai(model, prompt, schema, timeout):
+            if schema is plugin.EXTRACT_SCHEMA:
+                return {'items': [
+                    dict(id=0, subject='未知', claims=['高腰垂感显瘦'], conditions='', standalone=True),
+                    dict(id=1, subject='未知', claims=['高腰垂感显瘦'], conditions='', standalone=True),
+                ]}
+            seen_group_prompts.append(prompt)
+            if '不要仅因对象为「未知」而跳过归组' in prompt:
+                return {'groups': [dict(name='高腰垂感显瘦', reason='同一核心卖点可替代', ids=[0, 1])]}
+            return {'groups': []}
+
+        v1_res = plugin.prepare(
+            cands, self.work, 'test-model', 20, fake_unknown_ai,
+            lambda *e: None, {'enabled': True}, product_name=None,
+        )
+        self.assertEqual(v1_res['groups'], [])
+        self.assertNotIn('items', v1_res)
+        self.assertIn('对象未知或指代不清不能猜测等同', seen_group_prompts[-1])
+
+        # pro_cut opt-in: groups by core claims even with product_name=None & subject='未知', returns items
+        pro_res = plugin.prepare(
+            cands, self.work, 'test-model', 20, fake_unknown_ai,
+            lambda *e: None, {'enabled': True}, product_name=None,
+            allow_unknown_subject_grouping=True,
+        )
+        self.assertEqual(len(pro_res['groups']), 1)
+        self.assertEqual(pro_res['groups'][0]['ids'], [0, 1])
+        self.assertEqual(len(pro_res['items']), 2)
+        self.assertIn('不要仅因对象为「未知」而跳过归组', seen_group_prompts[-1])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -25,8 +25,8 @@ PRO_CUT_STAGE_NAMES = {
     "render": "爆款精剪 渲染与后处理",
 }
 
-PRO_CUT_DEFAULT_TARGET = (80.0, 100.0)
-PRO_CUT_DEFAULT_TARGET_STR = "80-100"
+PRO_CUT_DEFAULT_TARGET = (70.0, 90.0)
+PRO_CUT_DEFAULT_TARGET_STR = "70-90"
 
 
 def normalize_version(value: object = None) -> str:

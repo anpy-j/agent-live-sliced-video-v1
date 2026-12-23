@@ -9,13 +9,85 @@ import subprocess
 from .filler_rules import clips_digest
 
 OPTIONS = {"noise_db": -38, "min_pause": .12, "keep_pause": .08, "max_trim": .6, "word_tolerance": .12}
+ADAPTIVE_NOISE_BOUNDS = (-36.0, -24.0)
+ADAPTIVE_NOISE_MARGIN_DB = 2.5
+ADAPTIVE_SPEECH_HEADROOM_DB = 8.0
 
 
-def pauses(media, start, end):
+def estimate_noise_floor_db(
+    media,
+    *,
+    start: float = 0.0,
+    duration: float = 30.0,
+    min_db: float = ADAPTIVE_NOISE_BOUNDS[0],
+    max_db: float = ADAPTIVE_NOISE_BOUNDS[1],
+    fallback_db: float | None = None,
+) -> tuple[float, dict]:
+    """Estimate an adaptive silence detection threshold (dB) from audio RMS distribution.
+
+    Clamped to ``[min_db, max_db]`` (default ``[-36.0, -24.0]`` dB). Any probing failure
+    or flat/unparseable signal safely falls back to ``fallback_db`` (default ``-38.0`` dB).
+    """
+    fallback = float(OPTIONS["noise_db"] if fallback_db is None else fallback_db)
+    try:
+        result = subprocess.run([
+            "ffmpeg", "-hide_banner", "-nostdin",
+            "-ss", str(max(0.0, float(start))),
+            "-t", str(max(1.0, float(duration))),
+            "-i", str(media), "-vn",
+            "-af", "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Peak_level:file=-",
+            "-f", "null", "-",
+        ], capture_output=True, text=True, errors="replace", timeout=45)
+        if result.returncode:
+            return fallback, {"used_fallback": True, "reason": "ffmpeg_error", "noise_db": fallback}
+        raw_output = (result.stdout or "") + "\n" + (result.stderr or "")
+        levels: list[float] = []
+        for token in re.findall(r"lavfi\.astats\.Overall\.(?:Peak_level|RMS_level)=([^\s]+)", raw_output):
+            low = token.strip().lower()
+            if low in ("-inf", "-infinity"):
+                levels.append(-90.0)
+                continue
+            try:
+                val = float(low)
+            except ValueError:
+                continue
+            if math.isfinite(val):
+                levels.append(val)
+        if len(levels) < 5:
+            return fallback, {
+                "used_fallback": True, "reason": "insufficient_samples",
+                "samples": len(levels), "noise_db": fallback,
+            }
+        levels.sort()
+        n = len(levels)
+        p15 = levels[int(0.15 * (n - 1))]
+        p75 = levels[int(0.75 * (n - 1))]
+        if p75 - p15 < 4.0:
+            return fallback, {
+                "used_fallback": True, "reason": "low_dynamic_range",
+                "p15": round(p15, 2), "p75": round(p75, 2),
+                "samples": n, "noise_db": fallback,
+            }
+        raw_threshold = min(p15 + ADAPTIVE_NOISE_MARGIN_DB, p75 - ADAPTIVE_SPEECH_HEADROOM_DB)
+        clamped = round(max(float(min_db), min(float(max_db), raw_threshold)), 1)
+        return clamped, {
+            "used_fallback": False,
+            "p15": round(p15, 2),
+            "p75": round(p75, 2),
+            "raw_db": round(raw_threshold, 2),
+            "noise_db": clamped,
+            "samples": n,
+        }
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return fallback, {"used_fallback": True, "reason": "probe_exception", "noise_db": fallback}
+
+
+def pauses(media, start, end, *, noise_db: float | None = None):
+    threshold = OPTIONS["noise_db"] if noise_db is None else float(noise_db)
     result = subprocess.run([
         "ffmpeg", "-hide_banner", "-nostdin", "-ss", str(start), "-t", str(end-start),
         "-i", str(media), "-vn", "-af",
-        f"silencedetect=noise={OPTIONS['noise_db']}dB:d={OPTIONS['min_pause']}",
+        f"silencedetect=noise={threshold}dB:d={OPTIONS['min_pause']}",
         "-f", "null", "-"], capture_output=True, text=True, errors="replace", timeout=90)
     if result.returncode:
         raise ValueError("气口音频分析失败：" + result.stderr[-500:])
@@ -85,15 +157,18 @@ def _split_interior_pauses(after, spoken, interior_found, *,
 def calibrate(clips, media, virtual_timeline=None, progress=None, words=None, *,
               trim_interior_pauses: bool = False,
               interior_pause_min_sec: float = 0.35,
-              interior_keep_pad: float = 0.08):
+              interior_keep_pad: float = 0.08,
+              adaptive_noise: bool = False):
     """Trim edge pauses; optionally execute safe interior pause Jump Cut when enabled.
 
-    Default ``trim_interior_pauses=False`` preserves exact V1 edge-only calibration.
+    Default ``trim_interior_pauses=False`` and ``adaptive_noise=False`` preserve exact
+    V1 edge-only calibration at fixed ``-38dB``.
     Analyse bounded edge windows (and full span when interior jump-cut is enabled),
     including virtual timeline source/speed mapping.
     """
     from .pipeline.render import build_virtual_segments
     cleaned, rows = [], []
+    adaptive_cache: dict[str, tuple[float, dict]] = {}
     for index, before in enumerate(clips):
         start, end = float(before['start']), float(before['end'])
         if not all(math.isfinite(t) for t in (start, end)) or end <= start:
@@ -111,11 +186,22 @@ def calibrate(clips, media, virtual_timeline=None, progress=None, words=None, *,
                 {'source_path': media, 'source_start': a, 'source_end': b,
                  'timeline_start': a, 'speed': 1}]
             for piece in pieces:
+                source_path = piece['source_path']
                 source_start, source_end = piece['source_start'], piece['source_end']
                 speed = float(piece.get('speed', 1))
                 offset = piece['timeline_start']
+                if adaptive_noise:
+                    key = str(source_path)
+                    if key not in adaptive_cache:
+                        adaptive_cache[key] = estimate_noise_floor_db(
+                            source_path, start=max(0.0, float(source_start)), duration=30.0,
+                        )
+                    eff_noise_db = adaptive_cache[key][0]
+                    detected = pauses(source_path, source_start, source_end, noise_db=eff_noise_db)
+                else:
+                    detected = pauses(source_path, source_start, source_end)
                 found.extend((offset+(x-source_start)/speed, offset+(y-source_start)/speed)
-                             for x, y in pauses(piece['source_path'], source_start, source_end))
+                             for x, y in detected)
         new_start, new_end = start, end
         for a, b in found:
             # A pause must touch the boundary and end inside the analysis window.
@@ -174,6 +260,12 @@ def calibrate(clips, media, virtual_timeline=None, progress=None, words=None, *,
         options['trim_interior_pauses'] = True
         options['interior_pause_min_sec'] = float(interior_pause_min_sec)
         options['interior_keep_pad'] = float(interior_keep_pad)
+    if adaptive_noise:
+        options['adaptive_noise'] = True
+        if adaptive_cache:
+            first_db, first_meta = next(iter(adaptive_cache.values()))
+            options['noise_db'] = first_db
+            options['adaptive_noise_meta'] = first_meta
     return {'version': 2 if trim_interior_pauses else 1, 'options': options,
             'source_candidates': copy.deepcopy(clips),
             'cleaned_candidates': cleaned, 'cleaned_digest': clips_digest(cleaned), 'rows': rows,

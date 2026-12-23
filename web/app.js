@@ -353,7 +353,7 @@ async function renderJianyingDrafts(force=false){
     toast(draft.folder?`已加入文件夹「${draft.folder}」`:'草稿整理已保存');
   };
   $('#draftSearch').addEventListener('input',e=>{prefs.query=e.target.value;draw()});
-  const descriptions={v1:"原有流程，保留句单元和时长约束",pro_cut:"爆款精剪：共享缓存、黄金前 3 秒与防撞车、去水气口快剪（默认 80–100s，约 90s）与去重配乐后处理",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标",clean_cut:"纯净粗剪：零 AI 去杂，复用 S1/S2 规则直出合片 + SRT 字幕 + TXT 文案"};
+  const descriptions={v1:"原有流程，保留句单元和时长约束",pro_cut:"爆款精剪：共享缓存、黄金前 3 秒与防撞车、去水气口快剪（默认 70–90s，约 80s）与去重配乐后处理",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标",clean_cut:"纯净粗剪：零 AI 去杂，复用 S1/S2 规则直出合片 + SRT 字幕 + TXT 文案"};
   $$('[data-pipeline-version]').forEach(button=>button.title=supported.includes(button.dataset.pipelineVersion)?descriptions[button.dataset.pipelineVersion]:"后台尚未支持此版本，请重启后台");
   $$('[data-pipeline-version]').forEach(button=>button.addEventListener('click',()=>{
     prefs.pipelineVersion=button.dataset.pipelineVersion;
@@ -446,8 +446,8 @@ async function enqueueJianyingDraft(draft,defaults,button){
   if(!timeline)return;
   button.disabled=true;button.classList.add('is-queuing');button.innerHTML='<span>加入中…</span>';
   try{
-    const targetMin=pipelineVersion==='pro_cut'?80:(defaults.target_min||120);
-    const targetMax=pipelineVersion==='pro_cut'?100:(defaults.target_max||180);
+    const targetMin=pipelineVersion==='pro_cut'?70:(defaults.target_min||120);
+    const targetMax=pipelineVersion==='pro_cut'?90:(defaults.target_max||180);
     const job=await api('/api/jobs',{method:'POST',body:JSON.stringify({job_type:'timeline',pipeline_version:pipelineVersion,draft_path:timeline.path,title:draft.suggested_title,draft_name:draft.name,auto_title:true,product_name:'',export_mode:isCleanCut?'merge':(defaults.export_mode||'segments'),export_dir:defaults.export_dir||'',target_min:targetMin,target_max:targetMax})});
     draft.active_job_count=Number(draft.active_job_count||0)+1;
     draft.suggested_title=nextSuggestedTitle(job.title||draft.suggested_title);
@@ -1070,7 +1070,7 @@ function syncPipelineVersionUi(){
   const directExport=$('#newJobForm [name="export_mode"]');
   if($('#directVersionHint')){
     $('#directVersionHint').style.display=(directClean||directProCut)?'block':'none';
-    if(directProCut)$('#directVersionHint').textContent='选择 爆款精剪 自动启用共享缓存、黄金前 3 秒、防撞车、去水气口快剪（默认 80–100s，约 90s）与去重后处理。';
+    if(directProCut)$('#directVersionHint').textContent='选择 爆款精剪 自动启用共享缓存、黄金前 3 秒、防撞车、去水气口快剪（默认 70–90s，约 80s）与去重后处理。';
     else if(directClean)$('#directVersionHint').textContent='纯净粗剪跳过 AI，复用 S1/S2 词表去杂与 0.5s 区间合并，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。';
   }
   if($('#directProductField'))$('#directProductField').style.display=directClean?'none':'grid';
@@ -1086,7 +1086,7 @@ function syncPipelineVersionUi(){
   const timelineExport=$('#newJobForm [name="timeline_export_mode"]');
   if($('#timelineVersionHint')){
     $('#timelineVersionHint').style.display=(timelineClean||timelineProCut)?'block':'none';
-    if(timelineProCut)$('#timelineVersionHint').textContent='选择 爆款精剪 自动预设 80–100s（约 90s）目标时长并启用共享缓存、黄金前 3 秒与去重后处理。';
+    if(timelineProCut)$('#timelineVersionHint').textContent='选择 爆款精剪 自动预设 70–90s（约 80s）目标时长并启用共享缓存、黄金前 3 秒与去重后处理。';
     else if(timelineClean)$('#timelineVersionHint').textContent='纯净粗剪跳过 AI，与 V1 共享 S1 转写缓存，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。';
   }
   if(mode==='timeline'){
@@ -1237,8 +1237,8 @@ $('#directPipelineVersion')?.addEventListener('change', e => {
   const minInput = $('#newJobForm [name="target_min"]');
   const maxInput = $('#newJobForm [name="target_max"]');
   if (minInput && maxInput) {
-    minInput.value = isProCut ? '80' : '70';
-    maxInput.value = isProCut ? '100' : '90';
+    minInput.value = isProCut ? '70' : '70';
+    maxInput.value = isProCut ? '90' : '90';
     syncDurationChips();
   }
 });
@@ -1247,8 +1247,8 @@ $('#timelinePipelineVersion')?.addEventListener('change', e => {
   const minInput = $('#newJobForm [name="timeline_target_min"]');
   const maxInput = $('#newJobForm [name="timeline_target_max"]');
   if (minInput && maxInput) {
-    minInput.value = isProCut ? '80' : '70';
-    maxInput.value = isProCut ? '100' : '90';
+    minInput.value = isProCut ? '70' : '70';
+    maxInput.value = isProCut ? '90' : '90';
     syncTimelineDurationChips();
   }
 });

@@ -19,6 +19,8 @@ from .prompts import MAX_HOOK_SECONDS, build_pro_cut_order_prompt
 from .selection import (
     audit_order_quality,
     build_pro_cut_candidates,
+    filter_non_standalone_candidates,
+    rectify_body_errors,
     rectify_hook_from_pool,
     validate_pro_cut_order_structure,
 )
@@ -56,6 +58,7 @@ def _calibrate_pro_cut_breath(clips: list[dict[str, Any]],
         clips, media, virtual_timeline, words=words,
         trim_interior_pauses=True,
         interior_pause_min_sec=interior_pause_min_sec,
+        adaptive_noise=True,
     )
 
 
@@ -129,6 +132,7 @@ def _request_pro_cut_order(call_fn: Callable,
             "hook_seconds": hook_dur,
             "total_seconds": total_dur,
             "opening_errors": quality["opening_errors"],
+            "body_errors": quality.get("body_errors") or [],
             "over_cap": over_cap,
             "opening_score": quality["review"].get("opening_score"),
         })
@@ -138,6 +142,7 @@ def _request_pro_cut_order(call_fn: Callable,
         issues_for_retry: list[str] = []
         if not quality["ok"]:
             issues_for_retry.extend(err["detail"] for err in quality["opening_errors"])
+            issues_for_retry.extend(err["detail"] for err in quality.get("body_errors") or [])
         if over_cap:
             issues_for_retry.append(
                 f"成片总时长 {total_dur:.2f}s 超过硬上限 {high:g}s，请删减次要段落至 {high:g}s 以内"
@@ -151,6 +156,7 @@ def _request_pro_cut_order(call_fn: Callable,
             feedback = (
                 f"\n【上次编排未通过质量/时长门禁】{reason_text}。\n"
                 "请更换强身材痛点/显瘦反差/场景痛点开头（严禁寒暄、空泛夸赞、叫卖或悬空指代），"
+                "并移除或替换正文中的悬空条件句（unfinished_condition）、悬空指代（dangling_reference）或未说完的断句，"
                 f"确保 Hook ≤ {MAX_HOOK_SECONDS:g}s 且成片总时长 ≤ {high:g}s。"
             )
             continue
@@ -184,18 +190,41 @@ def run_s4_order(clauses: list[dict[str, Any]],
     if not body_candidates:
         raise AIReturnError("爆款精剪没有可供 S4 编排的候选句单元")
 
-    # S3.5 语义归组（爆款精剪默认开启，不依赖 data/rule_pipeline.json）
+    # S3.5 语义归组（爆款精剪默认开启，启用无商品名/未知主体按核心卖点归组，不依赖 data/rule_pipeline.json）
     sg_config = {"version": "pro_cut", "stage": "S3–S4", "enabled": bool(plugins.get("semantic_groups", True))}
     grouping = semantic_groups.prepare(
         body_candidates, workdir, model, ai_timeout, call_fn,
         lambda sid, status, msg: emit(on_stage, sid, status, msg),
         sg_config, product_name,
         stop_after=stop_after if stop_after in {"claim_extract", "claim_group"} else None,
+        allow_unknown_subject_grouping=True,
     )
     if stop_after in {"claim_extract", "claim_group"}:
         return {"stage": stop_after, **(grouping or {})}
 
     ai_calls = int((grouping or {}).get("ai_calls") or 0)
+
+    # 消费 claim_extract 的 standalone 字段，过滤孤立 standalone=False 残句候选
+    extracted_items = (grouping or {}).get("items")
+    body_candidates, hook_candidates, filtered_non_standalone_ids = filter_non_standalone_candidates(
+        body_candidates, hook_candidates, extracted_items,
+    )
+    if filtered_non_standalone_ids:
+        all_by_id = {int(c["id"]): c for c in body_candidates}
+        for hook_cand in hook_candidates:
+            all_by_id[int(hook_cand["id"])] = hook_cand
+        if grouping is not None:
+            remaining_body_ids = {int(c["id"]) for c in body_candidates}
+            pruned_groups: list[dict[str, Any]] = []
+            for grp in grouping.get("groups") or []:
+                kept_gids = [int(gid) for gid in grp.get("ids") or [] if int(gid) in remaining_body_ids]
+                if len(kept_gids) >= 2:
+                    pruned_groups.append({**grp, "ids": kept_gids})
+            grouping = {
+                **grouping,
+                "groups": pruned_groups,
+                "filtered_non_standalone_ids": filtered_non_standalone_ids,
+            }
 
     # 读取同素材防撞车历史并决定本轮切入角度
     entries = history.load_edit_history(shared_dir)
@@ -236,17 +265,71 @@ def run_s4_order(clauses: list[dict[str, Any]],
     if hook_rectified:
         emit(on_stage, "order", "start", rectify_note)
 
-    # order_prune：爆款精剪传入 protect_hook=False + 硬时长上限拦截（绝不放行超长成片）
+    # 若重试后正文仍残留明确断裂错误（如 unfinished_condition / dangling_reference），确定性剔除兜底
+    sections, ordered_ids, body_errors_rectified, body_rectify_note = rectify_body_errors(
+        sections, all_by_id, main_product,
+    )
+    if body_errors_rectified:
+        emit(on_stage, "order", "start", body_rectify_note)
+
+    # order_prune：先接通 LLM 纯减法去水（异常时优雅降级回退），再执行规则级 prune_order 硬上限与同卖点冗余兜底
+    llm_prune_report: dict[str, Any] | None = None
+    dedup_groups = (grouping or {}).get("groups") if grouping is not None else None
     if plugins.get("order_prune", True):
+        llm_min_seconds = max(
+            order_prune.MIN_SECONDS_BOUNDS[0],
+            min(60, int(round(float(target_seconds[0])))),
+        )
+        order_prune.save_s4_original(workdir, {
+            "main_product": main_product,
+            "sections": copy.deepcopy(sections),
+            "ordered_ids": list(ordered_ids),
+        })
+        try:
+            llm_prune_report = order_prune.prune(
+                list(all_by_id.values()),
+                ordered_ids,
+                sections,
+                main_product,
+                workdir,
+                model,
+                ai_timeout,
+                call_fn,
+                lambda sid, status, msg: emit(on_stage, sid, status, msg),
+                {"enabled": True, "min_seconds": llm_min_seconds},
+            )
+        except Exception as exc:
+            emit(on_stage, "order_prune", "done", f"爆款精剪 LLM 去水审校异常，已降级回退规则裁剪：{exc}")
+            llm_prune_report = {
+                "enabled": True,
+                "fallback": True,
+                "error": str(exc),
+                "min_seconds": llm_min_seconds,
+                "ai_calls": 0,
+                "removed": [],
+                "protected": [],
+            }
+        else:
+            if llm_prune_report is not None:
+                ai_calls += int(llm_prune_report.get("ai_calls") or 0)
+                if llm_prune_report.get("kept_sections") and llm_prune_report.get("kept_ids"):
+                    sections = llm_prune_report["kept_sections"]
+                    ordered_ids = llm_prune_report["kept_ids"]
+
         prune_report = order_prune.prune_order(
             sections, all_by_id,
             protect_hook=False,
             max_hook_seconds=MAX_HOOK_SECONDS,
             max_total_seconds=target_seconds[1],
             body_usage=body_usage,
+            dedup_groups=dedup_groups,
         )
         sections = prune_report["sections"]
         ordered_ids = prune_report["ordered_ids"]
+        llm_removed = (llm_prune_report or {}).get("removed") or []
+        prune_report["llm_prune"] = llm_prune_report
+        prune_report["llm_removed_count"] = len(llm_removed)
+        prune_report["total_removed_count"] = int(prune_report.get("removed_count") or 0) + len(llm_removed)
     else:
         # 即使手动关闭 order_prune，仍执行总时长硬上限保护
         prune_report = order_prune.prune_order(
@@ -317,6 +400,9 @@ def run_s4_order(clauses: list[dict[str, Any]],
         "hook_seconds": hook_duration,
         "hook_rectified": hook_rectified,
         "hook_rectify_note": rectify_note,
+        "body_errors_rectified": body_errors_rectified,
+        "body_rectify_note": body_rectify_note,
+        "filtered_non_standalone_ids": filtered_non_standalone_ids,
         "total_seconds": total_seconds,
         "ai_calls": ai_calls,
         "plugins": plugins,

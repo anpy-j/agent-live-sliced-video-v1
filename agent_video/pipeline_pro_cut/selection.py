@@ -3,13 +3,34 @@
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
 
 from ..engine.scripts import global_quality
+from ..engine.scripts.textnorm import incomplete_ending
 from ..pipeline.ai import ORDER_SECTION_ROLES
 from ..pipeline.errors import AIReturnError
 from ..pipeline.units import DEFAULT_SILENCE_GAP, order_candidates
-from .prompts import HOOK_MAX_SECONDS, HOOK_MIN_SECONDS, MAX_HOOK_SECONDS, is_empty_praise
+from .prompts import (
+    HOOK_MAX_SECONDS,
+    HOOK_MIN_SECONDS,
+    MAX_HOOK_SECONDS,
+    is_empty_praise,
+    is_visual_deictic_without_entity,
+)
+
+_STRONG_BODY_DANGLING_START_RE = re.compile(
+    r"^(?:它整个就是|你看这个|其实这个|这个的话|它的话|那这个|腰部这里)"
+)
+
+_BODY_BLOCKING_ERROR_CODES = frozenset({
+    "unfinished_condition",
+    "dangling_reference",
+    "dangling_continuation",
+    "unfinished_connector",
+    "unsupported_causality",
+    "product_jump",
+})
 
 
 def _duration(item: dict[str, Any]) -> float:
@@ -37,6 +58,7 @@ def build_pro_cut_candidates(clauses: list[dict[str, Any]]
                        if str(m.get("pain_point") or "").strip() and str(m.get("pain_point") or "").strip() != "无"]
         enriched = {
             **cand,
+            "unit": members[0].get("unit") if members else None,
             "hook_strength": hook_strength,
             "information_gain": info_gain,
             "pain_point": pain_points[0] if pain_points else "无",
@@ -156,10 +178,75 @@ def build_pro_cut_candidates(clauses: list[dict[str, Any]]
     return all_by_id, body_candidates, hook_candidates
 
 
+def filter_non_standalone_candidates(
+    body_candidates: list[dict[str, Any]],
+    hook_candidates: list[dict[str, Any]],
+    extracted_items: list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
+    """消费 claim_extract 的 standalone 字段，过滤孤立的 standalone=False 残句候选。
+
+    仅允许与原文连续承接的同单元片段保留（多子句连续合并单元，或与同 unit 相邻候选时间连续）。
+    任何 standalone=False 的孤立候选也会从 hook_candidates 排除。
+    若全部候选均被过滤则安全回退原候选池，不阻断编排。
+    """
+    if not extracted_items or not body_candidates:
+        return body_candidates, hook_candidates, []
+
+    standalone_by_id = {
+        int(item["id"]): bool(item.get("standalone", True))
+        for item in extracted_items
+        if isinstance(item, dict) and isinstance(item.get("id"), int) and not isinstance(item.get("id"), bool)
+    }
+
+    sorted_body = sorted(body_candidates, key=lambda c: (float(c["start"]), float(c["end"])))
+    contiguous_same_unit_ids: set[int] = set()
+    for idx in range(len(sorted_body) - 1):
+        prev_c, next_c = sorted_body[idx], sorted_body[idx + 1]
+        prev_unit, next_unit = prev_c.get("unit"), next_c.get("unit")
+        gap = float(next_c["start"]) - float(prev_c["end"])
+        if (prev_unit is not None and prev_unit == next_unit
+                and -1e-6 <= gap < DEFAULT_SILENCE_GAP - 1e-9):
+            contiguous_same_unit_ids.add(int(prev_c["id"]))
+            contiguous_same_unit_ids.add(int(next_c["id"]))
+
+    kept_body: list[dict[str, Any]] = []
+    filtered_ids: list[int] = []
+    filtered_member_ids: set[int] = set()
+    for cand in body_candidates:
+        cid = int(cand["id"])
+        is_standalone = standalone_by_id.get(cid, True)
+        members = [int(m) for m in (cand.get("members") or [cid])]
+        is_contiguous_unit = len(members) > 1 or cid in contiguous_same_unit_ids
+        if not is_standalone and not is_contiguous_unit:
+            filtered_ids.append(cid)
+            filtered_member_ids.update(members)
+            continue
+        kept_body.append(cand)
+
+    if not kept_body:
+        return body_candidates, hook_candidates, []
+
+    non_standalone_ids = {cid for cid, ok in standalone_by_id.items() if not ok}
+    kept_hooks = [
+        h for h in hook_candidates
+        if int(h["id"]) not in non_standalone_ids
+        and int(h["id"]) not in filtered_ids
+        and not set(int(m) for m in (h.get("members") or [h["id"]])).issubset(filtered_member_ids)
+    ]
+    if not kept_hooks:
+        kept_hooks = hook_candidates
+    return kept_body, kept_hooks, filtered_ids
+
+
+def _are_contiguous_rows(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    gap = float(right["start"]) - float(left["end"])
+    return -1e-6 <= gap < DEFAULT_SILENCE_GAP + 0.2
+
+
 def audit_order_quality(sections: list[dict[str, Any]],
                         all_by_id: dict[int, dict[str, Any]],
                         main_product: str) -> dict[str, Any]:
-    """接入 global_quality.py 检查开头严重问题与全片质量。"""
+    """接入 global_quality.py 检查开头与正文断裂错误（unfinished_condition、dangling_reference 等）。"""
     rows: list[dict[str, Any]] = []
     for section in sections:
         role = section["role"]
@@ -176,6 +263,8 @@ def audit_order_quality(sections: list[dict[str, Any]],
 
     report = global_quality.review_copy(rows)
     opening_errors: list[dict[str, Any]] = []
+    body_errors: list[dict[str, Any]] = []
+    seen_body_keys: set[tuple[int, str]] = set()
 
     hook_section = sections[0] if sections and sections[0]["role"] == "hook" else None
     hook_text = "".join(
@@ -199,23 +288,58 @@ def audit_order_quality(sections: list[dict[str, Any]],
                 "detail": f"开头命中叫卖催单话术：「{hook_text[:20]}」",
             })
 
+    def _add_body_error(seg_idx: int, code: str, detail: str) -> None:
+        key = (seg_idx, code)
+        if key in seen_body_keys or not (0 <= seg_idx < len(rows)):
+            return
+        seen_body_keys.add(key)
+        row = rows[seg_idx]
+        body_errors.append({
+            "code": code,
+            "segment": seg_idx,
+            "id": int(row["id"]),
+            "role": str(row["role"]),
+            "text": row["text"],
+            "detail": f"正文第 {seg_idx + 1} 段（ID {row['id']}）{detail}",
+        })
+
     for issue in report.get("issues") or []:
-        code = issue.get("code")
+        code = str(issue.get("code") or "")
+        level = str(issue.get("level") or "")
         seg = issue.get("segment")
-        if code in {"dangling_reference", "unsupported_causality"} and seg == 0:
-            opening_errors.append({
-                "code": code,
-                "detail": f"开头存在悬空指代或无因之果：{issue.get('detail', '')}",
-            })
-        elif code == "weak_opening_reason" and not opening_errors and report.get("opening_score", 100) < 35:
-            opening_errors.append({
-                "code": code,
-                "detail": f"前 3–5 秒缺少明确观看理由（opening_score={report.get('opening_score')}）",
-            })
+        if seg == 0:
+            if code in {"dangling_reference", "unsupported_causality", "unfinished_condition",
+                        "dangling_continuation", "unfinished_connector"}:
+                opening_errors.append({
+                    "code": code,
+                    "detail": f"开头存在悬空指代或语义断裂：{issue.get('detail', '')}",
+                })
+            elif code == "weak_opening_reason" and not opening_errors and report.get("opening_score", 100) < 35:
+                opening_errors.append({
+                    "code": code,
+                    "detail": f"前 3–5 秒缺少明确观看理由（opening_score={report.get('opening_score')}）",
+                })
+        elif isinstance(seg, int) and seg > 0 and level == "error" and code in _BODY_BLOCKING_ERROR_CODES:
+            _add_body_error(seg, code, str(issue.get("detail") or code))
+
+    # 补充非连续剪辑拼接下的正文断裂检查（global_quality 对中段末尾连词及跨段悬空指代不检查时间戳连续性）
+    for idx in range(1, len(rows)):
+        row = rows[idx]
+        text = row["text"]
+        prev_row = rows[idx - 1]
+        next_row = rows[idx + 1] if idx + 1 < len(rows) else None
+        ending = incomplete_ending(text)
+        if ending and (next_row is None or not _are_contiguous_rows(row, next_row)):
+            _add_body_error(idx, "unfinished_connector", f"末尾悬空连接词「{ending}」且未与下段连续承接")
+        if ((_STRONG_BODY_DANGLING_START_RE.match(text) or is_visual_deictic_without_entity(text))
+                and not _are_contiguous_rows(prev_row, row)):
+            _add_body_error(idx, "dangling_reference", f"存在悬空看画面/指代开头：「{text[:20]}」")
 
     return {
-        "ok": len(opening_errors) == 0,
+        "ok": len(opening_errors) == 0 and len(body_errors) == 0,
+        "opening_ok": len(opening_errors) == 0,
         "opening_errors": opening_errors,
+        "body_errors": body_errors,
         "review": report,
     }
 
@@ -324,7 +448,7 @@ def rectify_hook_from_pool(sections: list[dict[str, Any]],
     hook_ids = updated_sections[0]["ids"]
     hook_dur = sum(_duration(all_by_id[cid]) for cid in hook_ids)
     quality = audit_order_quality(updated_sections, all_by_id, main_product)
-    if hook_dur <= max_hook_seconds + 1e-6 and quality["ok"]:
+    if hook_dur <= max_hook_seconds + 1e-6 and quality.get("opening_ok", len(quality["opening_errors"]) == 0):
         ordered = [cid for s in updated_sections for cid in s["ids"]]
         return updated_sections, ordered, False, ""
 
@@ -340,7 +464,8 @@ def rectify_hook_from_pool(sections: list[dict[str, Any]],
         if kept_hook:
             trial = copy.deepcopy(updated_sections)
             trial[0]["ids"] = kept_hook
-            if audit_order_quality(trial, all_by_id, main_product)["ok"]:
+            trial_q = audit_order_quality(trial, all_by_id, main_product)
+            if trial_q.get("opening_ok", len(trial_q["opening_errors"]) == 0):
                 ordered = [cid for s in trial for cid in s["ids"]]
                 return trial, ordered, True, f"Hook 超时纠偏：裁剪为 {kept_hook}（{acc:.2f}s）"
 
@@ -349,7 +474,8 @@ def rectify_hook_from_pool(sections: list[dict[str, Any]],
         if _duration(cand) > max_hook_seconds + 1e-6:
             return False
         trial_sections = [{"role": "hook", "ids": [int(cand["id"])]}]
-        return audit_order_quality(trial_sections, all_by_id, main_product)["ok"]
+        trial_q = audit_order_quality(trial_sections, all_by_id, main_product)
+        return bool(trial_q.get("opening_ok", len(trial_q["opening_errors"]) == 0))
 
     pool_sorted = sorted(
         active_hook_pool,
@@ -379,3 +505,55 @@ def rectify_hook_from_pool(sections: list[dict[str, Any]],
         True,
         f"Hook 从候选池自动纠偏为 {chosen_id}（{_duration(chosen):.2f}s，避免超长/低质开头）",
     )
+
+
+def rectify_body_errors(sections: list[dict[str, Any]],
+                        all_by_id: dict[int, dict[str, Any]],
+                        main_product: str,
+                        *,
+                        max_passes: int = 3
+                        ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]], str]:
+    """当 LLM 质量门禁重试后正文仍残留明确断裂错误（如 unfinished_condition / dangling_reference）时，
+    执行确定性剔除兜底（永不删除 hook，也不致死循环），防止明显残句进入成片。
+    """
+    working = copy.deepcopy(sections)
+    removed: list[dict[str, Any]] = []
+    for _ in range(max(1, max_passes)):
+        quality = audit_order_quality(working, all_by_id, main_product)
+        body_errs = [err for err in quality.get("body_errors") or [] if err.get("role") != "hook"]
+        if not body_errs:
+            break
+        bad_ids = {int(err["id"]) for err in body_errs}
+        err_by_id = {int(err["id"]): err for err in body_errs}
+        next_sections: list[dict[str, Any]] = []
+        removed_this_pass = False
+        for sec in working:
+            if sec["role"] == "hook":
+                next_sections.append(sec)
+                continue
+            kept_ids: list[int] = []
+            for cid in sec["ids"]:
+                if int(cid) in bad_ids:
+                    err = err_by_id[int(cid)]
+                    removed.append({
+                        "id": int(cid),
+                        "role": sec["role"],
+                        "code": err["code"],
+                        "detail": err["detail"],
+                        "text": str(all_by_id[cid].get("text") or ""),
+                    })
+                    removed_this_pass = True
+                else:
+                    kept_ids.append(cid)
+            if kept_ids:
+                next_sections.append({"role": sec["role"], "ids": kept_ids})
+        working = next_sections
+        if not removed_this_pass:
+            break
+
+    ordered = [cid for s in working for cid in s["ids"]]
+    note = (
+        f"正文质量门禁确定性兜底：剔除 {len(removed)} 个断裂/残句片段 {[r['id'] for r in removed]}"
+        if removed else ""
+    )
+    return working, ordered, removed, note

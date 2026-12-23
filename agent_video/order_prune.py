@@ -398,7 +398,8 @@ def prune_order(sections: list[dict[str, Any]],
                 protect_hook: bool = True,
                 max_hook_seconds: float | None = 5.0,
                 max_total_seconds: float | None = None,
-                body_usage: dict[int, int] | None = None) -> dict[str, Any]:
+                body_usage: dict[int, int] | None = None,
+                dedup_groups: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """对 S4 编排结果执行审校精简与硬时长上限裁剪。"""
     work_sections = copy.deepcopy(sections)
     removed: list[dict[str, Any]] = []
@@ -447,18 +448,34 @@ def prune_order(sections: list[dict[str, Any]],
                 })
         work_sections[0]["ids"] = hook_ids
 
-    # 2) 正文去重与去水（近义重复 / 空泛水段 / 低信息增益），不触碰 hook（除非 protect_hook=False 已处理）
+    # 2) 正文去重与去水（同卖点语义组冗余 / 近义重复 / 空泛水段 / 低信息增益），不触碰 hook（除非 protect_hook=False 已处理）
+    id_to_group: dict[int, tuple[int, str]] = {}
+    for g_idx, group in enumerate(dedup_groups or []):
+        g_name = str(group.get("name") or f"group-{g_idx}")
+        for gid in group.get("ids") or []:
+            id_to_group[int(gid)] = (g_idx, g_name)
+    seen_groups: set[int] = set()
     seen_texts: list[str] = []
     for sec in work_sections:
         role = sec.get("role", "")
         if role == "hook":
             for cid in sec["ids"]:
                 seen_texts.append(str(by_id[cid].get("text") or ""))
+                if int(cid) in id_to_group:
+                    seen_groups.add(id_to_group[int(cid)][0])
             continue
         kept_ids: list[int] = []
         for cid in sec["ids"]:
             cand = by_id[cid]
             text = str(cand.get("text") or "").strip()
+            group_info = id_to_group.get(int(cid))
+            if group_info is not None and group_info[0] in seen_groups:
+                removed.append({
+                    "id": cid, "role": role,
+                    "reason": f"同卖点语义组冗余去水（{group_info[1]}）",
+                    "text": text,
+                })
+                continue
             dup = any(global_quality._near_duplicate(text, old) for old in seen_texts)
             if dup:
                 removed.append({"id": cid, "role": role, "reason": "正文近义重复去水", "text": text})
@@ -469,6 +486,8 @@ def prune_order(sections: list[dict[str, Any]],
                 continue
             kept_ids.append(cid)
             seen_texts.append(text)
+            if group_info is not None:
+                seen_groups.add(group_info[0])
         sec["ids"] = kept_ids
 
     work_sections = [s for s in work_sections if s["ids"]]

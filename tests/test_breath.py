@@ -141,6 +141,89 @@ class BreathTest(unittest.TestCase):
             'format=duration','-of','default=nw=1:nk=1',str(app.breath_trials.media(trial['id'],name))]))
         self.assertGreater(duration('before.mp4')-duration('after.mp4'), 1.4)
 
+    def test_estimate_noise_floor_clamping_and_fallback(self):
+        # 1) Livestream room floor (-32dB peak) + speech (-14dB peak) -> -29.5dB within [-36, -24]
+        samples = ["-32.0"] * 20 + ["-14.0"] * 60
+        fake_stdout = "\n".join(f"lavfi.astats.Overall.Peak_level={v}" for v in samples)
+        fake_proc = type("P", (), {"returncode": 0, "stdout": fake_stdout, "stderr": ""})()
+        with patch("agent_video.breath.subprocess.run", return_value=fake_proc):
+            db, meta = breath.estimate_noise_floor_db("live.mp4")
+        self.assertFalse(meta["used_fallback"])
+        self.assertAlmostEqual(db, -29.5, delta=0.2)
+        self.assertGreaterEqual(db, -36.0)
+        self.assertLessEqual(db, -24.0)
+
+        # 2) Quiet studio (-inf / -70dB floor) -> clamped at -36.0dB
+        quiet_stdout = "\n".join(
+            f"lavfi.astats.Overall.Peak_level={v}" for v in (["-inf"] * 20 + ["-12.0"] * 60)
+        )
+        with patch("agent_video.breath.subprocess.run",
+                   return_value=type("P", (), {"returncode": 0, "stdout": quiet_stdout, "stderr": ""})()):
+            db_q, meta_q = breath.estimate_noise_floor_db("quiet.mp4")
+        self.assertFalse(meta_q["used_fallback"])
+        self.assertEqual(db_q, -36.0)
+
+        # 3) Loud room floor (-20dB floor, -8dB speech) -> clamped at -24.0dB
+        loud_stdout = "\n".join(
+            f"lavfi.astats.Overall.Peak_level={v}" for v in (["-20.0"] * 20 + ["-8.0"] * 60)
+        )
+        with patch("agent_video.breath.subprocess.run",
+                   return_value=type("P", (), {"returncode": 0, "stdout": loud_stdout, "stderr": ""})()):
+            db_l, meta_l = breath.estimate_noise_floor_db("loud.mp4")
+        self.assertFalse(meta_l["used_fallback"])
+        self.assertEqual(db_l, -24.0)
+
+        # 4) ffmpeg error or flat signal -> safe fallback to -38.0dB
+        with patch("agent_video.breath.subprocess.run",
+                   return_value=type("P", (), {"returncode": 1, "stdout": "", "stderr": "err"})()):
+            db_err, meta_err = breath.estimate_noise_floor_db("broken.mp4")
+        self.assertTrue(meta_err["used_fallback"])
+        self.assertEqual(db_err, -38.0)
+
+        flat_stdout = "\n".join("lavfi.astats.Overall.Peak_level=-22.0" for _ in range(30))
+        with patch("agent_video.breath.subprocess.run",
+                   return_value=type("P", (), {"returncode": 0, "stdout": flat_stdout, "stderr": ""})()):
+            db_flat, meta_flat = breath.estimate_noise_floor_db("flat.mp4")
+        self.assertTrue(meta_flat["used_fallback"])
+        self.assertEqual(db_flat, -38.0)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg required')
+    def test_adaptive_noise_detects_livestream_floor_while_v1_stays_fixed(self):
+        # Audio with -31dB background noise during pauses [0..0.5], [1.4..2.2], [3.0..3.5]
+        # and -11dB speech during [0.5..1.4] and [2.2..3.0]
+        media = self.root / 'noisy_live.mp4'
+        expr = (
+            "if(between(t\\,0.5\\,1.4)+between(t\\,2.2\\,3.0)\\,"
+            "0.4*sin(2*PI*440*t)\\,0.04*sin(2*PI*120*t))"
+        )
+        subprocess.run([
+            'ffmpeg', '-v', 'error', '-y',
+            '-f', 'lavfi', '-i', 'color=c=blue:s=160x240:r=25:d=3.5',
+            '-f', 'lavfi', '-i', f'aevalsrc={expr}:s=16000:d=3.5',
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(media),
+        ], check=True, capture_output=True)
+
+        clips = [{'id': 1, 'text': '高腰垂感显瘦', 'start': 0.0, 'end': 3.5}]
+        words = [{'s': 0.5, 'e': 1.4}, {'s': 2.2, 'e': 3.0}]
+
+        # V1 default (fixed -38dB, adaptive_noise=False): background -31dB is louder than -38dB -> untouched
+        v1_res = breath.calibrate(clips, str(media), words=words)
+        self.assertEqual(v1_res['options']['noise_db'], -38)
+        self.assertNotIn('adaptive_noise', v1_res['options'])
+        self.assertEqual(v1_res['rows'][0]['status'], 'unchanged')
+
+        # pro_cut opt-in (adaptive_noise=True, trim_interior_pauses=True): estimates ~-28dB and calibrates pauses!
+        pro_res = breath.calibrate(
+            clips, str(media), words=words,
+            trim_interior_pauses=True, interior_pause_min_sec=0.35, adaptive_noise=True,
+        )
+        self.assertTrue(pro_res['options']['adaptive_noise'])
+        self.assertGreaterEqual(pro_res['options']['noise_db'], -36.0)
+        self.assertLessEqual(pro_res['options']['noise_db'], -24.0)
+        self.assertEqual(pro_res['rows'][0]['status'], 'adjusted')
+        self.assertGreaterEqual(len(pro_res['cleaned_candidates']), 2)
+        self.assertLess(pro_res['total_seconds'], 2.8)
+
 
 if __name__ == '__main__':
     unittest.main()
