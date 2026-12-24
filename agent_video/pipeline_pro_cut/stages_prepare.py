@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
-"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、S3 女装量化评分与共享缓存。"""
+"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、一洗全文粗捞（pro-cut-wash1-v1 共享缓存）。"""
 from __future__ import annotations
 
 import copy
 import os
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Lock
 from typing import Any, Callable
 
 from .. import filler_rules
@@ -15,27 +13,20 @@ from ..pinyin_rules import load_rules as load_pinyin_rules
 from ..pipeline import asr as asr_mod
 from ..pipeline.errors import AIReturnError, AsrError, RuleFilterEmpty
 from ..pipeline.filter import filter_clauses
-from ..pipeline.judge_progress import progress_writer
-from ..pipeline.run import (
-    DEFAULT_JUDGE_BATCH,
-    DEFAULT_JUDGE_CONCURRENCY,
-    DEFAULT_JUDGE_RETRIES,
-    _default_asr,
-    _judge_batches,
-)
+from ..pipeline.run import DEFAULT_JUDGE_RETRIES, _default_asr
 from ..pipeline.split import DEFAULT_MAX_DURATION, DEFAULT_MIN_DURATION, split_clauses
-from ..pipeline.units import DEFAULT_MERGE_MAX, DEFAULT_MERGE_MIN, DEFAULT_SILENCE_GAP, build_units
 from ..s1_cache import direct_input_key, seal_direct_snapshot
 from . import cache
 from .config import StageCallback, ai_config_snapshot, dump_json, emit
 from .prompts import (
-    PRO_CUT_DECISION_SCHEMA,
-    PRO_CUT_ISOLATED_MIN_INFO_GAIN,
-    build_pro_cut_judge_prompt,
-    is_empty_praise,
-    is_incomplete_fragment,
-    is_visual_deictic_without_entity,
-    validate_pro_cut_decisions,
+    WASH1_CHUNK_MAX_CHARS,
+    WASH1_CHUNK_OVERLAP_CLAUSES,
+    WASH1_SCHEMA,
+    WASH1_SINGLE_PASS_MAX_CHARS,
+    build_wash1_prompt,
+    format_clauses_compact,
+    split_clauses_into_chunks,
+    validate_wash1_response,
 )
 
 
@@ -184,142 +175,38 @@ def run_s2_filter(clauses: list[dict[str, Any]],
     return usable, pinyin_snapshot
 
 
-def _judge_batch_once(call_fn: Callable, model: str, batch: list[dict[str, Any]],
-                      product_name: str | None, timeout: int) -> dict[int, dict[str, Any]]:
-    members = [clause for unit in batch for clause in unit["members"]]
-    with response_check(lambda data: validate_pro_cut_decisions(data, members)):
-        data = call_fn(model, build_pro_cut_judge_prompt(batch, product_name), PRO_CUT_DECISION_SCHEMA, timeout)
-    return validate_pro_cut_decisions(data, members)
-
-
-def _run_judge_batches(call_fn: Callable, model: str, batches: list[list[dict[str, Any]]],
-                       product_name: str | None, timeout: int,
-                       concurrency: int = DEFAULT_JUDGE_CONCURRENCY,
-                       retries: int = DEFAULT_JUDGE_RETRIES,
-                       on_batch: Any = None) -> tuple[dict[int, dict[str, Any]], int]:
+def _call_wash1_chunk(call_fn: Callable,
+                      model: str,
+                      chunk: list[dict[str, Any]],
+                      *,
+                      product_name: str | None,
+                      chunk_index: int,
+                      chunk_total: int,
+                      timeout: int,
+                      retries: int) -> tuple[dict[str, Any], int]:
+    prompt = build_wash1_prompt(
+        chunk,
+        product_name=product_name,
+        chunk_index=chunk_index,
+        chunk_total=chunk_total,
+    )
     attempts = 0
-    lock = Lock()
-
-    def run_batch(batch: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
-        nonlocal attempts
-        checkpoint_key = None
-        if hasattr(on_batch, "lookup") and model != "auto":
-            from ..ai_contract import json_prompt
-            checkpoint_key = on_batch.key(
-                model,
-                json_prompt(build_pro_cut_judge_prompt(batch, product_name), PRO_CUT_DECISION_SCHEMA),
-                PRO_CUT_DECISION_SCHEMA,
-            )
-            with lock:
-                cached = on_batch.lookup(checkpoint_key)
-            if cached is not None:
-                members = [clause for unit in batch for clause in unit["members"]]
-                try:
-                    result = validate_pro_cut_decisions({"decisions": cached}, members)
-                except AIReturnError:
-                    pass
-                else:
-                    with lock:
-                        on_batch(result)
-                    return result
-        last: AIReturnError | None = None
-        for _ in range(retries + 1):
-            try:
-                result = _judge_batch_once(call_fn, model, batch, product_name, timeout)
-                with lock:
-                    attempts += 1
-                    if on_batch is not None:
-                        if checkpoint_key is not None:
-                            on_batch.store(checkpoint_key, result)
-                        on_batch(result)
-                return result
-            except AIReturnError as exc:
-                if getattr(exc, "fallback_exhausted", False):
-                    raise
-                last = exc
-                with lock:
-                    attempts += 1
-        raise last  # type: ignore[misc]
-
-    decisions: dict[int, dict[str, Any]] = {}
-    if concurrency <= 1 or len(batches) <= 1:
-        for batch in batches:
-            decisions.update(run_batch(batch))
-        return decisions, attempts
-    with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        futures = [executor.submit(run_batch, batch) for batch in batches]
-        for future in futures:
-            decisions.update(future.result())
-    return decisions, attempts
+    last_err: AIReturnError | None = None
+    for _ in range(max(0, retries) + 1):
+        attempts += 1
+        try:
+            with response_check(lambda data: validate_wash1_response(data, chunk, product_name=product_name)):
+                raw = call_fn(model, prompt, WASH1_SCHEMA, timeout)
+            validated = validate_wash1_response(raw, chunk, product_name=product_name)
+            return validated, attempts
+        except AIReturnError as exc:
+            if getattr(exc, "fallback_exhausted", False):
+                raise
+            last_err = exc
+    raise last_err  # type: ignore[misc]
 
 
-def postprocess_pro_cut_decisions(
-    decisions: dict[int, dict[str, Any]],
-    units: list[dict[str, Any]],
-    *,
-    isolated_min_info_gain: int = PRO_CUT_ISOLATED_MIN_INFO_GAIN,
-) -> dict[int, dict[str, Any]]:
-    """S3 后处理：基于句单元上下文拦截孤立残句、无实体看画面指代句与低信息孤立碎片。
-
-    - 同单元内连续相邻的多条 usable 子句会合并成一个完整句候选，不被按单句孤立误杀；
-      但合并后的整段若仍是残句或纯看画面指代句，仍予剔除。
-    - 孤立（同单元内无连续 usable 邻句）的子句必须满足完整语义且 ``information_gain >= isolated_min_info_gain``。
-    """
-    updated = copy.deepcopy(decisions)
-    for unit in units:
-        members = unit.get("members") or []
-        runs: list[list[dict[str, Any]]] = []
-        current_run: list[dict[str, Any]] = []
-        for clause in members:
-            cid = int(clause["id"])
-            dec = updated.get(cid)
-            if not dec or not dec.get("usable"):
-                if current_run:
-                    runs.append(current_run)
-                    current_run = []
-                continue
-            if current_run:
-                gap = float(clause["start"]) - float(current_run[-1]["end"])
-                if not (-1e-6 <= gap < DEFAULT_SILENCE_GAP - 1e-9):
-                    runs.append(current_run)
-                    current_run = []
-            current_run.append(clause)
-        if current_run:
-            runs.append(current_run)
-
-        for run in runs:
-            combined_text = "".join(str(c.get("text") or "") for c in run).strip()
-            if len(run) == 1:
-                cid = int(run[0]["id"])
-                dec = updated[cid]
-                info_gain = int(dec.get("information_gain", 0))
-                reject_reason = ""
-                if is_visual_deictic_without_entity(combined_text):
-                    reject_reason = "无实体看画面指代句后处理剔除"
-                elif is_incomplete_fragment(combined_text):
-                    reject_reason = "孤立无谓语残句后处理剔除"
-                elif is_empty_praise(combined_text) or info_gain < isolated_min_info_gain:
-                    reject_reason = f"孤立低信息片段（information_gain={info_gain}）后处理剔除"
-                if reject_reason:
-                    dec["usable"] = False
-                    dec["reason"] = (str(dec.get("reason") or "").strip() + f"；{reject_reason}").strip("；")
-            else:
-                reject_reason = ""
-                if is_visual_deictic_without_entity(combined_text):
-                    reject_reason = "无实体看画面指代段后处理剔除"
-                elif is_incomplete_fragment(combined_text):
-                    reject_reason = "不完整残句段后处理剔除"
-                elif max(int(updated[int(c["id"])].get("information_gain", 0)) for c in run) <= 2:
-                    reject_reason = "整段低信息碎片后处理剔除"
-                if reject_reason:
-                    for clause in run:
-                        dec = updated[int(clause["id"])]
-                        dec["usable"] = False
-                        dec["reason"] = (str(dec.get("reason") or "").strip() + f"；{reject_reason}").strip("；")
-    return updated
-
-
-def run_s3_judge(clauses: list[dict[str, Any]],
+def run_s3_wash1(clauses: list[dict[str, Any]],
                  workdir: str,
                  shared_dir: Path,
                  source_name: str,
@@ -330,88 +217,195 @@ def run_s3_judge(clauses: list[dict[str, Any]],
                  model: str,
                  product_name: str | None = None,
                  ai_timeout: int = 300,
-                 merge_min: float = DEFAULT_MERGE_MIN,
-                 merge_max: float = DEFAULT_MERGE_MAX,
-                 judge_batch: int = DEFAULT_JUDGE_BATCH,
-                 judge_concurrency: int = DEFAULT_JUDGE_CONCURRENCY,
                  judge_retries: int = DEFAULT_JUDGE_RETRIES,
                  force_refresh_s3: bool = False,
+                 single_pass_max_chars: int = WASH1_SINGLE_PASS_MAX_CHARS,
+                 chunk_max_chars: int = WASH1_CHUNK_MAX_CHARS,
+                 overlap_clauses: int = WASH1_CHUNK_OVERLAP_CLAUSES,
                  timeline_extra: dict[str, Any] | None = None,
                  on_stage: StageCallback | None = None
-                 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, dict[str, Any]]:
-    """执行爆款精剪 S3：优先命中 shared/s3/；强刷/重跑时先清 judge.checkpoint.json 并绕过旧缓存。"""
-    usable = [c for c in clauses if c.get("usable")]
+                 ) -> tuple[list[dict[str, Any]], dict[str, Any], int, dict[str, Any]]:
+    """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v1）。"""
+    usable = sorted(
+        [c for c in clauses if c.get("usable")],
+        key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
+    )
     if not usable:
-        raise RuleFilterEmpty("S2 数据中没有可供 AI 判定的子句")
+        raise RuleFilterEmpty("S2 数据中没有可供一洗全文粗捞的可用子句")
 
     ai_cfg = ai_config_snapshot(model)
-    fingerprint = cache.s3_cache_key(
+    fingerprint = cache.wash1_cache_key(
         clauses, pinyin_snapshot, product_name, ai_cfg,
-        merge_min=merge_min, merge_max=merge_max,
     )
-    units = build_units(clauses, merge_min=merge_min, merge_max=merge_max, silence_gap=DEFAULT_SILENCE_GAP)
-
     s3_status: dict[str, Any] = {
         "hit": False,
         "fingerprint": fingerprint,
         "refreshed": bool(force_refresh_s3),
-        "schema_version": cache.S3_SCHEMA_VERSION,
+        "schema_version": cache.WASH1_SCHEMA_VERSION,
     }
 
     if force_refresh_s3:
         cache.clear_judge_checkpoint(workdir)
 
-    decisions: dict[int, dict[str, Any]] | None = None
+    wash1_result: dict[str, Any] | None = None
     hit_path: Path | None = None
     if not force_refresh_s3:
-        decisions, hit_path = cache.load_s3_cache(shared_dir, fingerprint, usable, validate_pro_cut_decisions)
+        wash1_result, hit_path = cache.load_wash1_cache(
+            shared_dir,
+            fingerprint,
+            usable,
+            lambda data, valid: validate_wash1_response(data, valid, product_name=product_name),
+        )
 
-    judge_calls = 0
-    if decisions is not None:
-        decisions = postprocess_pro_cut_decisions(decisions, units)
-        emit(on_stage, "judge", "start", f"命中爆款精剪 S3 共享缓存（{len(usable)} 条子句），跳过 LLM 重跑")
-        s3_status.update({"hit": True, "path": str(hit_path)})
-        writer = progress_writer(workdir)
-        writer(decisions)
-    else:
-        batches = list(_judge_batches(units, judge_batch))
-        refresh_note = "（强制刷新，已清理旧断点并绕过 shared/s3/）" if force_refresh_s3 else ""
+    ai_calls = 0
+    if wash1_result is not None:
         emit(
             on_stage, "judge", "start",
-            f"爆款精剪 女装语义评分判定（{len(usable)} 条子句 / {len(units)} 个句单元 / {len(batches)} 批）{refresh_note}",
+            f"命中爆款精剪 一洗共享缓存（{len(usable)} 条 S2 子句 → {len(wash1_result['selected_ids'])} 条干货池），跳过 LLM 重跑",
         )
-        decisions, judge_calls = _run_judge_batches(
-            call_fn, model, batches, product_name, ai_timeout,
-            judge_concurrency, judge_retries, on_batch=progress_writer(workdir),
+        s3_status.update({"hit": True, "path": str(hit_path)})
+        wash1_result["chunk_count"] = int(wash1_result.get("chunk_count") or 1)
+    else:
+        chunks = split_clauses_into_chunks(
+            usable,
+            single_pass_max_chars=single_pass_max_chars,
+            chunk_max_chars=chunk_max_chars,
+            overlap_clauses=overlap_clauses,
         )
-        decisions = postprocess_pro_cut_decisions(decisions, units)
-        saved_path = cache.save_s3_cache(
-            shared_dir, fingerprint, decisions,
-            meta={"product_name": product_name or "", "ai": ai_cfg},
+        total_chars = len(format_clauses_compact(usable))
+        refresh_note = "（强制刷新，已绕过 shared/s3/ 旧缓存）" if force_refresh_s3 else ""
+        emit(
+            on_stage, "judge", "start",
+            f"爆款精剪 一洗全文粗捞（{len(usable)} 条 S2 子句 / {total_chars} 字 / {len(chunks)} 块）{refresh_note}",
+        )
+
+        chunk_results: list[dict[str, Any]] = []
+        for idx, chunk in enumerate(chunks):
+            res, calls = _call_wash1_chunk(
+                call_fn,
+                model,
+                chunk,
+                product_name=product_name,
+                chunk_index=idx,
+                chunk_total=len(chunks),
+                timeout=ai_timeout,
+                retries=judge_retries,
+            )
+            ai_calls += calls
+            chunk_results.append(res)
+
+        # 合并多块结果：严格校验 ID 100% 来自 S2 合法池、去重并恢复原文时间序
+        usable_by_id = {int(c["id"]): c for c in usable}
+        order_rank = {int(c["id"]): i for i, c in enumerate(usable)}
+        merged_ids: list[int] = []
+        seen_ids: set[int] = set()
+        merged_points: list[str] = []
+        seen_points: set[str] = set()
+        dropped_invalid: list[Any] = []
+        summaries: list[str] = []
+        product_votes: dict[str, int] = {}
+
+        for res in chunk_results:
+            mp = str(res.get("main_product") or "").strip()
+            if mp:
+                product_votes[mp] = product_votes.get(mp, 0) + 1
+            for pt in res.get("core_selling_points") or []:
+                if pt and pt not in seen_points:
+                    seen_points.add(pt)
+                    merged_points.append(pt)
+            for cid in res.get("selected_ids") or []:
+                if cid in usable_by_id and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    merged_ids.append(cid)
+            dropped_invalid.extend(res.get("dropped_invalid_ids") or [])
+            if res.get("summary"):
+                summaries.append(str(res["summary"]))
+
+        merged_ids.sort(key=lambda cid: order_rank[cid])
+        if not merged_ids:
+            raise AIReturnError("一洗全文粗捞合并后没有任何合法的 S2 子句")
+
+        if product_name and str(product_name).strip():
+            final_product = str(product_name).strip()
+        else:
+            final_product = max(product_votes.items(), key=lambda kv: (kv[1], len(kv[0])))[0]
+
+        pool_seconds = round(
+            sum(max(0.0, float(usable_by_id[cid]["end"]) - float(usable_by_id[cid]["start"])) for cid in merged_ids),
+            3,
+        )
+        wash1_result = {
+            "main_product": final_product,
+            "core_selling_points": merged_points[:5] or ["核心面料与版型卖点"],
+            "selected_ids": merged_ids,
+            "summary": "；".join(summaries),
+            "pool_seconds": pool_seconds,
+            "chunk_count": len(chunks),
+            "dropped_invalid_ids": dropped_invalid,
+        }
+        saved_path = cache.save_wash1_cache(
+            shared_dir,
+            fingerprint,
+            wash1_result,
+            meta={"product_name": product_name or "", "ai": ai_cfg, "chunk_count": len(chunks)},
         )
         s3_status["path"] = str(saved_path)
 
+    selected_set = set(wash1_result["selected_ids"])
     for clause in usable:
-        dec = decisions[clause["id"]]
-        clause["usable"] = bool(dec["usable"])
-        clause["hook_strength"] = int(dec["hook_strength"])
-        clause["information_gain"] = int(dec["information_gain"])
-        clause["pain_point"] = str(dec["pain_point"])
-        clause["asr_reliable"] = bool(dec["asr_reliable"])
-        clause["reason"] = str(dec["reason"])
+        cid = int(clause["id"])
+        if cid in selected_set:
+            clause["usable"] = True
+            clause["reason"] = "一洗入选高价值干货池"
+        else:
+            clause["usable"] = False
+            clause["reason"] = "一洗剔除（非核心卖点/答疑/场控/水话）"
         clause.pop("order", None)
 
-    timeline = {"source": source_name, "duration": duration, "clauses": clauses, **(timeline_extra or {})}
+    wash1_meta = {
+        "schema_version": cache.WASH1_SCHEMA_VERSION,
+        "main_product": wash1_result["main_product"],
+        "core_selling_points": list(wash1_result["core_selling_points"]),
+        "selected_ids": list(wash1_result["selected_ids"]),
+        "pool_count": len(wash1_result["selected_ids"]),
+        "pool_seconds": wash1_result["pool_seconds"],
+        "input_usable_count": len(usable),
+        "chunk_count": int(wash1_result.get("chunk_count") or 1),
+        "summary": wash1_result.get("summary") or "",
+        "dropped_invalid_ids": list(wash1_result.get("dropped_invalid_ids") or []),
+    }
+
+    timeline = {
+        "source": source_name,
+        "duration": duration,
+        "clauses": clauses,
+        "wash1": wash1_meta,
+        **(timeline_extra or {}),
+    }
     dump_json(os.path.join(workdir, "timeline.json"), timeline)
     dump_json(
         os.path.join(workdir, "clauses.judged.json"),
-        {"source": source_name, "duration": duration, "clauses": usable, "s3_cache": s3_status},
+        {
+            "source": source_name,
+            "duration": duration,
+            "clauses": usable,
+            "wash1": wash1_meta,
+            "s3_cache": s3_status,
+        },
     )
 
-    judged = [c for c in clauses if c.get("usable")]
+    judged = [c for c in usable if c.get("usable")]
     if not judged:
-        raise AIReturnError("爆款精剪 S3 判定后没有任何可用子句")
+        raise AIReturnError("爆款精剪一洗全文粗捞后没有任何可用子句")
 
     cache_label = "（命中 shared/s3/ 缓存）" if s3_status["hit"] else "（已写入 shared/s3/）"
-    emit(on_stage, "judge", "done", f"爆款精剪 判定后剩 {len(judged)}/{len(usable)} 条可用子句 {cache_label}")
-    return judged, units, judge_calls, s3_status
+    emit(
+        on_stage, "judge", "done",
+        f"一洗全文粗捞完成：{len(judged)}/{len(usable)} 条入选干货池（{wash1_meta['pool_seconds']:.1f}s，"
+        f"主品：{wash1_meta['main_product']}）{cache_label}",
+    )
+    return judged, wash1_meta, ai_calls, s3_status
+
+
+# 兼容名称别名
+run_s3_judge = run_s3_wash1

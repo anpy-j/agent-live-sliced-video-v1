@@ -16,8 +16,8 @@ DEFAULT_TARGET = PRO_CUT_DEFAULT_TARGET
 StageCallback = Callable[[str, str, str], None]
 
 PRO_CUT_DEFAULT_PLUGINS: dict[str, bool] = {
-    "semantic_groups": True,
-    "order_prune": True,
+    "semantic_groups": False,
+    "order_prune": False,
     "filler": True,
     "breath": True,
     "pinyin": True,

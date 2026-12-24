@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""爆款精剪（pro_cut）跨任务共享缓存（S1 / S3 落盘至素材根目录 shared/）。"""
+"""爆款精剪（pro_cut）跨任务共享缓存（S1 / 一洗全文粗捞落盘至素材根目录 shared/）。"""
 from __future__ import annotations
 
 import copy
@@ -13,7 +13,8 @@ from typing import Any, Callable
 
 from .. import s1_cache
 
-S3_SCHEMA_VERSION = "pro-cut-s3-v2"
+WASH1_SCHEMA_VERSION = "pro-cut-wash1-v1"
+S3_SCHEMA_VERSION = WASH1_SCHEMA_VERSION
 
 
 def _utc_now() -> str:
@@ -123,7 +124,7 @@ def load_s1_timeline(shared_dir: Path, workspace: Path,
                 # 同步沉淀到 shared/s1/，方便后续任务直接命中
                 save_s1_timeline(shared_dir, workspace, prepared_key, data, save_workspace=False)
                 return prepared_key, data, str(reused_from)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, KeyError):
             pass
     return prepared_key, None, None
 
@@ -143,7 +144,7 @@ def save_s1_timeline(shared_dir: Path, workspace: Path, key: str,
     return path
 
 
-# --------------------------------------------------------------------------- S3
+# ----------------------------------------------------------------------- Wash 1
 
 
 def vocab_rules_fingerprint() -> str:
@@ -154,19 +155,17 @@ def vocab_rules_fingerprint() -> str:
     })
 
 
-def s3_cache_key(filtered_clauses: list[dict[str, Any]],
-                 pinyin_snapshot: dict[str, Any],
-                 product_name: str | None,
-                 ai_config: dict[str, Any],
-                 *,
-                 merge_min: float,
-                 merge_max: float,
-                 vocab_fingerprint: str | None = None,
-                 schema_version: str = S3_SCHEMA_VERSION) -> str:
-    """计算爆款精剪（pro_cut）S3 确定性缓存指纹。
+def wash1_cache_key(filtered_clauses: list[dict[str, Any]],
+                    pinyin_snapshot: dict[str, Any],
+                    product_name: str | None,
+                    ai_config: dict[str, Any],
+                    *,
+                    vocab_fingerprint: str | None = None,
+                    schema_version: str = WASH1_SCHEMA_VERSION) -> str:
+    """计算爆款精剪（pro_cut）一洗全文粗捞的确定性缓存指纹。
 
     覆盖：S2 过滤后的子句集合哈希 + 规则快照哈希 + product_name +
-    AI engine/provider/model + merge 区间 + 爆款精剪 S3 prompt/schema 版本号。
+    AI engine/provider/model + 一洗 schema 版本号（pro-cut-wash1-v1）。
     """
     canonical_clauses = [
         {
@@ -192,49 +191,74 @@ def s3_cache_key(filtered_clauses: list[dict[str, Any]],
             "provider": str(ai_config.get("provider") or "auto").strip().lower(),
             "model": str(ai_config.get("model") or "auto").strip(),
         },
-        "merge": {"min": round(float(merge_min), 3), "max": round(float(merge_max), 3)},
     }
     return _digest(payload)
+
+
+def s3_cache_key(filtered_clauses: list[dict[str, Any]],
+                 pinyin_snapshot: dict[str, Any],
+                 product_name: str | None,
+                 ai_config: dict[str, Any],
+                 *,
+                 merge_min: float | None = None,
+                 merge_max: float | None = None,
+                 vocab_fingerprint: str | None = None,
+                 schema_version: str = WASH1_SCHEMA_VERSION) -> str:
+    """兼容别名：统一指向一洗缓存指纹（pro-cut-wash1-v1）。"""
+    _ = (merge_min, merge_max)
+    return wash1_cache_key(
+        filtered_clauses, pinyin_snapshot, product_name, ai_config,
+        vocab_fingerprint=vocab_fingerprint, schema_version=schema_version,
+    )
 
 
 def s3_cache_path(shared_dir: Path, fingerprint: str) -> Path:
     return shared_dir / "s3" / f"{fingerprint[:32]}.json"
 
 
-def load_s3_cache(shared_dir: Path, fingerprint: str,
-                  usable_clauses: list[dict[str, Any]],
-                  validator: Callable[[dict[str, Any], list[dict[str, Any]]], dict[int, dict[str, Any]]],
-                  *, schema_version: str = S3_SCHEMA_VERSION
-                  ) -> tuple[dict[int, dict[str, Any]] | None, Path | None]:
+def load_wash1_cache(shared_dir: Path, fingerprint: str,
+                     usable_clauses: list[dict[str, Any]],
+                     validator: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]],
+                     *, schema_version: str = WASH1_SCHEMA_VERSION
+                     ) -> tuple[dict[str, Any] | None, Path | None]:
+    """从 shared/s3/ 读取并校验一洗缓存（pro-cut-wash1-v1）。"""
     path = s3_cache_path(shared_dir, fingerprint)
     if not path.is_file():
         return None, None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        decisions = payload.get("decisions")
+        wash1 = payload.get("wash1")
         if (payload.get("schema_version") != schema_version
                 or payload.get("fingerprint") != fingerprint
-                or not isinstance(decisions, list)
-                or payload.get("data_digest") != _digest(decisions)):
+                or not isinstance(wash1, dict)
+                or payload.get("data_digest") != _digest(wash1)):
             return None, None
-        validated = validator({"decisions": decisions}, usable_clauses)
+        validated = validator(wash1, usable_clauses)
+        validated["chunk_count"] = int(wash1.get("chunk_count") or 1)
         return validated, path
     except Exception:
         return None, None
 
 
-def save_s3_cache(shared_dir: Path, fingerprint: str,
-                  decisions_by_id: dict[int, dict[str, Any]],
-                  *, meta: dict[str, Any] | None = None,
-                  schema_version: str = S3_SCHEMA_VERSION) -> Path:
-    decisions_list = [decisions_by_id[cid] for cid in sorted(decisions_by_id)]
+def save_wash1_cache(shared_dir: Path, fingerprint: str,
+                     wash1_result: dict[str, Any],
+                     *, meta: dict[str, Any] | None = None,
+                     schema_version: str = WASH1_SCHEMA_VERSION) -> Path:
+    """原子落盘一洗干货池结果至 shared/s3/ 供同素材多剪复用。"""
+    clean_wash1 = {
+        "main_product": str(wash1_result.get("main_product") or "").strip(),
+        "core_selling_points": [str(x).strip() for x in (wash1_result.get("core_selling_points") or []) if str(x).strip()],
+        "selected_ids": [int(cid) for cid in (wash1_result.get("selected_ids") or [])],
+        "summary": str(wash1_result.get("summary") or "").strip(),
+        "chunk_count": int(wash1_result.get("chunk_count") or 1),
+    }
     payload = {
         "schema_version": schema_version,
         "fingerprint": fingerprint,
         "created_at": _utc_now(),
-        "data_digest": _digest(decisions_list),
+        "data_digest": _digest(clean_wash1),
         "meta": meta or {},
-        "decisions": decisions_list,
+        "wash1": clean_wash1,
     }
     path = s3_cache_path(shared_dir, fingerprint)
     _atomic_write_json(path, payload)

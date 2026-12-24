@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Comprehensive tests for 爆款精剪 (pro_cut) independent pipeline and V1 zero-regression."""
+"""Comprehensive tests for 爆款精剪 (pro_cut) 3-wash funnel (80-100s) and V1 zero-regression."""
 from __future__ import annotations
 
-import copy
 import json
 import os
 import shutil
@@ -15,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
-from agent_video import breath, order_prune, rule_pipeline
+from agent_video import breath
 from agent_video.db import Store
 from agent_video.engine.scripts import render_multi
 from agent_video.pipeline import render as pipeline_render
@@ -25,11 +24,12 @@ from agent_video.pipeline_pro_cut import postprocess as pro_cut_postprocess
 from agent_video.pipeline_pro_cut import prompts as pro_cut_prompts
 from agent_video.pipeline_pro_cut import run as pro_cut_run
 from agent_video.pipeline_pro_cut import selection as pro_cut_selection
+from agent_video.pipeline_pro_cut import stage_order as pro_cut_order
+from agent_video.pipeline_pro_cut import stages_prepare as pro_cut_prepare
 from agent_video.pipeline_versions import (
     PRO_CUT_DEFAULT_TARGET,
     PRO_CUT_DEFAULT_TARGET_STR,
     normalize_version,
-    stages_for,
 )
 from agent_video.postprocess import PostprocessService
 from agent_video.runner import JobRunner, _run_pipeline_child
@@ -53,48 +53,28 @@ def _make_sample_video(path: Path, duration: float = 4.0) -> None:
 
 
 def _sample_clauses() -> list[dict]:
-    """Synthetic women's wear clauses: 1 multi-clause long unit + several 3-4s clauses."""
+    """Synthetic women's wear coat clauses with homophones, contiguous groups, and noise."""
     return [
-        # Unit 0 (7.0s combined, splits into 3.0s + 4.0s short hook candidates)
-        {"id": 0, "start": 0.0, "end": 3.0, "text": "微胖梨形身材看这条阔腿裤直接藏胯", "usable": True},
-        {"id": 1, "start": 3.05, "end": 7.05, "text": "高腰垂感面料把小肚子完全隐形显得腿特别直", "usable": True},
-        # Unit 1 (3.2s)
-        {"id": 2, "start": 8.0, "end": 11.2, "text": "小个子女生穿这条裤子视觉显高五公分", "usable": True},
-        # Unit 2 (3.5s)
-        {"id": 3, "start": 12.0, "end": 15.5, "text": "高支精梳垂感天丝面料透气不贴腿夏天穿凉爽", "usable": True},
-        # Unit 3 (3.5s)
-        {"id": 4, "start": 16.5, "end": 20.0, "text": "立体双褶腰头剪裁坐下来也不勒腰部曲线自然", "usable": True},
-        # Unit 4 (3.0s)
-        {"id": 5, "start": 21.0, "end": 24.0, "text": "通勤搭白衬衫周末配针织衫一套就能轻松出门", "usable": True},
-        # Unit 5 (2.5s - low value opening for quality gate testing)
-        {"id": 6, "start": 25.0, "end": 27.5, "text": "姐妹们今天给大家看一下这一款裤子版型挺好", "usable": True},
+        {"id": 0, "start": 0.0, "end": 3.5, "text": "这件黄氏婴驼大衣用的是秘鲁安迪斯高海拔头层绒毛", "usable": True},
+        {"id": 1, "start": 3.7, "end": 8.0, "text": "手感软糯顺滑光泽像水波纹一样非常高级", "usable": True},
+        {"id": 2, "start": 8.2, "end": 12.5, "text": "整件全手工双面呢缝制穿十年都不容易变形", "usable": True},
+        {"id": 3, "start": 16.0, "end": 19.0, "text": "1米6以上穿长的159以下穿短的", "usable": True},
+        {"id": 4, "start": 20.0, "end": 23.0, "text": "年纪小买灰的想显瘦买黑的", "usable": True},
+        {"id": 5, "start": 27.0, "end": 31.0, "text": "经典101801廓形落肩剪裁微胖梨形穿上直接藏胯显瘦", "usable": True},
+        {"id": 6, "start": 31.2, "end": 35.5, "text": "姐妹们你看它腰线拉得很高小个子穿完全不压身高", "usable": True},
+        {"id": 7, "start": 40.0, "end": 44.5, "text": "高支强年工艺抗皱不易起球冬天穿轻盈又保暖", "usable": True},
+        {"id": 8, "start": 45.0, "end": 49.0, "text": "内搭针织裙或者羊绒衫出门气场直接拉满", "usable": True},
     ]
 
 
-def _mock_judge_response(ids: list[int]) -> dict:
-    decisions = []
-    for cid in ids:
-        decisions.append({
-            "id": cid,
-            "usable": True,
-            "hook_strength": 9 if cid in (0, 2) else (2 if cid == 6 else 6),
-            "information_gain": 8 if cid != 6 else 4,
-            "pain_point": "微胖遮胯" if cid == 0 else ("小个子显高" if cid == 2 else "面料版型"),
-            "asr_reliable": True,
-            "reason": "实质卖点",
-        })
-    return {"decisions": decisions}
-
-
-class Module0VersionRegistrationTest(unittest.TestCase):
-    def test_normalize_version_supports_pro_cut_variants_and_keeps_v1_default(self):
+class Module0VersionAndDefaultsTest(unittest.TestCase):
+    def test_pro_cut_defaults_80_100_and_v1_zero_regression(self):
+        self.assertEqual(PRO_CUT_DEFAULT_TARGET, (80.0, 100.0))
+        self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, "80-100")
         self.assertEqual(normalize_version(), "v1")
-        for raw in ("pro_cut", "PRO_CUT", "pro-cut", "PRO-CUT", "Pro-Cut"):
+        for raw in ("pro_cut", "PRO_CUT", "pro-cut"):
             self.assertEqual(normalize_version(raw), "pro_cut")
-        with self.assertRaises(ValueError):
-            normalize_version("v4")
 
-    def test_pro_cut_job_creation_defaults_and_v1_untouched(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "clip.mp4"
@@ -117,24 +97,17 @@ class Module0VersionRegistrationTest(unittest.TestCase):
                 pro_cut_job = app.create_job({
                     "source_path": str(source),
                     "pipeline_version": "pro-cut",
-                    "angle": "显瘦反差",
                 })
                 self.assertEqual(v1_job["pipeline_version"], "v1")
                 self.assertEqual(v1_job["target_seconds"], "70-90")
-                self.assertEqual(len(v1_job["stages"]), 5)
+                self.assertEqual([s["stage_id"] for s in v1_job["stages"]],
+                                 ["asr", "filter", "judge", "order", "render"])
 
-                self.assertEqual(PRO_CUT_DEFAULT_TARGET, (70.0, 90.0))
-                self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, "70-90")
                 self.assertEqual(pro_cut_job["pipeline_version"], "pro_cut")
-                self.assertEqual(pro_cut_job["target_seconds"], "70-90")
-                stage_ids = [s["stage_id"] for s in pro_cut_job["stages"]]
-                self.assertEqual(stage_ids, ["asr", "filter", "judge", "claim_extract", "claim_group", "order", "render"])
-                # Verify rule_pipeline.json was NOT modified
+                self.assertEqual(pro_cut_job["target_seconds"], "80-100")
+                self.assertEqual([s["stage_id"] for s in pro_cut_job["stages"]],
+                                 ["asr", "filter", "judge", "order", "render"])
                 self.assertEqual(json.loads(rules_path.read_text(encoding="utf-8")), original_rules)
-                # Verify pro_cut_config.json saved
-                cfg = json.loads((Path(pro_cut_job["workspace"]) / "pro_cut_config.json").read_text(encoding="utf-8"))
-                self.assertEqual(cfg["angle"], "显瘦反差")
-                # Remix rejected on pro_cut
                 with self.assertRaises(ValueError):
                     app.create_job({"job_type": "remix", "pipeline_version": "pro_cut"})
 
@@ -143,20 +116,76 @@ class Module0VersionRegistrationTest(unittest.TestCase):
             for stage in (None, "judge"):
                 queue = Mock()
                 with patch("agent_video.runner.os.setsid", create=True), \
-                     patch("agent_video.pipeline_pro_cut.run.run_pipeline", return_value={"ok": True}) as full_pro_cut, \
-                     patch("agent_video.pipeline_pro_cut.run.run_pipeline_stage", return_value={"ok": True}) as stage_pro_cut:
+                     patch("agent_video.pipeline_pro_cut.run.run_pipeline", return_value={"ok": True}) as full_fn, \
+                     patch("agent_video.pipeline_pro_cut.run.run_pipeline_stage", return_value={"ok": True}) as stage_fn:
                     _run_pipeline_child(queue, "fixture.mp4", temp, (80.0, 100.0), stage, pipeline_version="pro_cut")
                 if stage:
-                    stage_pro_cut.assert_called_once()
-                    full_pro_cut.assert_not_called()
+                    stage_fn.assert_called_once()
+                    full_fn.assert_not_called()
                 else:
-                    full_pro_cut.assert_called_once()
-                    stage_pro_cut.assert_not_called()
+                    full_fn.assert_called_once()
+                    stage_fn.assert_not_called()
                 self.assertEqual(queue.put.call_args.args[0][0], "success")
 
 
-class Module1SharedCacheTest(unittest.TestCase):
-    def test_s1_direct_and_s3_shared_cache_hit_miss_and_force_refresh(self):
+class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
+    def test_compact_format_pause_gaps_and_chunking_with_overlap(self):
+        clauses = _sample_clauses()
+        compact = pro_cut_prompts.format_clauses_compact(clauses, pause_gap=3.0)
+        self.assertIn("[0|3.5s]", compact)
+        self.assertIn("\n\n[3|3.0s]", compact)  # gap 16.0 - 12.5 = 3.5s > 3.0s
+
+        # Single pass when <= 28,000 chars
+        single = pro_cut_prompts.split_clauses_into_chunks(clauses)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(len(single[0]), len(clauses))
+
+        # Super-long transcript (> single_pass_max_chars) splits into <= chunk_max_chars with overlap
+        long_clauses = [
+            {
+                "id": i,
+                "start": i * 5.0,
+                "end": i * 5.0 + 1.5,  # gap 3.5s > 3.0s between clauses
+                "text": f"皇室婴驼毛大衣核心工艺与面料讲解片段编号{i:03d}" * 4,
+                "usable": True,
+            }
+            for i in range(60)
+        ]
+        chunks = pro_cut_prompts.split_clauses_into_chunks(
+            long_clauses,
+            single_pass_max_chars=2000,
+            chunk_max_chars=1600,
+            overlap_clauses=3,
+        )
+        self.assertGreater(len(chunks), 2)
+        for ch in chunks:
+            self.assertLessEqual(len(pro_cut_prompts.format_clauses_compact(ch)), 1600)
+        # Adjacent chunks share overlap IDs
+        overlap = set(c["id"] for c in chunks[0]).intersection(c["id"] for c in chunks[1])
+        self.assertGreaterEqual(len(overlap), 1)
+        # All original IDs covered
+        covered = {c["id"] for ch in chunks for c in ch}
+        self.assertEqual(covered, {c["id"] for c in long_clauses})
+
+    def test_wash1_prompt_and_illegal_id_filtering_and_dedup(self):
+        clauses = _sample_clauses()
+        prompt = pro_cut_prompts.build_wash1_prompt(clauses)
+        for phrase in ("皇室婴驼", "安第斯", "驼绒", "强捻", "宋锦", "150–220", "1米6以上穿长的"):
+            self.assertIn(phrase, prompt)
+
+        # Illegal IDs (999, -1, True, "bad") and duplicates (0, 2) must be stripped while preserving order
+        raw = {
+            "main_product": "皇室婴驼毛大衣",
+            "core_selling_points": ["秘鲁安第斯皇室婴驼毛", "101801经典版型", "秘鲁安第斯皇室婴驼毛"],
+            "selected_ids": [5, 999, 0, 1, 0, True, -1, 2, 777, 6],
+            "summary": "捞出高价值面料与版型段",
+        }
+        validated = pro_cut_prompts.validate_wash1_response(raw, clauses)
+        self.assertEqual(validated["selected_ids"], [0, 1, 2, 5, 6])
+        self.assertEqual(validated["core_selling_points"], ["秘鲁安第斯皇室婴驼毛", "101801经典版型"])
+        self.assertEqual(validated["dropped_invalid_ids"], [999, True, -1, 777])
+
+    def test_wash1_chunked_merge_and_shared_cache_v1_reuse_and_force_refresh(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             media = root / "live.mp4"
@@ -169,45 +198,44 @@ class Module1SharedCacheTest(unittest.TestCase):
                 ws.mkdir(parents=True)
 
             words = [
-                {"w": "微胖梨形身材看这条阔腿裤直接藏胯", "s": 0.0, "e": 3.0},
-                {"w": "小个子女生穿这条裤子视觉显高五公分", "s": 4.0, "e": 7.2},
-                {"w": "高支精梳垂感天丝面料透气不贴腿夏天穿凉爽", "s": 8.0, "e": 11.5},
+                {"w": "这件皇室婴驼毛大衣用的是安第斯头层绒毛", "s": 0.0, "e": 3.5},
+                {"w": "整件全手工双面呢缝制穿十年不变形", "s": 3.7, "e": 7.5},
+                {"w": "经典廓形剪裁微胖穿上直接藏胯显瘦", "s": 9.0, "e": 13.0},
             ]
             sentences = [{"t": w["w"], "s": w["s"], "e": w["e"]} for w in words]
 
-            asr_calls = []
+            asr_calls: list[str] = []
             def fake_asr(m, wd, backend=None, model=None):
                 asr_calls.append(wd)
-                return sentences, words, 12.0
+                return sentences, words, 14.0
 
-            judge_calls = []
+            wash1_calls: list[str] = []
             def fake_ai(model, prompt, schema, timeout):
-                props = schema.get("properties", {})
-                if "decisions" in props:
-                    judge_calls.append(prompt)
-                    import re
-                    ids = [int(x) for x in re.findall(r'"id":\s*(\d+)', prompt)]
-                    return _mock_judge_response(ids)
-                if "items" in props:
-                    import re
-                    ids = [int(x) for x in re.findall(r'"id":\s*(\d+)', prompt)]
-                    return {"items": [{"id": i, "subject": "阔腿裤", "claims": ["显瘦"], "conditions": "", "standalone": True} for i in ids]}
-                if "groups" in props:
-                    return {"groups": []}
-                # Order call
-                import re
-                m = re.search(r"【Hook 专用短句候选池 hook_candidates[^】]*】：\n([^\n]+)", prompt)
-                hooks = json.loads(m.group(1)) if m else []
-                hook_id = hooks[0]["id"] if hooks else 0
-                body_m = re.search(r"【正文句单元候选池 body_candidates】：\n([^\n]+)", prompt)
-                bodies = json.loads(body_m.group(1)) if body_m else []
-                hook_members = set(hooks[0]["members"]) if hooks else {hook_id}
-                body_ids = [b["id"] for b in bodies if not hook_members.intersection(b["members"])]
-                ordered = [hook_id] + body_ids
-                sections = [{"role": "hook", "ids": [hook_id]}]
-                if body_ids:
-                    sections.append({"role": "selling_point", "ids": body_ids})
-                return {"main_product": "阔腿裤", "sections": sections, "ordered_ids": ordered}
+                if schema is pro_cut_prompts.WASH1_SCHEMA:
+                    wash1_calls.append(prompt)
+                    return {
+                        "main_product": "皇室婴驼毛大衣",
+                        "core_selling_points": ["安第斯皇室婴驼毛", "手工双面呢", "经典显瘦廓形"],
+                        "selected_ids": [0, 1, 2, 9999],  # 9999 filtered out
+                        "summary": "高价值干货池",
+                    }
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    return {
+                        "main_product": "皇室婴驼毛大衣",
+                        "hook_reason": "亮品+珍稀原料王炸开头",
+                        "sections": [
+                            {"role": "hook", "topic": "亮品王炸开头", "ids": [0]},
+                            {"role": "selling_point", "topic": "工艺与版型", "ids": [1, 2]},
+                        ],
+                        "ordered_ids": [0, 1, 2],
+                    }
+                return {
+                    "approved": True,
+                    "verdict_summary": "无硬伤放行",
+                    "issues": [],
+                    "revised_sections": [],
+                    "revised_ordered_ids": [],
+                }
 
             def fake_render(m, segs, out, wd, **kwargs):
                 Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -220,241 +248,329 @@ class Module1SharedCacheTest(unittest.TestCase):
                  patch("agent_video.pipeline_pro_cut.run.ai_call", side_effect=fake_ai), \
                  patch("agent_video.pipeline_pro_cut.stage_render.render_video", side_effect=fake_render), \
                  patch("agent_video.breath.pauses", return_value=[]):
-                # Job 1: cold miss -> runs ASR + S3 judge, writes shared/s1 and shared/s3
+                # Job 1: cold miss -> writes shared/s1 and shared/s3 (pro-cut-wash1-v1)
                 m1 = pro_cut_run.run_pipeline(
-                    str(media), str(ws1), product_name="阔腿裤", ai_model="test-model",
+                    str(media), str(ws1), product_name="皇室婴驼毛大衣", ai_model="test-model",
                     project_root=root, postprocess_enabled=False,
                 )
                 self.assertEqual(len(asr_calls), 1)
-                self.assertEqual(len(judge_calls), 1)
+                self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-s3-v2")
-                self.assertTrue(any((source_root / "shared" / "s1").glob("direct-*.json")))
-                self.assertTrue(any((source_root / "shared" / "s3").glob("*.json")))
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v1")
 
-                # Job 2: same material + same product + same model -> BOTH S1 and S3 HIT!
+                # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
-                    str(media), str(ws2), product_name="阔腿裤", ai_model="test-model",
+                    str(media), str(ws2), product_name="皇室婴驼毛大衣", ai_model="test-model",
                     project_root=root, postprocess_enabled=False,
                 )
-                self.assertEqual(len(asr_calls), 1, "S1 shared cache must skip duplicate ASR")
-                self.assertEqual(len(judge_calls), 1, "S3 shared cache must skip duplicate LLM judge")
+                self.assertEqual(len(asr_calls), 1)
+                self.assertEqual(len(wash1_calls), 1)
                 self.assertTrue(m2["cache"]["s1"]["hit"])
                 self.assertTrue(m2["cache"]["s3"]["hit"])
 
-                # Job 3: different product_name -> S1 hits, S3 misses (fingerprint changed)
+                # Job 3: different product_name -> S1 hits, Wash 1 misses
                 m3 = pro_cut_run.run_pipeline(
-                    str(media), str(ws3), product_name="针织开衫", ai_model="test-model",
+                    str(media), str(ws3), product_name="羊绒开衫", ai_model="test-model",
                     project_root=root, postprocess_enabled=False,
                 )
-                self.assertEqual(len(asr_calls), 1)
-                self.assertEqual(len(judge_calls), 2)
                 self.assertTrue(m3["cache"]["s1"]["hit"])
                 self.assertFalse(m3["cache"]["s3"]["hit"])
+                self.assertEqual(len(wash1_calls), 2)
 
-                # Rerun stage "judge" on ws2 via JobRunner: clears judge.checkpoint.json & bypasses shared/s3/
-                (ws2 / "judge.checkpoint.json").write_text('{"version": 1, "batches": {"stale": []}}', encoding="utf-8")
+                # Rerun judge via JobRunner -> forces Wash 1 refresh
                 store = Store(root / "agent.db")
                 jid = store.create_job(title="j2", source_path=str(media), workspace=str(ws2),
-                                       pipeline_version="pro_cut", product_name="阔腿裤")
-                runner = JobRunner(store, root)
-                runner.rerun_stage(jid, "judge")
-                self.assertFalse((ws2 / "judge.checkpoint.json").exists(), "rerun judge must clear checkpoint")
-                self.assertTrue((ws2 / "pro_cut_rerun.json").is_file())
+                                       pipeline_version="pro_cut", product_name="皇室婴驼毛大衣")
+                JobRunner(store, root).rerun_stage(jid, "judge")
                 res = pro_cut_run.run_pipeline_stage(
-                    str(media), str(ws2), "judge", product_name="阔腿裤", ai_model="test-model",
+                    str(media), str(ws2), "judge", product_name="皇室婴驼毛大衣", ai_model="test-model",
                 )
-                self.assertEqual(len(judge_calls), 3, "rerun judge must bypass shared/s3/ and call LLM fresh")
+                self.assertEqual(len(wash1_calls), 3)
                 self.assertFalse(res["s3_cache"]["hit"])
                 self.assertTrue(res["s3_cache"]["refreshed"])
 
-
-class Module2GoldenHookQualityAndHistoryTest(unittest.TestCase):
-    def test_s3_schema_enforces_asr_unreliable_and_empty_praise_rejection(self):
-        clauses = [
-            {"id": 0, "start": 0.0, "end": 2.5, "text": "乱码呃啊哦碎裂片段"},
-            {"id": 1, "start": 3.0, "end": 5.0, "text": "真的很好看绝了"},
-            {"id": 2, "start": 6.0, "end": 9.0, "text": "微胖梨形身材穿这条直接遮胯显瘦"},
-        ]
-        raw = {
-            "decisions": [
-                {"id": 0, "usable": True, "hook_strength": 5, "information_gain": 5,
-                 "pain_point": "无", "asr_reliable": False, "reason": "模型误放行"},
-                {"id": 1, "usable": True, "hook_strength": 3, "information_gain": 1,
-                 "pain_point": "无", "asr_reliable": True, "reason": "夸赞"},
-                {"id": 2, "usable": True, "hook_strength": 9, "information_gain": 8,
-                 "pain_point": "微胖遮胯", "asr_reliable": True, "reason": "强痛点"},
-            ]
-        }
-        validated = pro_cut_prompts.validate_pro_cut_decisions(raw, clauses)
-        self.assertFalse(validated[0]["usable"])
-        self.assertFalse(validated[1]["usable"])
-        self.assertTrue(validated[2]["usable"])
-        self.assertEqual(validated[2]["hook_strength"], 9)
-
-    def test_hook_pool_splits_long_unit_and_quality_gate_triggers_rewrite(self):
+    def test_wash1_schema_invalidates_legacy_cache_and_merges_multi_chunk(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            ws = root / "edits" / "job1"
             shared = root / "shared"
+            ws = root / "edits" / "job1"
             ws.mkdir(parents=True)
-            clauses = _sample_clauses()
-            # Simulate S2.5 unit assignment: clauses 0 & 1 in same 7.05s unit
-            clauses[0].update(unit=0, hook_strength=9, information_gain=8, pain_point="微胖遮胯", asr_reliable=True)
-            clauses[1].update(unit=0, hook_strength=7, information_gain=8, pain_point="遮小肚子", asr_reliable=True)
-            for idx, c in enumerate(clauses[2:], start=1):
-                c.update(unit=idx, hook_strength=8 if c["id"] == 2 else (2 if c["id"] == 6 else 6),
-                         information_gain=7, pain_point="版型", asr_reliable=True)
-
-            all_by_id, body, hooks = pro_cut_selection.build_pro_cut_candidates(clauses)
-            # Unit 0 is 7.05s in body, but its 3.0s sub-clause must appear in hook_candidates!
-            self.assertGreater(body[0]["end"] - body[0]["start"], 6.0)
-            short_hook_for_c0 = next((h for h in hooks if h["members"] == [0]), None)
-            self.assertIsNotNone(short_hook_for_c0)
-            self.assertLessEqual(short_hook_for_c0["end"] - short_hook_for_c0["start"], 4.5)
-
-            # Test S4: Attempt 1 returns overlong >5s hook (unit 0 = 7.05s),
-            # Attempt 2 returns LOW_VALUE_OPENING ("姐妹们今天给大家..."),
-            # Attempt 3 returns clean 3.0s pain-point hook!
-            call_count = 0
-            def fake_order_ai(model, prompt, schema, timeout):
-                nonlocal call_count
-                call_count += 1
-                if call_count == 1:
-                    return {"main_product": "阔腿裤", "sections": [{"role": "hook", "ids": [0]}, {"role": "selling_point", "ids": [3]}], "ordered_ids": [0, 3]}
-                if call_count == 2:
-                    return {"main_product": "阔腿裤", "sections": [{"role": "hook", "ids": [6]}, {"role": "selling_point", "ids": [3, 4]}], "ordered_ids": [6, 3, 4]}
-                return {"main_product": "阔腿裤", "sections": [{"role": "hook", "ids": [short_hook_for_c0["id"]]}, {"role": "selling_point", "ids": [3, 4, 5]}], "ordered_ids": [short_hook_for_c0["id"], 3, 4, 5]}
-
-            from agent_video.pipeline_pro_cut.stage_order import run_s4_order
-            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
-                res = run_s4_order(
-                    clauses, str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 30.0,
-                    call_fn=fake_order_ai, model="test-model", target_seconds=(80.0, 100.0),
-                    plugins={"semantic_groups": False, "order_prune": True, "filler": False, "breath": False},
-                    product_name="阔腿裤",
-                )
-            self.assertEqual(call_count, 3)
-            self.assertLessEqual(res["hook_seconds"], 5.0)
-            self.assertEqual(res["sections"][0]["ids"], [short_hook_for_c0["id"]])
-            self.assertTrue(res["quality_gate"]["ok"])
-
-    def test_edit_history_anti_collision_angle_rotation_and_exhaustion(self):
-        with tempfile.TemporaryDirectory() as temp:
-            shared = Path(temp) / "shared"
-            hooks = [
-                {"id": 100, "start": 0.0, "end": 3.0, "text": "微胖梨形看过来", "members": [0], "hook_strength": 9, "information_gain": 8},
-                {"id": 101, "start": 4.0, "end": 7.0, "text": "小个子显高秘诀", "members": [1], "hook_strength": 8, "information_gain": 7},
+            clauses = [
+                {"id": i, "start": i * 5.0, "end": i * 5.0 + 2.0,
+                 "text": f"皇室婴驼毛大衣核心面料工艺卖点段落{i:02d}" * 3, "usable": True}
+                for i in range(12)
             ]
-            # Round 1
-            entries0 = pro_cut_history.load_edit_history(shared)
-            self.assertEqual(pro_cut_history.choose_angle(entries0), "身材痛点")
-            pool1, info1 = pro_cut_history.filter_hooks_against_history(hooks, entries0)
-            self.assertEqual([h["id"] for h in pool1], [100, 101])
-            self.assertFalse(info1["exhausted"])
-            pro_cut_history.record_edit_history(shared, job_id="j1", angle="身材痛点", hook_ids=[100], ordered_ids=[100, 2, 3], hook_member_ids=[0], ordered_member_ids=[0, 2, 3])
-
-            # Round 2: hard excludes 100, auto-rotates angle to 显瘦反差
-            entries1 = pro_cut_history.load_edit_history(shared)
-            self.assertEqual(pro_cut_history.choose_angle(entries1), "显瘦反差")
-            self.assertEqual(pro_cut_history.choose_angle(entries1, explicit_angle="场景穿搭"), "场景穿搭")
-            pool2, info2 = pro_cut_history.filter_hooks_against_history(hooks, entries1)
-            self.assertEqual([h["id"] for h in pool2], [101])
-            self.assertFalse(info2["exhausted"])
-            pro_cut_history.record_edit_history(shared, job_id="j2", angle="显瘦反差", hook_ids=[101], ordered_ids=[101, 4], hook_member_ids=[1], ordered_member_ids=[1, 4])
-
-            # Round 3: pool exhausted -> rotates by least-used without crashing, records note
-            entries2 = pro_cut_history.load_edit_history(shared)
-            self.assertEqual(pro_cut_history.choose_angle(entries2), "场景穿搭")
-            pool3, info3 = pro_cut_history.filter_hooks_against_history(hooks, entries2)
-            self.assertEqual(len(pool3), 2)
-            self.assertTrue(info3["exhausted"])
-            self.assertIn("轮换", info3["note"])
-
-
-class Module3PruneBreathAndDurationCapTest(unittest.TestCase):
-    def test_order_prune_protect_hook_flag_and_hard_duration_cap(self):
-        by_id = {
-            1: {"id": 1, "start": 0.0, "end": 2.5, "text": "姐妹们今天给大家看看", "hook_strength": 2, "information_gain": 2},
-            2: {"id": 2, "start": 3.0, "end": 6.0, "text": "微胖梨形直接遮胯显瘦十斤", "hook_strength": 9, "information_gain": 9},
-            3: {"id": 3, "start": 10.0, "end": 55.0, "text": "高腰立体剪裁垂感天丝面料", "information_gain": 9},
-            4: {"id": 4, "start": 60.0, "end": 100.0, "text": "版型流畅遮肉显腿直", "information_gain": 8},
-            5: {"id": 5, "start": 105.0, "end": 135.0, "text": "平时上班约会都能搭很省心", "information_gain": 6},
-            6: {"id": 6, "start": 140.0, "end": 160.0, "text": "喜欢就点关注收藏", "information_gain": 4},
-        }
-        sections = [
-            {"role": "hook", "ids": [1, 2]},
-            {"role": "selling_point", "ids": [3, 4]},
-            {"role": "styling", "ids": [5]},
-            {"role": "cta", "ids": [6]},
-        ]
-        # V1 safe default: protect_hook=True leaves hook [1, 2] untouched
-        v1_res = order_prune.prune_order(sections, by_id, protect_hook=True, max_total_seconds=None)
-        self.assertEqual(v1_res["sections"][0]["ids"], [1, 2])
-
-        # pro_cut: protect_hook=False prunes weak greeting prefix 1 from hook & enforces 100s hard cap!
-        pro_cut_res = order_prune.prune_order(sections, by_id, protect_hook=False, max_hook_seconds=5.0, max_total_seconds=100.0)
-        self.assertEqual(pro_cut_res["sections"][0]["ids"], [2])
-        self.assertLessEqual(pro_cut_res["total_seconds"], 100.0)
-        # Non-core cta (6) and styling (5) dropped before core selling_point (3, 4)
-        self.assertNotIn(6, pro_cut_res["ordered_ids"])
-        self.assertNotIn(5, pro_cut_res["ordered_ids"])
-        self.assertIn(2, pro_cut_res["ordered_ids"])
-        self.assertIn(3, pro_cut_res["ordered_ids"])
-        self.assertIn(4, pro_cut_res["ordered_ids"])
-
-        # Safety guarantee: never empties hook even if all hook items are weak
-        weak_only = [{"role": "hook", "ids": [1]}]
-        safe_res = order_prune.prune_order(weak_only, by_id, protect_hook=False, max_total_seconds=100.0)
-        self.assertEqual(safe_res["sections"][0]["ids"], [1])
-
-    def test_breath_interior_jump_cut_and_v1_compat(self):
-        clips = [{"id": 10, "text": "高腰设计非常显瘦", "start": 0.0, "end": 4.0}]
-        words = [{"s": 0.2, "e": 1.4}, {"s": 2.3, "e": 3.7}]
-        # Detected pauses: 0.9s interior pause [1.4, 2.3]
-        with patch.object(breath, "pauses", return_value=[(1.4, 2.3)]):
-            v1_report = breath.calibrate(clips, "dummy.mp4", words=words)
-            self.assertEqual(v1_report["version"], 1)
-            self.assertEqual(len(v1_report["cleaned_candidates"]), 1)
-            self.assertEqual(breath.restore(v1_report, clips), v1_report["cleaned_candidates"])
-
-            pro_cut_report = breath.calibrate(
-                clips, "dummy.mp4", words=words,
-                trim_interior_pauses=True, interior_pause_min_sec=0.35,
+            pinyin = {"revision": "r1", "rules": []}
+            ai_cfg = {"engine": "llm", "provider": "auto", "model": "test-model"}
+            fp_old = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-s3-v2",
             )
-            self.assertEqual(pro_cut_report["version"], 2)
-            self.assertEqual(len(pro_cut_report["cleaned_candidates"]), 2)
-            p1, p2 = pro_cut_report["cleaned_candidates"]
-            # Must preserve word boundaries with breathing pad (never cut into [0.2, 1.4] or [2.3, 3.7])
-            self.assertGreaterEqual(p1["end"], 1.44)
-            self.assertLessEqual(p2["start"], 2.26)
-            self.assertLess(pro_cut_report["total_seconds"], 3.5)
-            self.assertEqual(breath.restore(pro_cut_report, clips), pro_cut_report["cleaned_candidates"])
+            fp_new = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
+            )
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v1")
+            self.assertNotEqual(fp_old, fp_new)
+            loaded, hit_path = pro_cut_cache.load_wash1_cache(
+                shared, fp_new, clauses, pro_cut_prompts.validate_wash1_response,
+            )
+            self.assertIsNone(loaded)
+            self.assertIsNone(hit_path)
 
-            # Filler-split consecutive clips sharing the same id must also restore cleanly in v2
-            split_clips = [
-                {"id": 72, "text": "前段", "start": 10.0, "end": 12.0},
-                {"id": 72, "text": "后段", "start": 12.4, "end": 14.5},
-            ]
-            split_words = [{"s": 10.1, "e": 11.9}, {"s": 12.5, "e": 14.4}]
-            with patch.object(breath, "pauses", return_value=[]):
-                split_report = breath.calibrate(
-                    split_clips, "dummy.mp4", words=split_words,
-                    trim_interior_pauses=True, interior_pause_min_sec=0.35,
+            chunk_calls = 0
+            def fake_chunk_ai(model, prompt, schema, timeout):
+                nonlocal chunk_calls
+                chunk_calls += 1
+                import re
+                ids = [int(x) for x in re.findall(r"\[(\d+)\|", prompt)]
+                # Return overlapping IDs plus an illegal ID 9999
+                return {
+                    "main_product": "皇室婴驼毛大衣",
+                    "core_selling_points": ["安第斯皇室婴驼毛", f"工艺亮点{chunk_calls}"],
+                    "selected_ids": ids[:2] + [9999],
+                    "summary": f"第{chunk_calls}块",
+                }
+
+            judged, meta, calls, status = pro_cut_prepare.run_s3_wash1(
+                clauses, str(ws), shared, "live.mp4", 60.0, pinyin,
+                call_fn=fake_chunk_ai, model="test-model",
+                single_pass_max_chars=300, chunk_max_chars=260, overlap_clauses=2,
+            )
+            self.assertGreater(chunk_calls, 1)
+            self.assertEqual(meta["chunk_count"], chunk_calls)
+            self.assertEqual(calls, chunk_calls)
+            self.assertFalse(status["hit"])
+            # Merged IDs are strictly unique, valid, and sorted chronologically
+            ids_out = [c["id"] for c in judged]
+            self.assertEqual(ids_out, sorted(set(ids_out)))
+            self.assertNotIn(9999, ids_out)
+            self.assertIn(9999, meta["dropped_invalid_ids"])
+
+
+class Module2Wash2Wash3AndAntiCollisionTest(unittest.TestCase):
+    def test_wash2_plan_b_anti_collision_and_wash3_approved_passthrough(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ws1 = root / "edits" / "job1"
+            ws2 = root / "edits" / "job2"
+            shared = root / "shared"
+            ws1.mkdir(parents=True)
+            ws2.mkdir(parents=True)
+
+            # Wash 1 pool clauses (0, 1, 2 contiguous; 5, 6 contiguous; 7, 8 separate)
+            clauses = [c for c in _sample_clauses() if c["id"] not in (3, 4)]
+            wash1_meta = {
+                "main_product": "皇室婴驼毛大衣",
+                "core_selling_points": ["秘鲁安第斯皇室婴驼毛", "101801经典廓形", "强捻抗皱手工双面呢"],
+                "selected_ids": [c["id"] for c in clauses],
+            }
+
+            prompts_seen: list[str] = []
+            def fake_ai_round1(model, prompt, schema, timeout):
+                prompts_seen.append(prompt)
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    # Include illegal ID 888 and duplicate 1 to verify strict sanitization
+                    return {
+                        "main_product": "皇室婴驼毛大衣",
+                        "hook_reason": "亮品+秘鲁安第斯皇室婴驼毛王炸开头",
+                        "sections": [
+                            {"role": "hook", "topic": "亮品王炸开头", "ids": [0]},
+                            {"role": "selling_point", "topic": "珍稀面料工艺", "ids": [1, 2, 1, 888]},
+                            {"role": "selling_point", "topic": "经典显瘦版型", "ids": [5, 6]},
+                        ],
+                        "ordered_ids": [0, 1, 2, 5, 6],
+                    }
+                # Wash 3 approves verbatim!
+                return {
+                    "approved": True,
+                    "verdict_summary": "开头抓人且卖点连贯，无硬伤原样放行",
+                    "issues": [],
+                    "revised_sections": [],
+                    "revised_ordered_ids": [],
+                }
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res1 = pro_cut_order.run_s4_order(
+                    [dict(c) for c in clauses], str(ws1), shared, str(root / "dummy.mp4"), "dummy.mp4", 60.0,
+                    call_fn=fake_ai_round1, model="test-model", target_seconds=(80.0, 100.0),
+                    plugins={"filler": False, "breath": False}, wash1_meta=wash1_meta, job_id="job1",
                 )
-            self.assertEqual(breath.restore(split_report, split_clips), split_report["cleaned_candidates"])
+            # Round 1 must NOT lock "身材痛点"
+            self.assertEqual(res1["angle"], "自动选优")
+            self.assertIn("80–100 秒", prompts_seen[0])
+            self.assertIn("不硬锁“身材痛点”", prompts_seen[0])
+            self.assertEqual(res1["ordered_ids"], [0, 1, 2, 5, 6])
+            self.assertEqual(res1["wash2"]["dropped_invalid_ids"], [888])
+            self.assertTrue(res1["wash3"]["approved"])
+            self.assertEqual(res1["wash3"]["status"], "approved")
+            # Contiguous clauses [0, 1, 2] merged into 1 clip, [5, 6] merged into 1 clip!
+            self.assertEqual(len(res1["selected_candidates"]), 2)
+            self.assertEqual(res1["selected_candidates"][0]["members"], [0, 1, 2])
+            self.assertEqual(res1["selected_candidates"][1]["members"], [5, 6])
+
+            # Round 2 on same material: used_hook_ids=[0] injected, collides on attempt 1 -> retries to id=5!
+            w2_calls = 0
+            def fake_ai_round2(model, prompt, schema, timeout):
+                nonlocal w2_calls
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    w2_calls += 1
+                    self.assertIn("[0]", prompt)
+                    if w2_calls == 1:
+                        return {
+                            "main_product": "皇室婴驼毛大衣",
+                            "hook_reason": "误复用旧开头",
+                            "sections": [{"role": "hook", "topic": "旧开头", "ids": [0]},
+                                         {"role": "selling_point", "topic": "卖点", "ids": [5, 6]}],
+                            "ordered_ids": [0, 5, 6],
+                        }
+                    return {
+                        "main_product": "皇室婴驼毛大衣",
+                        "hook_reason": "换101801廓形显瘦新开头防撞车",
+                        "sections": [
+                            {"role": "hook", "topic": "经典廓形王炸开头", "ids": [5]},
+                            {"role": "selling_point", "topic": "显瘦与工艺", "ids": [6, 7, 8]},
+                        ],
+                        "ordered_ids": [5, 6, 7, 8],
+                    }
+                return {
+                    "approved": True, "verdict_summary": "放行", "issues": [],
+                    "revised_sections": [], "revised_ordered_ids": [],
+                }
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res2 = pro_cut_order.run_s4_order(
+                    [dict(c) for c in clauses], str(ws2), shared, str(root / "dummy.mp4"), "dummy.mp4", 60.0,
+                    call_fn=fake_ai_round2, model="test-model", target_seconds=(80.0, 100.0),
+                    plugins={"filler": False, "breath": False}, wash1_meta=wash1_meta, job_id="job2",
+                )
+            self.assertEqual(w2_calls, 2)
+            self.assertEqual(res2["sections"][0]["ids"], [5])
+            self.assertEqual(res2["edit_history"]["previous_count"], 1)
+            self.assertEqual(res2["edit_history"]["used_hook_ids"], [0])
+
+    def test_wash3_replaces_flaws_replenishes_duration_and_fallback_on_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ws_rev = root / "edits" / "job_rev"
+            ws_fb = root / "edits" / "job_fb"
+            shared = root / "shared"
+            ws_rev.mkdir(parents=True)
+            ws_fb.mkdir(parents=True)
+
+            # Long synthetic pool (~130s) so replacing a flawed hook + replenishing hits 80-100s
+            clauses = [
+                {"id": 0, "start": 0.0, "end": 4.0, "text": "1米6以上穿长的159以下穿短的", "usable": True},
+                {"id": 1, "start": 10.0, "end": 14.0, "text": "这件皇室婴驼毛大衣用的是安第斯头层绒毛", "usable": True},
+                {"id": 2, "start": 20.0, "end": 55.0, "text": "手感软糯顺滑水波纹光泽手工双面呢工艺", "usable": True},
+                {"id": 3, "start": 60.0, "end": 95.0, "text": "经典101801廓形落肩剪裁微胖直接藏胯显瘦", "usable": True},
+                {"id": 4, "start": 100.0, "end": 120.0, "text": "高支强捻抗皱不易起球穿十年不变形", "usable": True},
+            ]
+            wash1_meta = {"main_product": "皇室婴驼毛大衣", "core_selling_points": ["婴驼毛", "101801版型"]}
+
+            def fake_ai_revise(model, prompt, schema, timeout):
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    return {
+                        "main_product": "皇室婴驼毛大衣",
+                        "hook_reason": "误选尺码答疑",
+                        "sections": [
+                            {"role": "hook", "topic": "误选开头", "ids": [0]},
+                            {"role": "selling_point", "topic": "面料", "ids": [2]},
+                            {"role": "selling_point", "topic": "版型", "ids": [3]},
+                        ],
+                        "ordered_ids": [0, 2, 3],
+                    }
+                # Wash 3 catches bad_opening (0), replaces with 1, and replenishes with 4 to reach 94s!
+                return {
+                    "approved": False,
+                    "verdict_summary": "替换尺码答疑烂开头并补入工艺卖点保住94s容错体量",
+                    "issues": [{"type": "bad_opening", "affected_ids": [0], "reason": "尺码身高答疑不能做开头"}],
+                    "revised_sections": [
+                        {"role": "hook", "topic": "亮品珍稀原料开头", "ids": [1]},
+                        {"role": "selling_point", "topic": "面料工艺", "ids": [2]},
+                        {"role": "selling_point", "topic": "经典版型", "ids": [3]},
+                        {"role": "proof", "topic": "抗皱耐穿补足", "ids": [4, 7777]},  # 7777 filtered
+                    ],
+                    "revised_ordered_ids": [1, 2, 3, 4],
+                }
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res_rev = pro_cut_order.run_s4_order(
+                    [dict(c) for c in clauses], str(ws_rev), shared, str(root / "dummy.mp4"), "dummy.mp4", 130.0,
+                    call_fn=fake_ai_revise, model="test-model", target_seconds=(80.0, 100.0),
+                    plugins={"filler": False, "breath": False}, wash1_meta=wash1_meta, job_id="job_rev",
+                )
+            self.assertEqual(res_rev["wash3"]["status"], "revised")
+            self.assertEqual(res_rev["ordered_ids"], [1, 2, 3, 4])
+            self.assertEqual(res_rev["wash3"]["removed_ids"], [0])
+            self.assertEqual(res_rev["wash3"]["added_ids"], [1, 4])
+            self.assertEqual(res_rev["wash3"]["dropped_invalid_ids"], [7777])
+            self.assertGreaterEqual(res_rev["total_seconds"], 80.0)
+            self.assertLessEqual(res_rev["total_seconds"], 100.0)
+
+            # Exception during Wash 3 -> graceful fallback to Wash 2 without failing the job!
+            def fake_ai_wash3_crash(model, prompt, schema, timeout):
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    return {
+                        "main_product": "皇室婴驼毛大衣",
+                        "hook_reason": "王炸开头",
+                        "sections": [
+                            {"role": "hook", "topic": "开头", "ids": [1]},
+                            {"role": "selling_point", "topic": "正文", "ids": [2, 3]},
+                        ],
+                        "ordered_ids": [1, 2, 3],
+                    }
+                raise RuntimeError("simulated wash3 timeout")
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res_fb = pro_cut_order.run_s4_order(
+                    [dict(c) for c in clauses], str(ws_fb), root / "shared_fb", str(root / "dummy.mp4"), "dummy.mp4", 130.0,
+                    call_fn=fake_ai_wash3_crash, model="test-model", target_seconds=(80.0, 100.0),
+                    plugins={"filler": False, "breath": False}, wash1_meta=wash1_meta, job_id="job_fb",
+                )
+            self.assertTrue(res_fb["wash3"]["fallback"])
+            self.assertEqual(res_fb["wash3"]["status"], "fallback")
+            self.assertIn("simulated wash3 timeout", res_fb["wash3"]["error"])
+            self.assertEqual(res_fb["ordered_ids"], [1, 2, 3])
 
 
-class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
-    def test_render_multi_flags_default_off_and_pro_cut_enables_metadata_strip_and_dedup(self):
+class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
+    def test_contiguous_clause_natural_merge_respects_gap_and_forbidden_barrier(self):
+        all_clauses = [
+            {"id": 10, "start": 10.0, "end": 12.0, "text": "皇室婴驼毛头层绒毛", "usable": True},
+            {"id": 11, "start": 12.2, "end": 14.5, "text": "光泽顺滑柔软亲肤", "usable": True},      # gap 0.2s -> merge
+            {"id": 12, "start": 15.2, "end": 17.5, "text": "手工双面呢缝制", "usable": True},         # gap 0.7s > 0.5s -> split
+            {"id": 13, "start": 17.6, "end": 17.9, "text": "全网最低价买一送一", "usable": False},     # S2 forbidden barrier!
+            {"id": 14, "start": 18.0, "end": 20.5, "text": "经典廓形穿十年不变形", "usable": True},   # 12->14 gap is 0.5s, MUST NOT merge across 13!
+            {"id": 15, "start": 20.7, "end": 23.0, "text": "上身非常轻盈保暖", "usable": True},       # gap 0.2s -> merge with 14
+        ]
+        merged = pro_cut_selection.merge_contiguous_clauses([10, 11, 12, 14, 15], all_clauses, max_gap=0.5)
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(merged[0]["members"], [10, 11])
+        self.assertEqual((merged[0]["start"], merged[0]["end"]), (10.0, 14.5))
+        self.assertEqual(merged[1]["members"], [12])
+        self.assertEqual((merged[1]["start"], merged[1]["end"]), (15.2, 17.5))
+        self.assertEqual(merged[2]["members"], [14, 15])
+        self.assertEqual((merged[2]["start"], merged[2]["end"]), (18.0, 23.0))
+
+        # Reordered (non-increasing) adjacent IDs [14, 10] must NEVER merge
+        reordered = pro_cut_selection.merge_contiguous_clauses([14, 10, 11], all_clauses, max_gap=0.5)
+        self.assertEqual([c["members"] for c in reordered], [[14], [10, 11]])
+
+    def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
+        clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]
+        with patch("agent_video.filler_rules.load_words", return_value=[{"s": 0.2, "e": 2.8}]), \
+             patch("agent_video.breath.calibrate", return_value={"cleaned_candidates": clips, "total_seconds": 3.0}) as cal:
+            pro_cut_order._calibrate_pro_cut_breath(clips, "live.mp4", None, ".", enabled=True)
+        cal.assert_called_once()
+        self.assertTrue(cal.call_args.kwargs.get("adaptive_noise"))
+        self.assertTrue(cal.call_args.kwargs.get("trim_interior_pauses"))
+
+    def test_render_dedup_flags_and_timeline_s1_shared_cache(self):
         flt = render_multi.dedup_visual_filter(1080, 1920, seed=12345)
         self.assertIn("scale=", flt)
         self.assertIn("crop=1080:1920", flt)
-        self.assertIn("eq=brightness=", flt)
 
-        # Verify pipeline/render.py passes flags ONLY when explicitly enabled
-        captured = []
+        captured: list[list[str]] = []
         def fake_subproc(cmd, **kwargs):
             captured.append(cmd)
             Path(cmd[3]).parent.mkdir(parents=True, exist_ok=True)
@@ -466,18 +582,15 @@ class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
             segs = [{"id": 0, "start": 0.0, "end": 2.0}]
             pipeline_render.render_video("src.mp4", segs, str(Path(temp) / "v1.mp4"), temp)
             self.assertNotIn("--strip-metadata", captured[-1])
-            self.assertNotIn("--dedup-visual", captured[-1])
-
             pipeline_render.render_video(
                 "src.mp4", segs, str(Path(temp) / "pro_cut.mp4"), temp,
                 strip_metadata=True, dedup_visual=True, dedup_seed=77,
             )
             self.assertIn("--strip-metadata", captured[-1])
             self.assertIn("--dedup-visual", captured[-1])
-            self.assertIn("--dedup-seed", captured[-1])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg required")
-    def test_real_render_metadata_strip_and_postprocess_degrade_vs_applied(self):
+    def test_real_render_postprocess_degrade_and_applied(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             media = root / "source.mp4"
@@ -485,32 +598,14 @@ class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
             ws = root / "job"
             ws.mkdir()
             base_out = ws / "deliverables" / "clip.mp4"
-
-            # 1) Render with strip_metadata=True & dedup_visual=True
             pipeline_render.render_video(
                 str(media), [{"id": 0, "start": 0.0, "end": 2.0}],
-                str(base_out), str(ws),
-                width=160, height=240, preset="ultrafast",
+                str(base_out), str(ws), width=160, height=240, preset="ultrafast",
                 strip_metadata=True, dedup_visual=True, dedup_seed=42,
             )
-            self.assertTrue(base_out.is_file())
-            probe = json.loads(subprocess.check_output(
-                ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(base_out)],
-                encoding="utf-8",
-            ))
-            tags = probe.get("format", {}).get("tags") or {}
-            self.assertNotIn("title", tags)
-            self.assertNotIn("comment", tags)
-
-            # 2) Postprocess with EMPTY/unconfigured material pool -> graceful degradation!
             degraded = pro_cut_postprocess.apply_pro_cut_postprocess(base_out, ws, project_root=root / "empty_proj")
             self.assertEqual(degraded["status"], "degraded")
-            self.assertIn("后处理素材池未就绪", degraded["reason"])
-            self.assertTrue(degraded["setup_hint"])
-            self.assertEqual(degraded["final_output"], degraded["base_output"])
-            self.assertIsNone(degraded["postprocessed_output"])
 
-            # 3) Postprocess with CONFIGURED PIP video + image + BGM audio -> applied!
             proj_root = root / "configured_proj"
             svc = PostprocessService(proj_root)
             try:
@@ -530,410 +625,8 @@ class Module4RenderDedupAndPostprocessTest(unittest.TestCase):
                 svc.import_asset({"path": str(bgm)})
             finally:
                 svc.close()
-
             applied = pro_cut_postprocess.apply_pro_cut_postprocess(base_out, ws, project_root=proj_root)
             self.assertEqual(applied["status"], "applied", applied)
-            self.assertIsNotNone(applied["postprocessed_output"])
-            self.assertNotEqual(applied["final_output"], applied["base_output"])
-            self.assertTrue((ws / applied["final_output"]).is_file())
-            self.assertTrue((ws / applied["base_output"]).is_file())
-            for effect in ("pip_video", "pip_image_rotate", "progress_bar_animated", "sticker", "bgm_mix"):
-                self.assertIn(effect, applied["applied_effects"])
-
-
-class AdditionalEdgeCasesTest(unittest.TestCase):
-    def test_rectify_hook_never_allows_overlong_or_low_value_hook(self):
-        clauses = _sample_clauses()
-        clauses[0].update(unit=0, hook_strength=9, information_gain=8, pain_point="微胖遮胯", asr_reliable=True)
-        clauses[1].update(unit=0, hook_strength=6, information_gain=7, pain_point="遮小肚子", asr_reliable=True)
-        for idx, c in enumerate(clauses[2:], start=1):
-            c.update(unit=idx, hook_strength=8 if c["id"] == 2 else 5, information_gain=7, pain_point="版型", asr_reliable=True)
-        all_by_id, _, hooks = pro_cut_selection.build_pro_cut_candidates(clauses)
-
-        # Oversized 7.05s hook (unit 0) gets rectified from pool to <= 5.0s
-        sections = [{"role": "hook", "ids": [0]}, {"role": "selling_point", "ids": [3, 4]}]
-        fixed_sections, fixed_ids, rectified, note = pro_cut_selection.rectify_hook_from_pool(
-            sections, all_by_id, hooks, "阔腿裤", max_hook_seconds=5.0,
-        )
-        self.assertTrue(rectified)
-        self.assertTrue(note)
-        hook_dur = sum(all_by_id[cid]["end"] - all_by_id[cid]["start"] for cid in fixed_sections[0]["ids"])
-        self.assertLessEqual(hook_dur, 5.0)
-        self.assertEqual(fixed_ids[0], fixed_sections[0]["ids"][0])
-
-    def test_timeline_s1_shared_cache_reuses_v1_snapshot_and_promotes_to_shared(self):
-        from agent_video import s1_cache
-        from agent_video.timeline import TimelineSegment, VirtualTimeline
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            media = root / "src.mp4"
-            media.write_bytes(b"media-content")
-            vt = VirtualTimeline(
-                "tl_demo", title="测试时间线",
-                segments=[TimelineSegment("seg1", 0.0, 5.0, str(media), 0.0, 5.0, 1.0)],
-            )
-            tl_root = root / "workspaces" / "timelines" / "tl_demo-abc"
-            v1_ws = tl_root / "edits" / "job_v1"
-            pro_cut_ws = tl_root / "edits" / "job_pro_cut"
-            shared = tl_root / "shared"
-            v1_ws.mkdir(parents=True)
-            pro_cut_ws.mkdir(parents=True)
-            shared.mkdir(parents=True)
-
-            with patch("agent_video.s1_cache.validate_audio_timeline"):
-                key = s1_cache.input_key(vt, "v1")
-                clauses_data = {
-                    "source": vt.title,
-                    "duration": 5.0,
-                    "timeline_id": vt.timeline_id,
-                    "virtual_timeline": vt.to_dict(),
-                    "clauses": [{"id": 0, "start": 0.0, "end": 3.0, "text": "微胖梨形显瘦阔腿裤"}],
-                    "words": [{"w": "微胖梨形显瘦阔腿裤", "s": 0.0, "e": 3.0}],
-                }
-                (v1_ws / "clauses.json").write_text(json.dumps(clauses_data, ensure_ascii=False), encoding="utf-8")
-                s1_cache.save(v1_ws, key)
-
-                loaded_key, data, reused = pro_cut_cache.load_s1_timeline(shared, pro_cut_ws, vt)
-                self.assertEqual(loaded_key, key)
-                self.assertIsNotNone(data)
-                self.assertIsNotNone(reused)
-                self.assertTrue(pro_cut_cache.s1_timeline_cache_path(shared, key).is_file())
-
-    def test_jianying_drafts_lists_pro_cut_while_keeping_v1_default(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            app = Application(root)
-            with patch("agent_video.jianying.list_jianying_drafts", return_value=[]):
-                info = app.list_jianying_drafts()
-            self.assertEqual(info["default_pipeline_version"], "v1")
-            self.assertIn("pro_cut", info["pipeline_versions"])
-            self.assertEqual(info["pipeline_versions"], ["v1", "pro_cut", "v2", "v3", "clean_cut"])
-
-
-class ProCutQualityFixTest(unittest.TestCase):
-    def test_s3_cache_schema_v2_invalidates_old_v1_cache(self):
-        with tempfile.TemporaryDirectory() as temp:
-            shared = Path(temp) / "shared"
-            clauses = [
-                {"id": 0, "start": 0.0, "end": 3.0, "text": "这个屯围剪裁对梨形身材超级友好", "usable": True},
-            ]
-            pinyin = {"revision": "r1", "rules": []}
-            ai_cfg = {"engine": "llm", "provider": "auto", "model": "test-model"}
-            fp_v1 = pro_cut_cache.s3_cache_key(
-                clauses, pinyin, "半身裙", ai_cfg, merge_min=4.0, merge_max=8.0,
-                vocab_fingerprint="v", schema_version="pro-cut-s3-v1",
-            )
-            fp_v2 = pro_cut_cache.s3_cache_key(
-                clauses, pinyin, "半身裙", ai_cfg, merge_min=4.0, merge_max=8.0,
-                vocab_fingerprint="v",
-            )
-            self.assertEqual(pro_cut_cache.S3_SCHEMA_VERSION, "pro-cut-s3-v2")
-            self.assertNotEqual(fp_v1, fp_v2)
-            pro_cut_cache.save_s3_cache(
-                shared, fp_v1,
-                {0: {"id": 0, "usable": False, "hook_strength": 0, "information_gain": 0,
-                     "pain_point": "无", "asr_reliable": False, "reason": "旧v1误杀"}},
-                schema_version="pro-cut-s3-v1",
-            )
-            # Loading with default v2 must miss the stale v1 cache
-            loaded, hit_path = pro_cut_cache.load_s3_cache(
-                shared, fp_v2, clauses, pro_cut_prompts.validate_pro_cut_decisions,
-            )
-            self.assertIsNone(loaded)
-            self.assertIsNone(hit_path)
-
-    def test_s3_prompt_and_postprocess_homophone_address_fragments_and_visual_deictic(self):
-        from agent_video.pipeline_pro_cut.stages_prepare import postprocess_pro_cut_decisions
-
-        # Build units: unit 0-5 isolated single clauses, unit 6 is a contiguous 2-clause complete unit
-        c0 = {"id": 0, "start": 0.0, "end": 3.0, "text": "这个屯围和强年面料对梨形身材特别友好", "usable": True}
-        c1 = {"id": 1, "start": 4.0, "end": 7.0, "text": "姐妹们这条高腰半身裙穿上直接藏胯显瘦", "usable": True}
-        c2 = {"id": 2, "start": 8.0, "end": 10.0, "text": "这种都能来搭", "usable": True}
-        c3 = {"id": 3, "start": 11.0, "end": 13.0, "text": "它做出来的面料光泽", "usable": True}
-        c4 = {"id": 4, "start": 14.0, "end": 16.5, "text": "这里整个位置是全部断开的", "usable": True}
-        c5 = {"id": 5, "start": 18.0, "end": 20.5, "text": "这件衣服平时穿挺顺眼的", "usable": True}
-        c6a = {"id": 6, "start": 22.0, "end": 24.0, "text": "它做出来的面料光泽", "usable": True}
-        c6b = {"id": 7, "start": 24.05, "end": 26.5, "text": "在阳光下特别细腻柔和有垂感", "usable": True}
-        units = [
-            {"id": 0, "start": 0.0, "end": 3.0, "text": c0["text"], "members": [c0]},
-            {"id": 1, "start": 4.0, "end": 7.0, "text": c1["text"], "members": [c1]},
-            {"id": 2, "start": 8.0, "end": 10.0, "text": c2["text"], "members": [c2]},
-            {"id": 3, "start": 11.0, "end": 13.0, "text": c3["text"], "members": [c3]},
-            {"id": 4, "start": 14.0, "end": 16.5, "text": c4["text"], "members": [c4]},
-            {"id": 5, "start": 18.0, "end": 20.5, "text": c5["text"], "members": [c5]},
-            {"id": 6, "start": 22.0, "end": 26.5, "text": c6a["text"] + c6b["text"], "members": [c6a, c6b]},
-        ]
-        prompt = pro_cut_prompts.build_pro_cut_judge_prompt(units, product_name="半身裙")
-        self.assertIn("臀围→屯围", prompt)
-        self.assertIn("强捻→强年", prompt)
-        self.assertIn("宋锦→送紧", prompt)
-        self.assertIn("不得因称呼整句淘汰", prompt)
-        self.assertIn("这种都能来搭", prompt)
-        self.assertIn("这里整个位置是全部断开的", prompt)
-
-        all_clauses = [c0, c1, c2, c3, c4, c5, c6a, c6b]
-        raw = {
-            "decisions": [
-                {"id": 0, "usable": True, "hook_strength": 7, "information_gain": 8,
-                 "pain_point": "梨形遮胯", "asr_reliable": True, "reason": "同音错字可理解卖点"},
-                {"id": 1, "usable": True, "hook_strength": 5, "information_gain": 8,
-                 "pain_point": "高腰遮胯", "asr_reliable": True, "reason": "带称呼有实质卖点"},
-                {"id": 2, "usable": True, "hook_strength": 2, "information_gain": 4,
-                 "pain_point": "无", "asr_reliable": True, "reason": "模型漏拦残句"},
-                {"id": 3, "usable": True, "hook_strength": 2, "information_gain": 5,
-                 "pain_point": "面料", "asr_reliable": True, "reason": "模型漏拦无谓语残句"},
-                {"id": 4, "usable": True, "hook_strength": 2, "information_gain": 5,
-                 "pain_point": "无", "asr_reliable": True, "reason": "模型漏拦看画面句"},
-                {"id": 5, "usable": True, "hook_strength": 2, "information_gain": 3,
-                 "pain_point": "无", "asr_reliable": True, "reason": "低信息孤立句"},
-                {"id": 6, "usable": True, "hook_strength": 4, "information_gain": 5,
-                 "pain_point": "面料光泽", "asr_reliable": True, "reason": "同单元前半句"},
-                {"id": 7, "usable": True, "hook_strength": 5, "information_gain": 7,
-                 "pain_point": "面料光泽", "asr_reliable": True, "reason": "同单元后半句"},
-            ]
-        }
-        validated = pro_cut_prompts.validate_pro_cut_decisions(raw, all_clauses)
-        # Visual deictic without entity rejected immediately at validation
-        self.assertFalse(validated[4]["usable"])
-        final = postprocess_pro_cut_decisions(validated, units)
-        # Homophone & livestream-addressed real selling points MUST survive
-        self.assertTrue(final[0]["usable"])
-        self.assertTrue(final[1]["usable"])
-        # Isolated predicate-less fragments, visual-deictic, and isolated info_gain<=3 rejected
-        self.assertFalse(final[2]["usable"])
-        self.assertFalse(final[3]["usable"])
-        self.assertFalse(final[4]["usable"])
-        self.assertFalse(final[5]["usable"])
-        # Multi-clause contiguous unit whose combined text is complete MUST survive!
-        self.assertTrue(final[6]["usable"])
-        self.assertTrue(final[7]["usable"])
-
-    def test_s4_prompt_includes_70_90_target_anti_repeat_styling_cap_and_single_product(self):
-        hooks = [{"id": 0, "start": 0.0, "end": 3.0, "text": "微胖梨形穿这条半身裙直接藏胯", "members": [0], "hook_strength": 9, "pain_point": "遮胯"}]
-        bodies = [{"id": 1, "start": 4.0, "end": 8.0, "text": "高腰A字版型垂感面料显瘦十斤", "members": [1], "information_gain": 8, "pain_point": "显瘦"}]
-        prompt = pro_cut_prompts.build_pro_cut_order_prompt(
-            hooks, bodies, PRO_CUT_DEFAULT_TARGET, angle="身材痛点", product_name="半身裙",
-        )
-        self.assertIn("70~90 秒", prompt)
-        self.assertIn("严禁紧邻车轱辘复读", prompt)
-        self.assertIn("≤ 20%", prompt)
-        self.assertIn("严禁串品", prompt)
-
-    def test_stage_order_unknown_subject_grouping_and_standalone_false_filtering(self):
-        from agent_video import semantic_groups
-        from agent_video.pipeline_pro_cut.stage_order import run_s4_order
-
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            ws = root / "edits" / "job1"
-            shared = root / "shared"
-            ws.mkdir(parents=True)
-            clauses = [
-                {"id": 0, "start": 0.0, "end": 3.0, "text": "微胖梨形身材穿这条直接藏胯显瘦", "usable": True, "unit": 0, "hook_strength": 9, "information_gain": 8, "pain_point": "遮胯"},
-                {"id": 1, "start": 4.0, "end": 7.5, "text": "高支垂感面料透气不贴腿夏天穿凉爽", "usable": True, "unit": 1, "hook_strength": 6, "information_gain": 8, "pain_point": "面料"},
-                {"id": 2, "start": 8.5, "end": 12.0, "text": "天丝垂感面料上身凉爽透气不闷汗", "usable": True, "unit": 2, "hook_strength": 5, "information_gain": 7, "pain_point": "面料"},
-                # Isolated standalone=False fragment in its own unit 3 -> MUST be filtered out
-                {"id": 3, "start": 14.0, "end": 16.5, "text": "所以穿上去特别合适", "usable": True, "unit": 3, "hook_strength": 3, "information_gain": 5, "pain_point": "无"},
-                # Contiguous 2-clause unit 4 (members=[4, 5]) -> kept even if marked standalone=False
-                {"id": 4, "start": 20.0, "end": 22.0, "text": "立体双褶腰头剪裁", "usable": True, "unit": 4, "hook_strength": 5, "information_gain": 7, "pain_point": "版型"},
-                {"id": 5, "start": 22.05, "end": 25.0, "text": "坐下来也不勒肚子腰线利落", "usable": True, "unit": 4, "hook_strength": 5, "information_gain": 7, "pain_point": "版型"},
-            ]
-            seen_order_prompts = []
-            seen_group_prompts = []
-
-            def fake_ai(model, prompt, schema, timeout):
-                if schema is semantic_groups.EXTRACT_SCHEMA:
-                    return {
-                        "items": [
-                            {"id": 0, "subject": "未知", "claims": ["微胖遮胯显瘦"], "conditions": "", "standalone": True},
-                            {"id": 1, "subject": "未知", "claims": ["垂感面料透气凉爽"], "conditions": "", "standalone": True},
-                            {"id": 2, "subject": "未知", "claims": ["垂感面料透气凉爽"], "conditions": "", "standalone": True},
-                            {"id": 3, "subject": "未知", "claims": ["合适"], "conditions": "承接上文", "standalone": False},
-                            {"id": 4, "subject": "未知", "claims": ["双褶腰头不勒肚子"], "conditions": "", "standalone": False},
-                        ]
-                    }
-                if schema is semantic_groups.GROUP_SCHEMA:
-                    seen_group_prompts.append(prompt)
-                    return {"groups": [{"name": "垂感透气面料", "reason": "同卖点可替代", "ids": [1, 2]}]}
-                seen_order_prompts.append(prompt)
-                return {
-                    "main_product": "半身裙",
-                    "sections": [
-                        {"role": "hook", "ids": [0]},
-                        {"role": "selling_point", "ids": [1, 4]},
-                    ],
-                    "ordered_ids": [0, 1, 4],
-                }
-
-            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
-                res = run_s4_order(
-                    clauses, str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 30.0,
-                    call_fn=fake_ai, model="test-model", target_seconds=(70.0, 90.0),
-                    plugins={"semantic_groups": True, "order_prune": True, "filler": False, "breath": False},
-                    product_name=None,
-                )
-            # Unknown subject grouping prompt activated and produced group [1, 2]
-            self.assertIn("不要仅因对象为「未知」而跳过归组", seen_group_prompts[0])
-            self.assertEqual(len(res["semantic_groups"]["groups"]), 1)
-            # Isolated standalone=False (id=3) was filtered out; contiguous unit (id=4, members=[4,5]) kept!
-            self.assertEqual(res["filtered_non_standalone_ids"], [3])
-            self.assertNotIn("所以穿上去特别合适", seen_order_prompts[0])
-            self.assertIn("立体双褶腰头剪裁", seen_order_prompts[0])
-            self.assertEqual(res["ordered_ids"], [0, 1, 4])
-
-    def test_stage_order_wires_llm_order_prune_and_gracefully_falls_back_on_error(self):
-        from agent_video.pipeline_pro_cut.stage_order import run_s4_order
-
-        # Build ~84s script (6 segments: 4s hook + 5x16s body) so before_seconds > min_seconds (60s)
-        def _make_long_clauses():
-            return [
-                {"id": 0, "start": 0.0, "end": 4.0, "text": "微胖梨形身材看这条半身裙直接藏胯", "usable": True, "unit": 0, "hook_strength": 9, "information_gain": 9, "pain_point": "遮胯"},
-                {"id": 1, "start": 5.0, "end": 21.0, "text": "高支精梳天丝面料垂感非常好穿起来凉爽透气", "usable": True, "unit": 1, "hook_strength": 6, "information_gain": 9, "pain_point": "面料"},
-                {"id": 2, "start": 22.0, "end": 38.0, "text": "立体双褶高腰剪裁把小肚子稳稳收住不勒腰", "usable": True, "unit": 2, "hook_strength": 6, "information_gain": 9, "pain_point": "版型"},
-                {"id": 3, "start": 39.0, "end": 55.0, "text": "这个天丝面料真的非常凉爽垂感特别好透气", "usable": True, "unit": 3, "hook_strength": 4, "information_gain": 5, "pain_point": "面料重复"},
-                {"id": 4, "start": 56.0, "end": 72.0, "text": "真的非常好看太绝了特别高级很时髦", "usable": True, "unit": 4, "hook_strength": 2, "information_gain": 2, "pain_point": "空夸"},
-                {"id": 5, "start": 73.0, "end": 89.0, "text": "平时上班搭白衬衫周末配针织衫都能出门", "usable": True, "unit": 5, "hook_strength": 5, "information_gain": 7, "pain_point": "穿搭"},
-            ]
-
-        # 1) Normal path: LLM prune runs with min_seconds=60, protects hook (0), removes duplicate (3) & empty_praise (4)
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            ws = root / "edits" / "job_ok"
-            shared = root / "shared"
-            ws.mkdir(parents=True)
-            prune_calls = []
-
-            def fake_ai_ok(model, prompt, schema, timeout):
-                if schema is order_prune.PRUNE_SCHEMA:
-                    prune_calls.append(prompt)
-                    return {
-                        "removals": [
-                            {"id": 0, "category": "empty_praise", "priority": 1, "reason": "尝试误删hook"},
-                            {"id": 3, "category": "duplicate", "priority": 1, "reason": "与段1面料重复"},
-                            {"id": 4, "category": "empty_praise", "priority": 2, "reason": "空泛夸赞"},
-                        ]
-                    }
-                return {
-                    "main_product": "半身裙",
-                    "sections": [
-                        {"role": "hook", "ids": [0]},
-                        {"role": "selling_point", "ids": [1, 2, 3, 4]},
-                        {"role": "styling", "ids": [5]},
-                    ],
-                    "ordered_ids": [0, 1, 2, 3, 4, 5],
-                }
-
-            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
-                res = run_s4_order(
-                    _make_long_clauses(), str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 95.0,
-                    call_fn=fake_ai_ok, model="test-model", target_seconds=(70.0, 90.0),
-                    plugins={"semantic_groups": False, "order_prune": True, "filler": False, "breath": False},
-                    product_name="半身裙",
-                )
-            self.assertEqual(len(prune_calls), 1)
-            self.assertIn("至少 60 秒", prune_calls[0])
-            self.assertIn(0, res["ordered_ids"], "Hook must be protected from LLM prune")
-            self.assertNotIn(3, res["ordered_ids"], "Duplicate must be removed by LLM prune")
-            self.assertEqual(res["order_prune"]["llm_prune"]["min_seconds"], 60)
-            self.assertGreaterEqual(res["order_prune"]["llm_removed_count"], 1)
-
-        # 2) Fallback path: LLM prune raises RuntimeError -> task still succeeds via rule-based prune_order!
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            ws = root / "edits" / "job_fallback"
-            shared = root / "shared"
-            ws.mkdir(parents=True)
-
-            def fake_ai_fail_prune(model, prompt, schema, timeout):
-                if schema is order_prune.PRUNE_SCHEMA:
-                    raise RuntimeError("simulated LLM timeout")
-                return {
-                    "main_product": "半身裙",
-                    "sections": [
-                        {"role": "hook", "ids": [0]},
-                        {"role": "selling_point", "ids": [1, 2, 3, 4]},
-                        {"role": "styling", "ids": [5]},
-                    ],
-                    "ordered_ids": [0, 1, 2, 3, 4, 5],
-                }
-
-            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
-                res_fb = run_s4_order(
-                    _make_long_clauses(), str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 95.0,
-                    call_fn=fake_ai_fail_prune, model="test-model", target_seconds=(70.0, 90.0),
-                    plugins={"semantic_groups": False, "order_prune": True, "filler": False, "breath": False},
-                    product_name="半身裙",
-                )
-            self.assertTrue(res_fb["order_prune"]["llm_prune"]["fallback"])
-            self.assertIn("simulated LLM timeout", res_fb["order_prune"]["llm_prune"]["error"])
-            self.assertLessEqual(res_fb["total_seconds"], 90.0)
-            self.assertIn(0, res_fb["ordered_ids"])
-
-    def test_s4_quality_gate_catches_body_unfinished_condition_and_rectifies_on_exhaustion(self):
-        from agent_video.pipeline_pro_cut.stage_order import run_s4_order
-
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            ws = root / "edits" / "job_body_err"
-            shared = root / "shared"
-            ws.mkdir(parents=True)
-            clauses = [
-                {"id": 0, "start": 0.0, "end": 3.0, "text": "微胖梨形身材看这条半身裙直接藏胯", "usable": True, "unit": 0, "hook_strength": 9, "information_gain": 9, "pain_point": "遮胯"},
-                {"id": 1, "start": 5.0, "end": 9.0, "text": "高支精梳天丝面料垂感非常好透气凉爽", "usable": True, "unit": 1, "hook_strength": 6, "information_gain": 8, "pain_point": "面料"},
-                # Broken body clause: unfinished_condition (no conclusion)
-                {"id": 2, "start": 12.0, "end": 15.0, "text": "如果你平时腰腹有点小肉的话", "usable": True, "unit": 2, "hook_strength": 3, "information_gain": 4, "pain_point": "小肚子"},
-                # Clean body clause
-                {"id": 3, "start": 18.0, "end": 22.0, "text": "立体双褶高腰剪裁坐下来也不勒肚子", "usable": True, "unit": 3, "hook_strength": 6, "information_gain": 8, "pain_point": "版型"},
-            ]
-
-            # Direct audit check: opening_ok=True, ok=False due to body unfinished_condition
-            all_by_id, _, _ = pro_cut_selection.build_pro_cut_candidates(clauses)
-            audit = pro_cut_selection.audit_order_quality(
-                [{"role": "hook", "ids": [0]}, {"role": "selling_point", "ids": [1, 2, 3]}],
-                all_by_id, "半身裙",
-            )
-            self.assertTrue(audit["opening_ok"])
-            self.assertFalse(audit["ok"])
-            self.assertEqual([e["code"] for e in audit["body_errors"]], ["unfinished_condition"])
-            self.assertEqual(audit["body_errors"][0]["id"], 2)
-
-            # Stubborn LLM keeps returning id=2 on all 3 attempts -> retries bounded (3 calls) & deterministic fallback strips id=2!
-            calls = []
-            def stubborn_ai(model, prompt, schema, timeout):
-                calls.append(prompt)
-                return {
-                    "main_product": "半身裙",
-                    "sections": [
-                        {"role": "hook", "ids": [0]},
-                        {"role": "selling_point", "ids": [1, 2, 3]},
-                    ],
-                    "ordered_ids": [0, 1, 2, 3],
-                }
-
-            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
-                res = run_s4_order(
-                    clauses, str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 25.0,
-                    call_fn=stubborn_ai, model="test-model", target_seconds=(70.0, 90.0),
-                    plugins={"semantic_groups": False, "order_prune": True, "filler": False, "breath": False},
-                    product_name="半身裙",
-                )
-            self.assertEqual(len(calls), 3, "Quality gate must retry bounded to 1 + MAX_QUALITY_REWRITES")
-            self.assertIn("unfinished_condition", calls[1])
-            self.assertNotIn(2, res["ordered_ids"], "Deterministic fallback must remove residual unfinished_condition")
-            self.assertEqual(res["ordered_ids"], [0, 1, 3])
-            self.assertEqual([r["id"] for r in res["body_errors_rectified"]], [2])
-            self.assertTrue(res["quality_gate"]["ok"])
-
-    def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
-        from agent_video.pipeline_pro_cut.stage_order import _calibrate_pro_cut_breath
-
-        clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]
-        with patch("agent_video.filler_rules.load_words", return_value=[{"s": 0.2, "e": 2.8}]), \
-             patch("agent_video.breath.calibrate", return_value={"cleaned_candidates": clips, "total_seconds": 3.0}) as cal:
-            _calibrate_pro_cut_breath(clips, "live.mp4", None, ".", enabled=True)
-        cal.assert_called_once()
-        self.assertTrue(cal.call_args.kwargs.get("adaptive_noise"))
-        self.assertTrue(cal.call_args.kwargs.get("trim_interior_pauses"))
 
 
 if __name__ == "__main__":

@@ -20,13 +20,13 @@ CLEAN_CUT_STAGES = [
 PRO_CUT_STAGE_NAMES = {
     "asr": "语音转写与切分",
     "filter": "规则粗筛",
-    "judge": "爆款精剪 语义评分判定",
-    "order": "爆款精剪 黄金钩子编排",
+    "judge": "爆款精剪 一洗全文粗捞",
+    "order": "爆款精剪 二洗重排与三洗终审",
     "render": "爆款精剪 渲染与后处理",
 }
 
-PRO_CUT_DEFAULT_TARGET = (70.0, 90.0)
-PRO_CUT_DEFAULT_TARGET_STR = "70-90"
+PRO_CUT_DEFAULT_TARGET = (80.0, 100.0)
+PRO_CUT_DEFAULT_TARGET_STR = "80-100"
 
 
 def normalize_version(value: object = None) -> str:

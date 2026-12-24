@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-ANGLES: tuple[str, ...] = ("身材痛点", "显瘦反差", "场景穿搭", "版型面料细节")
 _LOCK = threading.RLock()
 
 
@@ -77,16 +76,10 @@ def record_edit_history(shared_dir: Path, *,
     return entry
 
 
-def choose_angle(entries: list[dict[str, Any]], explicit_angle: str | None = None) -> str:
-    """选择本轮切入角度：支持显式指定，否则按固定四角度自动轮换。"""
-    if explicit_angle and str(explicit_angle).strip():
-        return str(explicit_angle).strip()
-    return ANGLES[len(entries) % len(ANGLES)]
-
-
 def used_hook_signatures(entries: list[dict[str, Any]]) -> dict[str, Any]:
     first_ids: set[int] = set()
     first_members: set[int] = set()
+    all_hook_ids: set[int] = set()
     combos: set[tuple[int, ...]] = set()
     member_combos: set[tuple[int, ...]] = set()
     first_usage_counts: dict[int, int] = {}
@@ -97,14 +90,17 @@ def used_hook_signatures(entries: list[dict[str, Any]]) -> dict[str, Any]:
         if h_ids:
             first_ids.add(h_ids[0])
             combos.add(tuple(h_ids))
+            all_hook_ids.update(h_ids)
             first_usage_counts[h_ids[0]] = first_usage_counts.get(h_ids[0], 0) + 1
         if h_members:
             first_members.add(h_members[0])
             member_combos.add(tuple(h_members))
+            all_hook_ids.update(h_members)
             member_usage_counts[h_members[0]] = member_usage_counts.get(h_members[0], 0) + 1
     return {
         "first_ids": first_ids,
         "first_members": first_members,
+        "all_hook_ids": all_hook_ids,
         "combos": combos,
         "member_combos": member_combos,
         "first_usage_counts": first_usage_counts,
@@ -112,66 +108,31 @@ def used_hook_signatures(entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def filter_hooks_against_history(hook_candidates: list[dict[str, Any]],
-                                 entries: list[dict[str, Any]]
-                                 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """硬排除历史用过的 Hook 首段；池子耗尽时按最少使用次数轮换，绝不崩溃。"""
-    if not hook_candidates:
-        return [], {"exhausted": False, "excluded_count": 0, "note": ""}
+def resolve_used_hook_ids(entries: list[dict[str, Any]],
+                          pool_clauses: list[dict[str, Any]]
+                          ) -> tuple[list[int], dict[str, Any]]:
+    """提取本素材历史上已用于开头的子句 ID（防撞车）；若池子耗尽则优雅轮换不崩溃。"""
+    if not entries or not pool_clauses:
+        return [], {"exhausted": False, "used_hook_ids": [], "note": ""}
 
+    pool_ids = {int(c["id"]) for c in pool_clauses}
     sigs = used_hook_signatures(entries)
-    first_ids = sigs["first_ids"]
-    first_members = sigs["first_members"]
-    member_counts = sigs["member_usage_counts"]
-    id_counts = sigs["first_usage_counts"]
+    used_in_pool = sorted(sigs["all_hook_ids"].intersection(pool_ids))
 
-    def _usage(cand: dict[str, Any]) -> int:
-        members = cand.get("members") or [cand["id"]]
-        first_member = int(members[0])
-        return max(id_counts.get(int(cand["id"]), 0), member_counts.get(first_member, 0))
-
-    fresh: list[dict[str, Any]] = []
-    for cand in hook_candidates:
-        members = cand.get("members") or [cand["id"]]
-        if int(cand["id"]) in first_ids or int(members[0]) in first_members:
-            continue
-        fresh.append(cand)
-
-    if fresh:
-        return fresh, {
+    # 只要池中仍有 >= 2 条未作为开头使用过的子句，硬排除全部历史开头 ID
+    if len(pool_ids) - len(used_in_pool) >= 2:
+        return used_in_pool, {
             "exhausted": False,
-            "excluded_count": len(hook_candidates) - len(fresh),
-            "used_hook_combos": [list(c) for c in sorted(sigs["combos"])],
+            "used_hook_ids": used_in_pool,
             "note": "",
         }
 
-    # 所有高分 Hook 都已被使用过：按最少使用次数轮换，优先保留使用次数最少的档位
-    min_use = min(_usage(c) for c in hook_candidates)
-    rotated = [c for c in hook_candidates if _usage(c) == min_use]
-    rotated.sort(key=lambda c: (-int(c.get("hook_strength", 0)), -int(c.get("information_gain", 0)), float(c["start"])))
-    return rotated, {
+    # 池子耗尽：仅排除最近一轮的开头首句（若池子 >= 2），避免卡死并记录轮换提示
+    latest = entries[-1]
+    latest_members = [int(x) for x in (latest.get("hook_member_ids") or latest.get("hook_ids") or []) if int(x) in pool_ids]
+    rotated_exclude = latest_members[:1] if len(pool_ids) >= 2 else []
+    return rotated_exclude, {
         "exhausted": True,
-        "excluded_count": len(hook_candidates) - len(rotated),
-        "rotation_min_usage": min_use,
-        "note": f"可用高分 Hook 池已全部轮换完毕，已按最少使用次数（{min_use} 次）自动轮换复用",
+        "used_hook_ids": rotated_exclude,
+        "note": "同素材历史开头池已轮换完毕，本轮仅避开上一条开头并自动轮换复用",
     }
-
-
-def body_usage_counts(body_candidates: list[dict[str, Any]],
-                      entries: list[dict[str, Any]]) -> dict[int, int]:
-    """统计每个正文候选在历史成片中被使用的次数（用于软排除/降权）。"""
-    member_freq: dict[int, int] = {}
-    id_freq: dict[int, int] = {}
-    for entry in entries:
-        for cid in entry.get("ordered_ids") or []:
-            id_freq[int(cid)] = id_freq.get(int(cid), 0) + 1
-        for mid in entry.get("ordered_member_ids") or entry.get("ordered_ids") or []:
-            member_freq[int(mid)] = member_freq.get(int(mid), 0) + 1
-    result: dict[int, int] = {}
-    for cand in body_candidates:
-        cid = int(cand["id"])
-        members = [int(m) for m in (cand.get("members") or [cid])]
-        count = max([id_freq.get(cid, 0)] + [member_freq.get(m, 0) for m in members])
-        if count > 0:
-            result[cid] = count
-    return result

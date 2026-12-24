@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""爆款精剪（pro_cut）独立管线入口（薄编排层，不修改原 V1 任何逻辑与默认配置）。"""
+"""爆款精剪（pro_cut）独立管线入口：三洗漏斗（一洗全文粗捞 → 二洗导演精剪重排 → 三洗观众终审）。"""
 from __future__ import annotations
 
 import copy
@@ -11,13 +11,8 @@ from typing import Any, Callable
 from ..pipeline.ai import DEFAULT_TIMEOUT, ai_call
 from ..pipeline.errors import PipelineError
 from ..pipeline.filter import activate_account_vocab
-from ..pipeline.run import (
-    DEFAULT_JUDGE_BATCH,
-    _judge_concurrency,
-    _judge_retries,
-)
+from ..pipeline.run import _judge_retries
 from ..pipeline.split import DEFAULT_MAX_DURATION, DEFAULT_MIN_DURATION
-from ..pipeline.units import DEFAULT_MERGE_MAX, DEFAULT_MERGE_MIN
 from ..pipeline_plugins import SEMANTIC_IDS
 from . import cache
 from .config import (
@@ -25,23 +20,13 @@ from .config import (
     StageCallback,
     consume_rerun_flags,
     dump_json,
-    load_required,
     load_pro_cut_job_config,
+    load_required,
     resolve_plugins,
 )
 from .stage_order import run_s4_order
 from .stage_render import restore_order_clips, run_s6_render
-from .stages_prepare import run_s1_with_cache, run_s2_filter, run_s3_judge
-
-
-def _resolve_runtime_params(merge_min, merge_max, judge_batch, judge_concurrency, judge_retries):
-    return (
-        float(os.environ.get("PIPELINE_MERGE_MIN") or DEFAULT_MERGE_MIN) if merge_min is None else float(merge_min),
-        float(os.environ.get("PIPELINE_MERGE_MAX") or DEFAULT_MERGE_MAX) if merge_max is None else float(merge_max),
-        int(os.environ.get("PIPELINE_JUDGE_BATCH") or DEFAULT_JUDGE_BATCH) if judge_batch is None else int(judge_batch),
-        _judge_concurrency(os.environ.get("PIPELINE_JUDGE_CONCURRENCY")) if judge_concurrency is None else int(judge_concurrency),
-        _judge_retries(os.environ.get("PIPELINE_JUDGE_RETRIES")) if judge_retries is None else int(judge_retries),
-    )
+from .stages_prepare import run_s1_with_cache, run_s2_filter, run_s3_wash1
 
 
 def run_pipeline_stage(media: str, workdir: str, stage: str, *,
@@ -70,8 +55,11 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
                        dedup_visual: bool | None = None,
                        postprocess_enabled: bool | None = None,
                        job_id: str | None = None) -> dict[str, Any]:
-    """爆款精剪（pro_cut）单节点重跑（filter / judge / claim_extract / claim_group / order / render）。"""
-    if stage not in {"filter", "judge", "order", "render"} | SEMANTIC_IDS:
+    """爆款精剪（pro_cut）单节点重跑（filter / judge / order / render）。"""
+    _ = (merge_min, merge_max, judge_batch, judge_concurrency)
+    if stage in SEMANTIC_IDS:
+        raise PipelineError("爆款精剪三洗漏斗已取消旧语义归组节点，请直接重跑 order 节点")
+    if stage not in {"filter", "judge", "order", "render"}:
         raise PipelineError(f"爆款精剪不支持单节点重跑：{stage}")
 
     media = os.path.abspath(media)
@@ -83,9 +71,7 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
     resolved_plugins = resolve_plugins(job_cfg, plugins)
     shared = cache.resolve_shared_dir(workdir, shared_dir)
     model = ai_model or os.environ.get("PIPELINE_AI_MODEL") or "auto"
-    m_min, m_max, j_batch, j_conc, j_ret = _resolve_runtime_params(
-        merge_min, merge_max, judge_batch, judge_concurrency, judge_retries
-    )
+    j_ret = _judge_retries(os.environ.get("PIPELINE_JUDGE_RETRIES")) if judge_retries is None else int(judge_retries)
     source_name = virtual_timeline.title if virtual_timeline is not None else media
 
     if stage == "filter":
@@ -113,30 +99,33 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
             json.loads(Path(pinyin_path).read_text(encoding="utf-8"))
             if os.path.isfile(pinyin_path) else {"revision": "unknown", "rules": []}
         )
-        # 爆款精剪单节点重跑 judge 默认强制刷新：清 judge.checkpoint.json 并绕过 shared/s3/ 旧缓存
+        # 单节点重跑 judge 默认强制刷新一洗缓存
         refresh = True if force_refresh_s3 is None else bool(force_refresh_s3)
         if rerun_flags.get("force_refresh_s3"):
             refresh = True
-        judged, units, judge_calls, s3_status = run_s3_judge(
+        judged, wash1_meta, judge_calls, s3_status = run_s3_wash1(
             clauses, workdir, shared, source_name, duration, pinyin_snapshot,
             call_fn=ai_call, model=model, product_name=product_name,
-            ai_timeout=ai_timeout, merge_min=m_min, merge_max=m_max,
-            judge_batch=j_batch, judge_concurrency=j_conc, judge_retries=j_ret,
+            ai_timeout=ai_timeout, judge_retries=j_ret,
             force_refresh_s3=refresh, on_stage=on_stage,
         )
         return {
             "stage": stage, "pipeline_version": "pro_cut",
-            "usable": len(judged), "units": len(units),
-            "ai_calls": judge_calls, "s3_cache": s3_status,
+            "usable": len(judged),
+            "pool_seconds": wash1_meta["pool_seconds"],
+            "main_product": wash1_meta["main_product"],
+            "core_selling_points": wash1_meta["core_selling_points"],
+            "ai_calls": judge_calls,
+            "s3_cache": s3_status,
         }
 
     if stage == "render":
-        judged_data = load_required(os.path.join(workdir, "timeline.json"), "S3 AI 判定数据")
+        judged_data = load_required(os.path.join(workdir, "timeline.json"), "一洗全文粗捞数据")
         clauses = copy.deepcopy(judged_data["clauses"])
         usable = [c for c in clauses if c.get("usable")]
         order_path = os.path.join(workdir, "order.json")
         if not os.path.isfile(order_path):
-            raise PipelineError("爆款精剪 S4 排序结果不存在，请先执行 S4 编排")
+            raise PipelineError("爆款精剪 S4 编排结果不存在，请先执行 S4 编排")
         order_data = json.loads(Path(order_path).read_text(encoding="utf-8"))
         clips = restore_order_clips(order_data)
         post_cfg = job_cfg.get("postprocess")
@@ -160,11 +149,9 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
             project_root=project_root, on_stage=on_stage,
         )
 
-    # claim_extract / claim_group / order
-    judged_data = load_required(os.path.join(workdir, "timeline.json"), "S3 AI 判定数据")
+    # stage == "order"
+    judged_data = load_required(os.path.join(workdir, "timeline.json"), "一洗全文粗捞数据")
     clauses = copy.deepcopy(judged_data["clauses"])
-    if stage in SEMANTIC_IDS and not resolved_plugins.get("semantic_groups", True):
-        raise PipelineError("该任务已关闭语义归组插件，请重新执行 S4")
     return run_s4_order(
         clauses, workdir, shared, media, source_name,
         float(judged_data.get("duration") or 0.0),
@@ -173,7 +160,7 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
         angle=angle or job_cfg.get("angle"),
         job_id=job_id or job_cfg.get("job_id") or Path(workdir).name,
         ai_timeout=ai_timeout, virtual_timeline=virtual_timeline,
-        stop_after=stage if stage in SEMANTIC_IDS else None,
+        wash1_meta=judged_data.get("wash1"),
         on_stage=on_stage,
     )
 
@@ -211,7 +198,8 @@ def run_pipeline(media: str, workdir: str, *,
                  dedup_visual: bool | None = None,
                  postprocess_enabled: bool | None = None,
                  job_id: str | None = None) -> dict[str, Any]:
-    """执行完整爆款精剪（pro_cut）管线：S1(共享缓存) → S2 → S3(共享缓存) → S3.5 → S4(黄金3秒/防撞车/去水/气口) → S6(去重渲染+后处理)。"""
+    """执行完整爆款精剪（pro_cut）三洗漏斗管线：S1(共享缓存) → S2(硬滤) → 一洗(共享缓存) → 二洗重排 + 三洗终审 + 自然合并/气口 → S6(去重渲染+后处理)。"""
+    _ = (merge_min, merge_max, judge_batch, judge_concurrency)
     media = os.path.abspath(media)
     workdir = os.path.abspath(workdir)
     os.makedirs(workdir, exist_ok=True)
@@ -222,9 +210,7 @@ def run_pipeline(media: str, workdir: str, *,
     resolved_plugins = resolve_plugins(job_cfg, plugins)
     shared = cache.resolve_shared_dir(workdir, shared_dir)
     model = ai_model or os.environ.get("PIPELINE_AI_MODEL") or "auto"
-    m_min, m_max, j_batch, j_conc, j_ret = _resolve_runtime_params(
-        merge_min, merge_max, judge_batch, judge_concurrency, judge_retries
-    )
+    j_ret = _judge_retries(os.environ.get("PIPELINE_JUDGE_RETRIES")) if judge_retries is None else int(judge_retries)
     source_name = virtual_timeline.title if virtual_timeline is not None else media
 
     refresh_s1 = bool(force_refresh or force_refresh_s1 or job_cfg.get("force_refresh") or job_cfg.get("force_refresh_s1"))
@@ -242,7 +228,7 @@ def run_pipeline(media: str, workdir: str, *,
         force_refresh_s1=refresh_s1, on_stage=on_stage,
     )
     duration = float(timeline.get("duration") or 0.0)
-    timeline_extra = {k: v for k, v in timeline.items() if k not in {"source", "duration", "clauses"}}
+    timeline_extra = {k: v for k, v in timeline.items() if k not in {"source", "duration", "clauses", "wash1"}}
 
     _, pinyin_snapshot = run_s2_filter(
         clauses, workdir, source_name, duration,
@@ -251,11 +237,10 @@ def run_pipeline(media: str, workdir: str, *,
         on_stage=on_stage,
     )
 
-    judged, units, judge_calls, s3_status = run_s3_judge(
+    judged, wash1_meta, judge_calls, s3_status = run_s3_wash1(
         clauses, workdir, shared, source_name, duration, pinyin_snapshot,
         call_fn=ai_call, model=model, product_name=product_name,
-        ai_timeout=ai_timeout, merge_min=m_min, merge_max=m_max,
-        judge_batch=j_batch, judge_concurrency=j_conc, judge_retries=j_ret,
+        ai_timeout=ai_timeout, judge_retries=j_ret,
         force_refresh_s3=refresh_s3, timeline_extra=timeline_extra,
         on_stage=on_stage,
     )
@@ -267,7 +252,8 @@ def run_pipeline(media: str, workdir: str, *,
         angle=angle or job_cfg.get("angle"),
         job_id=job_id or job_cfg.get("job_id") or Path(workdir).name,
         ai_timeout=ai_timeout, virtual_timeline=virtual_timeline,
-        timeline_extra=timeline_extra, on_stage=on_stage,
+        timeline_extra=timeline_extra, wash1_meta=wash1_meta,
+        on_stage=on_stage,
     )
 
     post_cfg = job_cfg.get("postprocess")
@@ -293,10 +279,7 @@ def run_pipeline(media: str, workdir: str, *,
         project_root=project_root,
         cache_status={"s1": s1_status, "s3": s3_status},
         extra_manifest={
-            "sentence_units": len(units),
-            "merge_seconds": {"min": m_min, "max": m_max},
-            "judge_batch": j_batch,
-            "judge_concurrency": j_conc,
+            "architecture": "3wash-funnel-v1",
             "judge_retries": j_ret,
             "transcript_words": len(words) if words is not None else sum(len(c.get("text", "")) for c in clauses),
         },
