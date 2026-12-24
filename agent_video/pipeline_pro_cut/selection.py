@@ -761,11 +761,155 @@ def restore_local_chronology(sections: list[dict[str, Any]],
     return working, ordered, fixes
 
 
+_CONTENT_STOP_CHARS = frozenset(
+    "的了啊呀呢吧嘛就是这个那个我们你们大家姐妹宝贝宝宝衣服件条非常特别真的其实因为所以然后如果可以这种那种一个一下这里那里它她他我你都也就会还有跟和很太更最"
+)
+
+# 通用技术/量化参数特征提取（绝不写死任何具体商品名）
+_UNIT_SPEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("细度参数对比", re.compile(r"(?:\d+(?:\.\d+)?\s*(?:微米|毂米|维米)|细度|直径|\d+\s*米(?:左右|区间|到\d+米))")),
+    ("成分配比", re.compile(r"(?:配比|成分|\d+\s*(?:跟|和|\/)\s*\d+)")),
+    ("年产稀缺度", re.compile(r"(?:年产量|产量|1\s*%?\s*到\s*5\s*%|1\s*到\s*5\s*头)")),
+    ("片数切缝剪裁", re.compile(r"(?:切缝|\d+\s*张?片)")),
+    ("织法重纬工艺", re.compile(r"(?:[三四]重[纬位]|高支高密|重[锦景紧])")),
+    ("刺绣钉珠工序", re.compile(r"(?:珠管绣|钻绣|双工序|两个工序)")),
+    ("保暖温标", re.compile(r"(?:零下\s*\d+|保暖)")),
+    ("抗起球实测", re.compile(r"(?:起球|不起球)")),
+    ("不粘毛顺滑", re.compile(r"(?:不[黏粘]毛|打滑梯)")),
+)
+_GENERIC_NUM_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(微米|毂米|维米|厘米|公分|片|工序|重[纬位]|年|度)")
+
+
 def _char_bigrams(text: str) -> set[str]:
     cleaned = _PUNCT_STRIP_RE.sub("", str(text or ""))
     if len(cleaned) < 2:
         return set()
     return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)}
+
+
+def _content_bigrams(text: str) -> set[str]:
+    cleaned = "".join(ch for ch in _PUNCT_STRIP_RE.sub("", str(text or "")) if ch not in _CONTENT_STOP_CHARS)
+    if len(cleaned) < 2:
+        return set()
+    return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)}
+
+
+def _extract_spec_topics(text: str) -> set[str]:
+    raw = str(text or "")
+    topics: set[str] = set()
+    for label, pat in _UNIT_SPEC_PATTERNS:
+        if pat.search(raw):
+            topics.add(label)
+    for num, unit in _GENERIC_NUM_UNIT_RE.findall(raw):
+        norm_unit = "微米" if unit in {"微米", "毂米", "维米"} else ("重纬" if unit.startswith("重") else ("厘米" if unit == "公分" else unit))
+        topics.add(f"{num}{norm_unit}")
+    return topics
+
+
+def detect_cross_segment_repetitions(merged_clips: list[dict[str, Any]],
+                                     *,
+                                     min_cluster_clips: int = 3,
+                                     max_topic_seconds: float = 28.0) -> list[dict[str, Any]]:
+    """通用全片跨段同卖点复读检测（支持非相邻段落聚类，不写死任何商品名）。
+
+    触发条件（满足任一即告警）：
+    1) 全片 >= min_cluster_clips (默认 3) 个合并段落落入同一细分卖点聚类；
+    2) 同一细分卖点聚类跨段累计总时长 > max_topic_seconds (默认 28.0s)；
+    3) 相邻两段词面 2-gram Jaccard >= 0.35（相邻复读）。
+    """
+    n = len(merged_clips)
+    if n < 2:
+        return []
+
+    raw_bgs = [_char_bigrams(c.get("text") or "") for c in merged_clips]
+    content_bgs = [_content_bigrams(c.get("text") or "") for c in merged_clips]
+    spec_sets = [_extract_spec_topics(c.get("text") or "") for c in merged_clips]
+
+    # 构建相似边（支持全片任意两段非相邻连边）
+    adj: list[set[int]] = [set() for _ in range(n)]
+    pair_labels: dict[tuple[int, int], set[str]] = {}
+    adjacent_pairs: list[tuple[int, int]] = []
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            shared_specs = spec_sets[i].intersection(spec_sets[j])
+            c_inter = len(content_bgs[i].intersection(content_bgs[j]))
+            c_union = len(content_bgs[i].union(content_bgs[j]))
+            c_jaccard = c_inter / max(1, c_union)
+            c_overlap = c_inter / max(1, min(len(content_bgs[i]), len(content_bgs[j]))) if (content_bgs[i] and content_bgs[j]) else 0.0
+
+            r_inter = len(raw_bgs[i].intersection(raw_bgs[j]))
+            r_union = len(raw_bgs[i].union(raw_bgs[j]))
+            r_jaccard = r_inter / max(1, r_union)
+
+            # 判定是否属于同一细分卖点：
+            # - 共享明确技术/参数维度（如“细度参数对比”）且具备语义关联，或共享 >=2 个量化规格特征
+            # - 或去停用词后 2-gram 高度重合（Jaccard >= 0.25 或 overlap >= 0.45 且共享 >= 4 个词元）
+            named_specs = {s for s in shared_specs if not s[0].isdigit()}
+            same_subtopic = (
+                bool(named_specs and (c_inter >= 2 or len(shared_specs) >= 2))
+                or len(shared_specs) >= 2
+                or c_jaccard >= 0.25
+                or (c_overlap >= 0.45 and c_inter >= 4)
+            )
+            if same_subtopic:
+                adj[i].add(j)
+                adj[j].add(i)
+                pair_labels[(i, j)] = named_specs or shared_specs
+            if j == i + 1 and (r_jaccard >= 0.35 or same_subtopic):
+                adjacent_pairs.append((i, j))
+
+    # 连通分量聚类
+    visited: set[int] = set()
+    alerts: list[dict[str, Any]] = []
+    clustered_indices: set[int] = set()
+    for start in range(n):
+        if start in visited or not adj[start]:
+            continue
+        stack = [start]
+        comp: list[int] = []
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            comp.append(cur)
+            stack.extend(adj[cur] - visited)
+        comp.sort()
+        total_dur = round(sum(_duration(merged_clips[k]) for k in comp), 1)
+        if len(comp) >= min_cluster_clips or total_dur > max_topic_seconds + 1e-6:
+            labels: set[str] = set()
+            for a_idx in range(len(comp)):
+                for b_idx in range(a_idx + 1, len(comp)):
+                    labels.update(pair_labels.get((comp[a_idx], comp[b_idx]), set()))
+            topic_desc = "/".join(sorted(labels)[:2]) or "同一细分卖点"
+            clip_ids = [int(merged_clips[k]["id"]) for k in comp]
+            seg_nums = [k + 1 for k in comp]
+            alerts.append({
+                "kind": "cross_segment",
+                "topic": topic_desc,
+                "clip_ids": clip_ids,
+                "seg_nums": seg_nums,
+                "total_seconds": total_dur,
+                "count": len(comp),
+            })
+            clustered_indices.update(comp)
+
+    # 若未触发大聚类，但存在相邻两段高重合复读，仍保留相邻提示
+    for i, j in adjacent_pairs:
+        if i in clustered_indices and j in clustered_indices:
+            continue
+        dur = round(_duration(merged_clips[i]) + _duration(merged_clips[j]), 1)
+        alerts.append({
+            "kind": "adjacent",
+            "topic": "相邻卖点重合",
+            "clip_ids": [int(merged_clips[i]["id"]), int(merged_clips[j]["id"])],
+            "seg_nums": [i + 1, j + 1],
+            "total_seconds": dur,
+            "count": 2,
+        })
+
+    return alerts
 
 
 def build_wash3_precheck_hints(wash2_result: dict[str, Any],
@@ -793,7 +937,6 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
         ordered_ids, by_id, main_product, hook_ids=hook_ids, window_seconds=5.5,
     )
     if not has_cat and keywords:
-        # 从一洗干货池中找含品类词、非串场白、未撞车且时长 1.5-5.5s 的候选句提示给三洗
         cand_refs: list[str] = []
         for clause in pool_clauses:
             cid = int(clause["id"])
@@ -866,28 +1009,27 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
             "message": f"疑似准废话/洗护/悬空片段：{'、'.join(flagged_fluff[:6])}，请核查删除或替换",
         })
 
-    # 4) 检查相邻非连续合并段是否同卖点高重合复读
-    redundant_pairs: list[str] = []
-    redundant_ids: list[int] = []
-    for idx in range(len(merged_clips) - 1):
-        c1, c2 = merged_clips[idx], merged_clips[idx + 1]
-        bg1, bg2 = _char_bigrams(c1["text"]), _char_bigrams(c2["text"])
-        if not bg1 or not bg2:
-            continue
-        inter = len(bg1.intersection(bg2))
-        union = len(bg1.union(bg2))
-        jaccard = inter / max(1, union)
-        # 或同时包含同一核心参数对比关键词（如都讲 10微米 vs 20微米国产）
-        same_micron = ("微米" in c1["text"] and "微米" in c2["text"] and "国产" in c1["text"] and "国产" in c2["text"])
-        if jaccard >= 0.35 or same_micron:
-            redundant_ids.extend([int(c1["id"]), int(c2["id"])])
-            redundant_pairs.append(f"[{c1['id']}]↔[{c2['id']}]")
-    if redundant_pairs:
-        hints.append({
-            "severity": "INFO",
-            "type": "repetition",
-            "affected_ids": sorted(set(redundant_ids)),
-            "message": f"相邻段 {'、'.join(redundant_pairs[:4])} 卖点重合度较高，请核查是否留最强一段即可",
-        })
+    # 4) 全片跨段同卖点复读检测（覆盖非相邻多段聚类与超长单卖点，以及相邻高重合）
+    rep_alerts = detect_cross_segment_repetitions(merged_clips)
+    for alert in rep_alerts:
+        if alert["kind"] == "cross_segment":
+            seg_label = "/".join(f"段{s}(ID {cid})" for s, cid in zip(alert["seg_nums"], alert["clip_ids"]))
+            hints.append({
+                "severity": "WARN",
+                "type": "repetition",
+                "affected_ids": alert["clip_ids"],
+                "message": (
+                    f"检测到全片多个段落跨段重复同一细分卖点「{alert['topic']}」（{seg_label}，共 {alert['total_seconds']:.1f}s），"
+                    "建议只保留讲得最透的 1 段（单卖点 ≤ 25s），删掉其余重复段并从一洗剩余干货池补入尚未覆盖的核心卖点"
+                    "（如保暖/抗起球/不粘毛/工艺/版型实测维度），保持 80–100s"
+                ),
+            })
+        else:
+            hints.append({
+                "severity": "INFO",
+                "type": "repetition",
+                "affected_ids": alert["clip_ids"],
+                "message": f"相邻段 [{alert['clip_ids'][0]}]↔[{alert['clip_ids'][1]}] 卖点重合度较高，请核查是否留最强一段即可",
+            })
 
     return hints

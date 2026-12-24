@@ -738,6 +738,53 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         }
         self.assertEqual(pro_cut_selection.build_wash3_precheck_hints(clean_w2, clauses, clauses), [])
 
+    def test_cross_segment_non_adjacent_repetition_detection_and_multi_dimension_clean(self):
+        # 3 non-adjacent segments (ids 20, 40, 60) all repeating micron fineness comparison (>28s total)
+        clauses = [
+            {"id": 10, "start": 0.0, "end": 4.0, "text": "会发光的皇室婴驼毛大衣上身自带光泽感", "usable": True},
+            {"id": 20, "start": 20.0, "end": 35.0, "text": "一般国产羊驼毛细度25到55微米我们这件只有10微米直径所以特别亮", "usable": True},
+            {"id": 30, "start": 60.0, "end": 70.0, "text": "它是一粒扣直筒版型显高显瘦", "usable": True},
+            {"id": 40, "start": 100.0, "end": 112.0, "text": "它的毛细度是10微米国产羊驼毛细度20微米亮度细腻度不一样", "usable": True},
+            {"id": 50, "start": 140.0, "end": 150.0, "text": "原色生长不是染出来的深灰浅灰质感", "usable": True},
+            {"id": 60, "start": 180.0, "end": 195.0, "text": "这种稀缺原料毛的细度只有10毂米左右国产羊驼毛20微米以上完全比不了", "usable": True},
+        ]
+        wash2 = {
+            "main_product": "皇室婴驼毛大衣",
+            "sections": [
+                {"role": "hook", "topic": "发光大衣", "ids": [10]},
+                {"role": "selling_point", "topic": "正文", "ids": [20, 30, 40, 50, 60]},
+            ],
+            "ordered_ids": [10, 20, 30, 40, 50, 60],
+            "hook_ids": [10],
+            "total_seconds": 66.0,
+            "hook_seconds": 4.0,
+        }
+        hints = pro_cut_selection.build_wash3_precheck_hints(wash2, clauses, clauses)
+        rep_hints = [h for h in hints if h["type"] == "repetition" and h["severity"] == "WARN"]
+        self.assertEqual(len(rep_hints), 1)
+        self.assertEqual(rep_hints[0]["affected_ids"], [20, 40, 60])
+        self.assertIn("跨段重复", rep_hints[0]["message"])
+
+        # Multi-dimension diverse script (each dimension covered once) -> 0 repetition alerts!
+        diverse = [
+            {"id": 10, "start": 0.0, "end": 4.0, "text": "会发光的皇室婴驼毛大衣上身自带光泽感", "usable": True},
+            {"id": 20, "start": 20.0, "end": 35.0, "text": "国产羊驼毛20微米我们这件10微米细度特别丝滑", "usable": True},
+            {"id": 30, "start": 60.0, "end": 70.0, "text": "一粒扣直筒版型翻领两穿显瘦显高", "usable": True},
+            {"id": 40, "start": 100.0, "end": 110.0, "text": "零下30度大东北单穿都非常保暖", "usable": True},
+            {"id": 50, "start": 140.0, "end": 150.0, "text": "去年买到今年穿了一年完全不起球也不粘毛", "usable": True},
+        ]
+        diverse_w2 = {
+            "main_product": "皇室婴驼毛大衣",
+            "sections": [{"role": "hook", "topic": "发光大衣", "ids": [10]},
+                         {"role": "selling_point", "topic": "多维卖点", "ids": [20, 30, 40, 50]}],
+            "ordered_ids": [10, 20, 30, 40, 50],
+            "hook_ids": [10],
+            "total_seconds": 49.0,
+            "hook_seconds": 4.0,
+        }
+        diverse_hints = pro_cut_selection.build_wash3_precheck_hints(diverse_w2, diverse, diverse)
+        self.assertEqual([h for h in diverse_hints if h["type"] == "repetition"], [])
+
     def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
         clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]
         with patch("agent_video.filler_rules.load_words", return_value=[{"s": 0.2, "e": 2.8}]), \
