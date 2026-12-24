@@ -1,19 +1,98 @@
 # -*- coding: utf-8 -*-
-"""爆款精剪（pro_cut）二洗校验、三洗终审应用与连续子句自然合并。"""
+"""爆款精剪（pro_cut）二洗校验、三洗终审应用、半截残句修补与连续子句自然合并（<=1.0s）。"""
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
 
+from ..engine.scripts.textnorm import incomplete_ending
 from ..pipeline.ai import ORDER_SECTION_ROLES
 from ..pipeline.errors import AIReturnError
+from .compliance import check_pro_cut_compliance
 from .prompts import MAX_HOOK_SECONDS
 
-DEFAULT_CONTIGUOUS_MERGE_GAP = 0.5
+DEFAULT_CONTIGUOUS_MERGE_GAP = 1.0
+WASH1_REJECT_REASON = "一洗剔除（非核心卖点/答疑/场控/水话）"
+
+_TRAILING_DANGLING_TAIL_RE = re.compile(
+    r"(?:产自于|来自于|来自|属于|包括|比如|譬如|比如像|就是说|特别是|尤其是|尤其是像|"
+    r"高奢给不了你的原材料|给不了你的原材料|你像这个|像这种的话)$"
+)
+_UNFINISHED_RHETORICAL_RE = re.compile(
+    r"^所以(?:你说|你看|你想)[\u4e00-\u9fff]{3,16}(?:的[\u4e00-\u9fff]{1,6})$"
+)
+_PUNCT_STRIP_RE = re.compile(r"[\s。！？!?…，,；;：:、\"'“”‘’（）()]+")
 
 
 def _duration(item: dict[str, Any]) -> float:
     return max(0.0, float(item["end"]) - float(item["start"]))
+
+
+def has_truncated_ending(text: str) -> str | None:
+    """判断自然段末尾是否存在明显半截残句截断；无截断返回 None，有则返回截断特征。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    ending = incomplete_ending(raw)
+    if ending is not None:
+        return f"悬空连词/助词「{ending}」"
+    cleaned = _PUNCT_STRIP_RE.sub("", raw)
+    m = _TRAILING_DANGLING_TAIL_RE.search(cleaned)
+    if m:
+        return f"未说完短语「{m.group(0)}」"
+    if _UNFINISHED_RHETORICAL_RE.match(cleaned):
+        return f"未说完反问/从句「{cleaned[-10:]}」"
+    return None
+
+
+def _is_s2_usable_and_compliant(clause: dict[str, Any]) -> bool:
+    """判断某条子句是否来自 S2 合法可用池（包括一洗未选但 S2 合法的邻句）且通过合规二次过滤。"""
+    if check_pro_cut_compliance(str(clause.get("text") or "")) is not None:
+        return False
+    if clause.get("usable"):
+        return True
+    return str(clause.get("reason") or "").strip() == WASH1_REJECT_REASON
+
+
+def find_boundary_completions(ordered_ids: list[int],
+                              all_clauses: list[dict[str, Any]],
+                              *,
+                              max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                              ) -> list[dict[str, Any]]:
+    """为二洗各非连续段末尾找出紧邻的合规 S2 下句，供三洗在发现半截残句时直接补全。"""
+    if not ordered_ids or not all_clauses:
+        return []
+    sorted_all = sorted(
+        all_clauses,
+        key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
+    )
+    rank_by_id = {int(c["id"]): idx for idx, c in enumerate(sorted_all)}
+    selected_set = {int(cid) for cid in ordered_ids}
+
+    completions: list[dict[str, Any]] = []
+    seen_next_ids: set[int] = set()
+    for pos, raw_cid in enumerate(ordered_ids):
+        cid = int(raw_cid)
+        rank = rank_by_id.get(cid)
+        if rank is None or rank + 1 >= len(sorted_all):
+            continue
+        # 若下一句已被紧接着选入，则无需补全
+        next_clause = sorted_all[rank + 1]
+        next_cid = int(next_clause["id"])
+        if pos + 1 < len(ordered_ids) and int(ordered_ids[pos + 1]) == next_cid:
+            continue
+        if next_cid in selected_set or next_cid in seen_next_ids:
+            continue
+        curr_clause = sorted_all[rank]
+        gap = float(next_clause["start"]) - float(curr_clause["end"])
+        if not (-1e-6 <= gap <= max_gap + 1e-9):
+            continue
+        if not _is_s2_usable_and_compliant(next_clause):
+            continue
+        seen_next_ids.add(next_cid)
+        completions.append({"after_id": cid, "clause": next_clause})
+    return completions
 
 
 def _normalize_sections(raw_sections: Any,
@@ -21,11 +100,24 @@ def _normalize_sections(raw_sections: Any,
                         pool_by_id: dict[int, dict[str, Any]],
                         *,
                         fallback_section_map: dict[int, tuple[str, str]] | None = None
-                        ) -> tuple[list[dict[str, Any]], list[int], list[Any]]:
-    """严格校验 sections / ordered_ids，过滤所有非法/越界 ID 并全局去重保序。"""
+                        ) -> tuple[list[dict[str, Any]], list[int], list[Any], list[int]]:
+    """严格校验 sections / ordered_ids，过滤所有非法/越界 ID 与合规违规 ID，并全局去重保序。"""
     seen: set[int] = set()
     dropped_invalid: list[Any] = []
+    dropped_compliance: list[int] = []
     sections: list[dict[str, Any]] = []
+
+    def _accept(cid: Any) -> bool:
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid not in pool_by_id:
+            dropped_invalid.append(cid)
+            return False
+        if cid in seen:
+            return False
+        if check_pro_cut_compliance(str(pool_by_id[cid].get("text") or "")) is not None:
+            dropped_compliance.append(cid)
+            return False
+        seen.add(cid)
+        return True
 
     if isinstance(raw_sections, list):
         for sec in raw_sections:
@@ -38,29 +130,12 @@ def _normalize_sections(raw_sections: Any,
             raw_ids = sec.get("ids")
             if not isinstance(raw_ids, list):
                 continue
-            kept_ids: list[int] = []
-            for cid in raw_ids:
-                if not isinstance(cid, int) or isinstance(cid, bool) or cid not in pool_by_id:
-                    dropped_invalid.append(cid)
-                    continue
-                if cid in seen:
-                    continue
-                seen.add(cid)
-                kept_ids.append(cid)
+            kept_ids = [cid for cid in raw_ids if _accept(cid)]
             if kept_ids:
                 sections.append({"role": role, "topic": topic, "ids": kept_ids})
 
-    # 若 sections 为空但 ordered_ids 有效，按 ordered_ids 还原 sections
     if not sections and isinstance(raw_ordered_ids, list):
-        kept_flat: list[int] = []
-        for cid in raw_ordered_ids:
-            if not isinstance(cid, int) or isinstance(cid, bool) or cid not in pool_by_id:
-                dropped_invalid.append(cid)
-                continue
-            if cid in seen:
-                continue
-            seen.add(cid)
-            kept_flat.append(cid)
+        kept_flat = [cid for cid in raw_ordered_ids if _accept(cid)]
         if kept_flat:
             if fallback_section_map:
                 for cid in kept_flat:
@@ -80,27 +155,22 @@ def _normalize_sections(raw_sections: Any,
                 if idx < len(kept_flat):
                     sections.append({"role": "selling_point", "topic": "核心卖点", "ids": kept_flat[idx:]})
     elif isinstance(raw_ordered_ids, list):
-        # 仅记录 raw_ordered_ids 中出现的非法 ID 供审计
         for cid in raw_ordered_ids:
             if not isinstance(cid, int) or isinstance(cid, bool) or cid not in pool_by_id:
                 if cid not in dropped_invalid:
                     dropped_invalid.append(cid)
 
     if not sections:
-        return [], [], dropped_invalid
+        return [], [], dropped_invalid, dropped_compliance
 
-    # 确保第一个 section 为 hook，且 cta 若存在只出现在末尾
     if sections[0]["role"] != "hook":
         first_ids = sections[0]["ids"]
         if sum(_duration(pool_by_id[cid]) for cid in first_ids) <= MAX_HOOK_SECONDS + 2.0 or len(first_ids) <= 2:
             sections[0]["role"] = "hook"
         else:
-            hook_ids = [first_ids[0]]
-            rest_ids = first_ids[1:]
-            sections[0]["ids"] = rest_ids
-            sections.insert(0, {"role": "hook", "topic": "亮品开头", "ids": hook_ids})
+            sections[0]["ids"] = first_ids[1:]
+            sections.insert(0, {"role": "hook", "topic": "亮品开头", "ids": [first_ids[0]]})
 
-    # 若中间混有额外 hook，规范为 selling_point；非末尾 cta 规范为 styling
     for idx in range(1, len(sections)):
         if sections[idx]["role"] == "hook":
             sections[idx]["role"] = "selling_point"
@@ -108,7 +178,7 @@ def _normalize_sections(raw_sections: Any,
             sections[idx]["role"] = "styling"
 
     ordered_ids = [cid for sec in sections for cid in sec["ids"]]
-    return sections, ordered_ids, dropped_invalid
+    return sections, ordered_ids, dropped_invalid, dropped_compliance
 
 
 def validate_wash2_response(data: dict[str, Any],
@@ -116,17 +186,17 @@ def validate_wash2_response(data: dict[str, Any],
                             *,
                             product_name: str | None = None,
                             default_main_product: str = "") -> dict[str, Any]:
-    """严格校验二洗导演精剪重排返回，过滤非法 ID、去重并计算真实时长。"""
+    """严格校验二洗导演精剪重排返回，过滤非法/不合规 ID、去重并计算真实时长。"""
     if not isinstance(data, dict):
         raise AIReturnError("二洗返回不是 JSON 对象")
 
-    sections, ordered_ids, dropped_invalid = _normalize_sections(
+    sections, ordered_ids, dropped_invalid, dropped_compliance = _normalize_sections(
         data.get("sections"),
         data.get("ordered_ids"),
         pool_by_id,
     )
     if not ordered_ids:
-        raise AIReturnError("二洗未返回任何合法的干货池子句 ID")
+        raise AIReturnError("二洗未返回任何合法且合规的干货池子句 ID")
 
     raw_product = str(data.get("main_product") or "").strip()
     main_product = (
@@ -150,14 +220,17 @@ def validate_wash2_response(data: dict[str, Any],
         "hook_seconds": hook_seconds,
         "total_seconds": total_seconds,
         "dropped_invalid_ids": dropped_invalid,
+        "dropped_compliance_ids": dropped_compliance,
     }
 
 
 def apply_wash3_review(data: dict[str, Any],
                        wash2_result: dict[str, Any],
-                       pool_by_id: dict[int, dict[str, Any]]
+                       legal_by_id: dict[int, dict[str, Any]],
+                       *,
+                       target_seconds: tuple[float, float] = (80.0, 100.0)
                        ) -> tuple[list[dict[str, Any]], list[int], dict[str, Any]]:
-    """应用三洗观众终审结果：approved=True 原样放行；approved=False 校验并应用精准替换。"""
+    """应用三洗观众终审结果：approved=True 原样放行；approved=False 校验并应用精准替换/补全。"""
     if not isinstance(data, dict) or not isinstance(data.get("approved"), bool):
         raise AIReturnError("三洗终审返回缺少合法的 approved 布尔字段")
 
@@ -192,6 +265,7 @@ def apply_wash3_review(data: dict[str, Any],
                 "added_ids": [],
                 "removed_ids": [],
                 "dropped_invalid_ids": [],
+                "dropped_compliance_ids": [],
                 "before_count": len(before_ids),
                 "after_count": len(before_ids),
                 "before_seconds": round(before_seconds, 3),
@@ -204,15 +278,14 @@ def apply_wash3_review(data: dict[str, Any],
         for cid in sec["ids"]:
             fallback_map[int(cid)] = (sec["role"], str(sec.get("topic") or sec["role"]))
 
-    revised_sections, revised_ids, dropped_invalid = _normalize_sections(
+    revised_sections, revised_ids, dropped_invalid, dropped_compliance = _normalize_sections(
         data.get("revised_sections"),
         data.get("revised_ordered_ids"),
-        pool_by_id,
+        legal_by_id,
         fallback_section_map=fallback_map,
     )
 
     if not revised_ids:
-        # 三洗给出 approved=False 但未给出合法修订序列：优雅回退二洗，不破坏成片
         return (
             copy.deepcopy(wash2_result["sections"]),
             before_ids,
@@ -226,6 +299,7 @@ def apply_wash3_review(data: dict[str, Any],
                 "added_ids": [],
                 "removed_ids": [],
                 "dropped_invalid_ids": dropped_invalid,
+                "dropped_compliance_ids": dropped_compliance,
                 "before_count": len(before_ids),
                 "after_count": len(before_ids),
                 "before_seconds": round(before_seconds, 3),
@@ -233,7 +307,38 @@ def apply_wash3_review(data: dict[str, Any],
             },
         )
 
-    after_seconds = round(sum(_duration(pool_by_id[cid]) for cid in revised_ids), 3)
+    after_seconds = round(sum(_duration(legal_by_id[cid]) for cid in revised_ids), 3)
+    target_min = float(target_seconds[0])
+    # 保护门禁：若三洗修订出现大量非法 ID（如误把行号当 ID）或导致健康成片异常大幅缩水（跌破 65% 且远低于下限），安全回退二洗
+    excessive_invalid = len(dropped_invalid) >= max(4, len(revised_ids) // 3)
+    abnormal_shrink = (
+        before_seconds >= target_min * 0.85
+        and after_seconds < before_seconds * 0.65
+        and after_seconds < target_min - 10.0
+    )
+    if excessive_invalid or abnormal_shrink:
+        reason_tag = "含大量非法ID" if excessive_invalid else f"异常缩水({before_seconds:.1f}s→{after_seconds:.1f}s)"
+        return (
+            copy.deepcopy(wash2_result["sections"]),
+            before_ids,
+            {
+                "status": "fallback",
+                "approved": True,
+                "changed": False,
+                "fallback": True,
+                "verdict_summary": f"三洗修订{reason_tag}，已安全回退保留二洗完整成片",
+                "issues": issues,
+                "added_ids": [],
+                "removed_ids": [],
+                "dropped_invalid_ids": dropped_invalid,
+                "dropped_compliance_ids": dropped_compliance,
+                "before_count": len(before_ids),
+                "after_count": len(before_ids),
+                "before_seconds": round(before_seconds, 3),
+                "after_seconds": round(before_seconds, 3),
+            },
+        )
+
     before_set = set(before_ids)
     after_set = set(revised_ids)
     added_ids = [cid for cid in revised_ids if cid not in before_set]
@@ -253,12 +358,117 @@ def apply_wash3_review(data: dict[str, Any],
             "added_ids": added_ids,
             "removed_ids": removed_ids,
             "dropped_invalid_ids": dropped_invalid,
+            "dropped_compliance_ids": dropped_compliance,
             "before_count": len(before_ids),
             "after_count": len(revised_ids),
             "before_seconds": round(before_seconds, 3),
             "after_seconds": after_seconds,
         },
     )
+
+
+def repair_truncated_run_tails(sections: list[dict[str, Any]],
+                               all_clauses: list[dict[str, Any]],
+                               *,
+                               max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                               ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
+    """确定性半截残句兜底：检查每个非连续段末句是否明显截断。
+
+    - 若紧邻下一句在 S2 合法池且合规（间隔 <= max_gap 且未被使用），自动补入下一句把话说完；
+    - 否则若该截断句并非整片唯一子句，果断删掉该残句避免听感戛然而止。
+    """
+    if not sections or not all_clauses:
+        return copy.deepcopy(sections), [cid for s in sections for cid in s["ids"]], []
+
+    sorted_all = sorted(
+        all_clauses,
+        key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
+    )
+    by_id = {int(c["id"]): c for c in sorted_all}
+    rank_by_id = {int(c["id"]): idx for idx, c in enumerate(sorted_all)}
+
+    working = copy.deepcopy(sections)
+    actions: list[dict[str, Any]] = []
+
+    def _flat_ids(secs: list[dict[str, Any]]) -> list[int]:
+        return [int(cid) for s in secs for cid in s["ids"]]
+
+    def _is_followed_contiguously(cid: int, next_selected_cid: int | None) -> bool:
+        if next_selected_cid is None:
+            return False
+        r1 = rank_by_id.get(cid)
+        r2 = rank_by_id.get(next_selected_cid)
+        if r1 is None or r2 != r1 + 1:
+            return False
+        gap = float(sorted_all[r2]["start"]) - float(sorted_all[r1]["end"])
+        return -1e-6 <= gap <= max_gap + 1e-9
+
+    # 最多跑 2 轮（防止补入或删尾后新暴露一个截断句）
+    for _ in range(2):
+        flat = _flat_ids(working)
+        used = set(flat)
+        changed = False
+        flat_cursor = 0
+        new_sections: list[dict[str, Any]] = []
+        for sec in working:
+            ids = list(sec["ids"])
+            sec_len = len(ids)
+            next_after_sec = flat[flat_cursor + sec_len] if (flat_cursor + sec_len) < len(flat) else None
+            flat_cursor += sec_len
+
+            new_ids: list[int] = []
+            for idx_in_sec, cid in enumerate(ids):
+                next_cid = ids[idx_in_sec + 1] if (idx_in_sec + 1) < len(ids) else next_after_sec
+                if _is_followed_contiguously(cid, next_cid):
+                    new_ids.append(cid)
+                    continue
+                clause = by_id.get(cid)
+                if clause is None:
+                    continue
+                trunc_reason = has_truncated_ending(str(clause.get("text") or ""))
+                if trunc_reason is None:
+                    new_ids.append(cid)
+                    continue
+
+                # 尝试向后补全 1 句紧邻合规 S2 下句
+                rank = rank_by_id.get(cid)
+                completed = False
+                if rank is not None and rank + 1 < len(sorted_all):
+                    nxt = sorted_all[rank + 1]
+                    nxt_id = int(nxt["id"])
+                    gap = float(nxt["start"]) - float(clause["end"])
+                    if (nxt_id not in used
+                            and (-1e-6 <= gap <= max_gap + 1e-9)
+                            and _is_s2_usable_and_compliant(nxt)):
+                        new_ids.append(cid)
+                        new_ids.append(nxt_id)
+                        used.add(nxt_id)
+                        actions.append({
+                            "action": "completed",
+                            "id": cid,
+                            "added_id": nxt_id,
+                            "reason": trunc_reason,
+                        })
+                        completed = True
+                        changed = True
+                if not completed:
+                    # 无法合规补全：只要不会把整片清空，且不把 hook 清空（或后面有其他句可接替），删除残句
+                    if len(flat) > 1 and not (sec["role"] == "hook" and len(ids) == 1):
+                        actions.append({
+                            "action": "dropped",
+                            "id": cid,
+                            "reason": trunc_reason,
+                        })
+                        changed = True
+                    else:
+                        new_ids.append(cid)
+            if new_ids:
+                new_sections.append({**sec, "ids": new_ids})
+        working = new_sections
+        if not changed:
+            break
+
+    return working, _flat_ids(working), actions
 
 
 def _virtual_range_contiguous(virtual_timeline: Any, start: float, end: float) -> bool:
@@ -285,9 +495,9 @@ def merge_contiguous_clauses(ordered_ids: list[int],
                              max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP,
                              virtual_timeline: Any | None = None
                              ) -> list[dict[str, Any]]:
-    """连续子句自然合并：将源时间轴紧邻连续（原序紧邻递增、中间无未选/违禁句、间隔 ≤ max_gap）的相邻选中子句合并为一个自然播放段。
+    """连续子句自然合并：将源时间轴紧邻连续（原序紧邻递增、中间无未选/违禁句、间隔 ≤ max_gap，默认 1.0s）的相邻选中子句合并为一个自然播放段。
 
-    - 绝不跨越 S2 违禁词剔除句或未入选子句，避免漏放违禁词或夹带废话；
+    - 绝不跨越 S2 违禁词剔除句、合规二次拦截句或未入选子句；
     - 生成的每个播放段兼容 filler_rules、breath、restore_order_clips 与 merge/segments 渲染。
     """
     if not ordered_ids:
@@ -321,10 +531,6 @@ def merge_contiguous_clauses(ordered_ids: list[int],
         curr_rank = rank_by_id[cid]
         gap = float(clause["start"]) - float(prev_clause["end"])
 
-        # 必须满足：
-        # 1) 在源子句时间轴上紧邻递增（curr_rank == prev_rank + 1，绝不跨越任何 S2 剔除句或未选句）
-        # 2) 时间间隔在 [-1e-6, max_gap] 之间
-        # 3) 若存在虚拟时间线，合并后的区间必须可连续完整映射
         can_merge = (
             curr_rank == prev_rank + 1
             and (-1e-6 <= gap <= max_gap + 1e-9)

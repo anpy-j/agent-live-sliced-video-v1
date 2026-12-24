@@ -6,6 +6,7 @@ from typing import Any
 
 from ..pipeline.ai import ORDER_SECTION_ROLES
 from ..pipeline.errors import AIReturnError
+from .compliance import check_pro_cut_compliance
 
 # --------------------------------------------------------------------- 常量配置
 
@@ -16,6 +17,17 @@ PAUSE_BREAK_SECONDS = 3.0
 
 WASH1_POOL_TARGET_SECONDS = (150, 220)
 MAX_HOOK_SECONDS = 6.0
+
+# ------------------------------------------------------------------ 公共合规红线文案
+
+_DOUYIN_COMPLIANCE_BLOCK = (
+    "【抖音严格合规红线（最高优先级，绝不允许任何违规漏网！）】\n"
+    "- ❌ **严禁任何价格/数字报价/比价/优惠券/折扣/满减**（含 Whisper 同音漏网，如「有圈2819」「卖到3900」「1000出头」「900多买」「瞒减」「顶圈」「几千块」「拍一发二」），**绝不追求价格锚点**！\n"
+    "- ❌ **严禁任何奢侈品/大牌名称、谐音、专柜款号及仿大牌表述**（如 MaxMara / Maslara / Manuela / 101801 / 1018 / 四大金刚 / Loro Piana / 香奈儿 / 爱马仕 / 大牌同款 / 平替）；\n"
+    "- ❌ **严禁广告法极限词**（如「最贵」「全网第一」「绝对第一」「整个互联网第一」「最高版本」）；\n"
+    "- ❌ **严禁直播间串场开场白**（如「没有买双排扣的可以看一下这一件」「没抢到上一款的看这件」——抖音路人完全听不懂！）；\n"
+    "- ✅ **明确放行**：允许「万元级别」「穿进专柜毫无压力」以及所有真实面料/工艺/尺寸/体感/耐穿数字（如 10微米、78/22、120厘米、1%–5%、零下30度、穿20年）。\n"
+)
 
 # ------------------------------------------------------------------ JSON Schema
 
@@ -73,7 +85,9 @@ WASH2_SCHEMA: dict[str, Any] = {
 }
 
 WASH3_ISSUE_TYPES: tuple[str, ...] = (
+    "compliance_violation",
     "bad_opening",
+    "truncated_sentence",
     "fluff_or_qa",
     "repetition",
     "off_product_or_break",
@@ -173,7 +187,6 @@ def split_clauses_into_chunks(clauses: list[dict[str, Any]],
     if len(full_text) <= single_pass_max_chars:
         return [ordered]
 
-    # 先按自然停顿（> pause_gap）切为连贯段落；单段超 chunk_max_chars 时按子句再切
     segments: list[list[dict[str, Any]]] = []
     current_seg: list[dict[str, Any]] = []
     for clause in ordered:
@@ -185,7 +198,6 @@ def split_clauses_into_chunks(clauses: list[dict[str, Any]],
     if current_seg:
         segments.append(current_seg)
 
-    # 拆开极少数自身超过 chunk_max_chars 的超长无停顿段
     bounded_segments: list[list[dict[str, Any]]] = []
     for seg in segments:
         if len(format_clauses_compact(seg, pause_gap=pause_gap)) <= chunk_max_chars:
@@ -205,14 +217,12 @@ def split_clauses_into_chunks(clauses: list[dict[str, Any]],
         if buf:
             bounded_segments.append(buf)
 
-    # 将段落打包为每块 ≤ chunk_max_chars 的大块，相邻块带少量重叠子句防跨界截断卖点
     chunks: list[list[dict[str, Any]]] = []
     current_chunk: list[dict[str, Any]] = []
     for seg in bounded_segments:
         candidate = current_chunk + seg
         if current_chunk and len(format_clauses_compact(candidate, pause_gap=pause_gap)) > chunk_max_chars:
             chunks.append(current_chunk)
-            # 从上一块末尾取少量重叠子句，同时保证加上新 seg 后仍 <= chunk_max_chars
             tail: list[dict[str, Any]] = []
             if overlap_clauses > 0:
                 raw_tail = current_chunk[-overlap_clauses:]
@@ -255,47 +265,34 @@ def build_wash1_prompt(clauses: list[dict[str, Any]],
 
     if product_name and str(product_name).strip():
         product_rule = (
-            f"【指定主商品】本场主商品已锁定为「{str(product_name).strip()}」，`main_product` 必须围绕它输出，"
-            "所有主推其他无关单品的句子一律剔除（仅当其他单品作为本品的内搭或对比参照时少量保留）。\n"
+            f"【指定主商品】本场主商品已锁定为「{str(product_name).strip()}」，`main_product` 必须围绕它输出"
+            "（严禁在商品名中带入任何奢侈品/大牌名或款号），所有主推其他无关单品的句子一律剔除。\n"
         )
     else:
         product_rule = (
-            "【锁定唯一主商品】请通读全文，找出本场讲解最深入、篇幅最重的核心单品作为唯一 `main_product`"
-            "（例如「皇室婴驼毛大衣」「羊绒双面尼大衣」「高腰垂感阔腿裤」）；主推其他单品的串品句子一律剔除。\n"
+            "【锁定唯一主商品】通读全文锁定讲解最深的核心单品作为唯一 `main_product`"
+            "（用纯品类/面料/廓形命名，如「皇室婴驼毛大衣」「羊毛刺绣半身裙」「国风宋锦小A马甲」，**严禁在商品名中写大牌名或款号**）；主推其他单品的串品句子一律剔除。\n"
         )
 
     return (
         "直接分析，不调用外部工具或执行命令行。若平台要求通过 StructuredOutput "
         "提交结构化结果，必须调用该提交工具。\n"
         "你是顶级抖音女装带货视频剪辑总监，正在执行【一洗 · 全文粗捞】。\n"
-        "下方是主播本场直播已过违禁词硬滤后的完整口播全文，每行格式为 `[id|时长s] 文本`，空行代表 >3 秒的自然停顿/换段。\n\n"
+        "下方是主播本场直播合规筛选后的完整口播全文，每行格式为 `[id|时长s] 文本`，空行代表 >3 秒的自然停顿/换段。\n\n"
         f"{chunk_note}"
         f"{product_rule}\n"
-        "【核心识别纪律（极重要，务必逐条遵守）】\n"
-        "1. **忽略 Whisper 中文同音/近音错字（观众听的是主播清晰原声，不是文字！）**：\n"
-        "   - 语音转写必然把女装高端原料和专业词听错成同音字，例如：\n"
-        "     皇室婴驼→黄氏婴驼/黄氏樱驼/黄石婴驼、安第斯→安迪斯、驼绒→妥荣、强捻→强年、宋锦→送紧、\n"
-        "     阿尔帕卡/羊驼毛→羊头毛、精纺羊毛→惊访羊毛、羊仔纱→养子纱/羊子沙、臀围→屯围、吊肩→调肩、MaxMara/101801→Maslara。\n"
-        "   - 请结合发音与上下文准确还原真实语义，**严禁因错别字漏杀王炸面料、珍稀原料、经典版型或手工工艺卖点**！\n"
-        "2. **不因口头禅误杀真卖点**：\n"
-        "   - 句子里带「姐妹们/宝贝/宝贝们/宝宝/家人们/看到了吗/真的/其实」等口播口头禅时，只要本句在讲具体面料/版型/工艺/上身效果，**必须保留**！\n"
-        "3. **先提炼主商品与 3–5 个核心王炸卖点**：\n"
-        "   - `main_product`: 唯一主商品名称；\n"
-        "   - `core_selling_points`: 3–5 条本品最具杀伤力的硬核王炸卖点（如珍稀原料/产地/克重、顶奢经典版型/廓形显瘦、核心工艺/质感实测、穿着体感与耐穿价值）。\n"
-        "4. **成串保留连贯讲货段，捞足 ~150–220 秒高价值干货池**：\n"
-        "   - 主播连续几句把同一个面料、版型、工艺或对比讲透时，**尽量整串连贯保留**，不要只抠孤零零的一句导致语义断裂。\n"
-        "   - 重点捞取：原料成分/产地/克重/稀有度/手感光泽/保暖轻盈、经典版型/肩线/领型/腰身比例/显瘦显气场、工艺细节/双面呢/水波纹/不易起球/耐穿年限、有冲击力的开场金句或认知反差。\n"
-        "5. **以下 6 类低价值垃圾直接剔除，绝不放入干货池**：\n"
-        "   - ❌ 挑色答疑/颜色对比（如“年纪小买灰的想显瘦买黑的”“黑色百搭不挑人”“黑灰穿的年头更长”“纠结驼色还是灰色”）；\n"
-        "   - ❌ 尺码/身高/体重/长短答疑（如“1米6以上穿长的159以下穿短的”“120斤穿什么码”“长款还是短款怎么选”）；\n"
-        "   - ❌ 场控闲聊/问等不等/改链接/吊牌误写解释/催单/纯看画面废话（如“有没有人在等”“先上毛衣套装”“写错吊牌你不用担心”“大家看这里”“拉近看一下”“我穿一下别的颜色”）；\n"
-        "   - ❌ 空泛夸赞水话（如“真的很好看”“太高级了”“绝了”“特别有气质”且无具体面料/版型支撑）；\n"
-        "   - ❌ 万能穿搭报菜名（如“上班约会逛街旅游都能穿”“配牛仔裤裙子都行”）；\n"
-        "   - ❌ 串品句子（主推本场其他衣服/毛衣/裙子/另一款大衣的句子）。\n\n"
-        "【输出格式要求】\n"
-        "- `selected_ids` 必须按原文时间顺序排列，每个整数 ID 必须 100% 原样取自下方 `[id|...]`，不重复、不编造。\n"
-        "- `summary` 用 1–2 句话简述捞出的干货池亮点与剔除的主要杂音。\n\n"
-        f"【S2 全文口播稿】：\n{compact_text}"
+        f"{_DOUYIN_COMPLIANCE_BLOCK}\n"
+        "【核心识别纪律】\n"
+        "1. **忽略 Whisper 中文同音/近音错字（观众听主播清晰原声，不是转写错字！）**：\n"
+        "   - 常见同音错字如：皇室婴驼→黄氏婴驼/黄氏樱驼/黄石婴驼/黄身银驼、安第斯→安迪斯、秘鲁→碧乳/Bilu、"
+        "驼绒→妥荣、强捻→强年、宋锦→送紧、精纺羊毛→惊访羊毛、羊仔纱→养子纱/羊子沙、臀围→屯围、压褶/鸭片→压片、10微米→10毂米。\n"
+        "   - 请结合发音和上下文还原真实意思，**严禁因错别字漏杀王炸面料、珍稀原料、工艺或版型卖点**！\n"
+        "2. **不因口头禅误杀真卖点**：句子含「姐妹们/宝贝/宝宝/家人们/看到了吗/真的/其实」时，只要在讲实质卖点，必须保留。\n"
+        "3. **先提炼主商品与 3–5 个合规核心王炸卖点**：`core_selling_points` 全部聚焦面料/原料/工艺/版型/显瘦体感/耐穿价值，严禁包含任何大牌名、款号、价格或极限词。\n"
+        "4. **成串保留完整语义段（约 150–220 秒干货池）**：主播连续多句讲透一个卖点时尽量整串保留，**特别注意保留结尾句把话说完，不要在句中半截截断**。\n"
+        "5. **坚决剔除的垃圾**：挑色答疑/颜色对比、尺码/身高/体重/长短答疑（如“1米6以上穿长的159以下穿短的”）、场控闲聊/催单/看画面废话/串场白、空泛夸赞、万能穿搭报菜名、串品句子，以及任何命中合规红线的句子。\n\n"
+        "【输出要求】`selected_ids` 按原文时间顺序输出且 100% 来自下方 `[id|...]`；`summary` 限制 1 句简明摘要（≤40字）。\n\n"
+        f"【S2 合规口播全文】：\n{compact_text}"
     )
 
 
@@ -303,7 +300,7 @@ def validate_wash1_response(data: dict[str, Any],
                             valid_clauses: list[dict[str, Any]],
                             *,
                             product_name: str | None = None) -> dict[str, Any]:
-    """严格校验一洗返回：过滤所有非法 ID、去重保序，确保 100% 来自 S2 合法池。"""
+    """严格校验一洗返回：过滤所有非法 ID 与二次合规违规 ID，去重并按原文时间序输出。"""
     if not isinstance(data, dict):
         raise AIReturnError("一洗返回不是 JSON 对象")
     raw_ids = data.get("selected_ids")
@@ -318,19 +315,22 @@ def validate_wash1_response(data: dict[str, Any],
     selected_ids: list[int] = []
     seen: set[int] = set()
     dropped_invalid: list[Any] = []
+    dropped_compliance: list[int] = []
     for item in raw_ids:
         if not isinstance(item, int) or isinstance(item, bool) or item not in valid_by_id:
             dropped_invalid.append(item)
             continue
         if item in seen:
             continue
+        if check_pro_cut_compliance(str(valid_by_id[item].get("text") or "")) is not None:
+            dropped_compliance.append(item)
+            continue
         seen.add(item)
         selected_ids.append(item)
 
     if not selected_ids:
-        raise AIReturnError("一洗未返回任何合法的 S2 子句 ID")
+        raise AIReturnError("一洗未返回任何合法且合规的 S2 子句 ID")
 
-    # 按原文时间顺序保序（一洗产出的是原文时间序干货池）
     selected_ids.sort(key=lambda cid: order_rank[cid])
 
     raw_product = str(data.get("main_product") or "").strip()
@@ -362,6 +362,7 @@ def validate_wash1_response(data: dict[str, Any],
         "summary": str(data.get("summary") or "").strip(),
         "pool_seconds": pool_seconds,
         "dropped_invalid_ids": dropped_invalid,
+        "dropped_compliance_ids": dropped_compliance,
     }
 
 
@@ -382,11 +383,11 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
     points = [p for p in (core_selling_points or []) if str(p).strip()]
     points_block = (
         "\n".join(f"  {idx + 1}. {pt}" for idx, pt in enumerate(points))
-        if points else "  （请从下方干货池提炼本品 3–4 个最强硬核卖点）"
+        if points else "  （请从下方干货池提炼本品 3–4 个最强合规硬核卖点）"
     )
     product_line = (
-        f"【唯一主商品】{main_product}（`main_product` 请围绕本商品命名，严禁串品）\n"
-        if main_product else "【唯一主商品】请根据干货池明确输出本品名称 `main_product`，严禁串品。\n"
+        f"【唯一主商品】{main_product}（`main_product` 请用合规纯品名，严禁带大牌名/款号，严禁串品）\n"
+        if main_product else "【唯一主商品】请用合规纯品名输出 `main_product`，严禁串品。\n"
     )
 
     anti_collision_block = ""
@@ -395,12 +396,12 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
         anti_collision_block = (
             "\n【多剪防撞车硬要求】\n"
             f"- 以下子句 ID 已在同素材历史成片开头使用过：[{id_list}]。\n"
-            "- 本轮 `hook` 开头**严禁复用上述 ID**，必须另选一组全新的王炸开头，并在正文卖点侧重与结构上做出明显差异化！\n"
+            "- 本轮 `hook` 开头**严禁复用上述 ID**，必须另选一组全新的合规王炸开头，并在正文卖点侧重与结构上做出明显差异化！\n"
         )
 
     angle_block = ""
     if angle and str(angle).strip():
-        angle_block = f"\n【本轮指定切入方向】{str(angle).strip()}（请优先围绕该方向挑选王炸开头与卖点主线）\n"
+        angle_block = f"\n【本轮指定切入方向】{str(angle).strip()}（请优先围绕该方向挑选合规王炸开头与卖点主线）\n"
 
     short_pool_note = ""
     if pool_dur < low:
@@ -413,35 +414,29 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
         "直接分析，不调用外部工具或执行命令行。若平台要求通过 StructuredOutput "
         "提交结构化结果，必须调用该提交工具。\n"
         "你是百万粉抖音女装带货短视频金牌导演，正在执行【二洗 · 导演精剪重排】（方案 B：带货逻辑重排）。\n"
-        "下方是一洗捞出的高价值干货池（按原文时间顺序排列，`[id|时长s] 文本`，空行表示自然停顿换段）。\n"
-        "同样请忽略 Whisper 中文同音错字（如皇室婴驼→黄氏婴驼、安第斯→安迪斯、驼绒→妥荣、强捻→强年、宋锦→送紧），按主播清晰原声语义编排！\n\n"
+        "下方是一洗捞出的合规高价值干货池（按原文时间序，`[id|时长s] 文本`，空行代表自然停顿换段）。\n"
+        "请忽略 Whisper 中文同音错字，按主播清晰原声语义编排！\n\n"
         f"{product_line}"
         f"【核心王炸卖点】\n{points_block}\n"
         f"【当前干货池体量】{len(pool_clauses)} 句 / 共 {pool_dur:.1f} 秒\n"
         f"{anti_collision_block}"
         f"{angle_block}\n"
-        "【硬标准 1：黄金前 3–5 秒王炸开头（最高优先级）】\n"
+        f"{_DOUYIN_COMPLIANCE_BLOCK}\n"
+        "【硬标准 1：100% 合规且一眼炸场的黄金前 3–5 秒开头（最高优先级）】\n"
         "1. 第一个 section 必须是 `hook`（1–2 句，总时长控制在 3–5 秒，上限不超过 6 秒）。\n"
-        "2. 前 1–2 句必须让观众瞬间听懂：**① 你在卖什么品（亮品）+ ② 本场最强王炸/珍稀原料/视觉反差/硬数据/顶奢同源版型/强痛点**！\n"
-        "3. **按品类自动选最炸钩子**（不硬锁“身材痛点”）：高定大衣/婴驼毛/羊绒优先打顶奢原料、经典版型或震撼质感反差；裤装/裙装可打显瘦遮胯痛点或视觉反差，以本品最强杀伤力为准。\n"
-        "4. **绝对禁止的烂开头**：\n"
-        "   - ❌ 尺码/身高答疑（如“1米6穿长的159穿短的”）；\n"
-        "   - ❌ 挑色答疑/颜色对比（如“买灰还是买黑”“黑色百搭”）；\n"
-        "   - ❌ 局部细节答疑、场控寒暄（姐妹们今天看这款/有没有人等）；\n"
-        "   - ❌ 无主语残句或悬空指代开头（这/这个/它/所以/而且/这一件）。\n\n"
-        "【硬标准 2：方案 B 带货主线重排（成串讲透，严禁碎片乱跳）】\n"
-        "1. 按高转化带货主线排布：**亮品王炸开头 (`hook`) → 核心卖点 1（讲透）→ 核心卖点 2（讲透）→ 核心卖点 3 / 工艺实测 (`proof`) / 高质感场景收口 (`styling` 或自然收尾)**。\n"
-        "2. **同一卖点的连续原句必须保持原时间顺序整串保留**！例如原文连续的 `[45][46][47]` 在讲同一面料或版型，必须按 `[45, 46, 47]` 紧挨着整串排入，**严禁拆成 2 秒碎片东拼西凑乱跳**！\n"
-        "3. **废除死板五段模板**：没有高质量的 `scene` / `styling` / `cta` 就直接省略，绝不为了凑模块强塞泛泛的穿搭报菜名或空洞结尾！\n"
-        "4. 同一卖点讲透即可，绝不车轱辘来回复读。\n\n"
+        "2. **不靠大牌、不靠价格！** 前 1–2 句靠 **品名 + 视觉/体感王炸/稀缺原料/身材痛点** 一秒抓人：\n"
+        "   - 例：大衣/羊绒可打「自带光感的发光大衣 / 秘鲁安第斯年产1–5%皇室婴驼 / 零下二三十度都不冷」；\n"
+        "   - 半身裙/裤装可打「显瘦遮小肚子羊毛刺绣半身裙 / 藏胯显腿长」；国风马甲可打「遮小腹不显老国风宋锦小A马甲」。\n"
+        "3. **按品类自动选最炸钩子**（不硬锁“身材痛点”），一切以本品最强合规杀伤力为准。\n"
+        "4. **绝对禁止的烂开头**：直播间串场白（如「没有买双排扣的可以看一下这一件」）、大牌名/款号/价格报价、尺码身高答疑、挑色对比、寒暄废话、无主语残句。\n\n"
+        "【硬标准 2：方案 B 带货主线重排 + 彻底消灭半截残句】\n"
+        "1. 主线：**合规王炸开头 (`hook`) → 核心卖点 1（讲透）→ 核心卖点 2（讲透）→ 核心卖点 3 / 工艺实测 (`proof`) / 高质感场景收口（无合适结尾就直接收在强卖点，绝不强塞价格/催拍/五段模板）**。\n"
+        "2. **同一卖点的连续原句整串保留**（不拆成 2 秒碎片乱跳）；不车轱辘复读。\n"
+        "3. **彻底消灭半截残句 (`truncated_sentence`)**：每个自然段末尾必须是语义完整的陈述句或反问句！严禁在连词/介词/未完宾语处半路截断（如末尾停在「而且」「所以」「如果」「产自于」「…的原材料」「所以你说…」）；没说完的句子要么把紧邻下句一起选进来，要么整句舍弃！\n\n"
         "【硬标准 3：80–100s 高密度容错体量】\n"
-        f"- 成片目标总时长：**{low:g}–{high:g} 秒**（理想约 {mid:g} 秒），留足后期手工微调与气口快剪的容错空间。\n"
-        "- 请用真正高价值的次级卖点、工艺细节、质感实测与穿着体感把内容做厚做透，**严禁塞入挑色/尺码答疑、空泛夸赞或车轱辘重复凑时长**。\n"
+        f"- 目标总时长：**{low:g}–{high:g} 秒**（理想约 {mid:g} 秒），用真干货次级卖点/工艺实测做厚内容，严禁塞垃圾或复读凑时长。\n"
         f"{short_pool_note}"
-        "\n【输出格式要求】\n"
-        "- 每个 section 填 `role`（hook 必须在首位，cta 若存在必须在末尾）、`topic`（简短卖点主题，如「亮品王炸开头」「珍稀皇室婴驼毛原料」「经典101801廓形版型」）、`ids`（子句 ID 列表）。\n"
-        "- `ordered_ids` 必须严格等于各 section 的 `ids` 依次拼接，所有 ID 必须 100% 来自下方干货池，不重复、不编造。\n"
-        "- `hook_reason` 用一句话说明为什么选这个开头。\n\n"
+        "\n【精简输出提速】`hook_reason` 限制 1 句简明摘要（≤35字），每个 section 的 `topic` ≤12字；`ordered_ids` 必须与各 section 的 `ids` 拼接一致，100% 来自下方干货池不重复。\n\n"
         f"【一洗高价值干货池】：\n{pool_text}"
     )
 
@@ -455,14 +450,14 @@ def build_wash3_prompt(wash2_result: dict[str, Any],
                        target_seconds: tuple[float, float],
                        *,
                        core_selling_points: list[str] | None = None,
-                       used_hook_ids: list[int] | None = None) -> str:
+                       used_hook_ids: list[int] | None = None,
+                       boundary_completions: list[dict[str, Any]] | None = None) -> str:
     low, high = target_seconds
     main_product = wash2_result["main_product"]
     total_sec = float(wash2_result["total_seconds"])
     hook_sec = float(wash2_result["hook_seconds"])
 
     script_lines: list[str] = []
-    seq = 1
     for sec in wash2_result["sections"]:
         role = sec["role"]
         topic = sec.get("topic") or role
@@ -470,12 +465,22 @@ def build_wash3_prompt(wash2_result: dict[str, Any],
         script_lines.append(f"--- [{role}] {topic}（{sec_dur:.1f}s） ---")
         for cid in sec["ids"]:
             clause = pool_by_id[cid]
-            script_lines.append(f"{seq:02d}. {format_clause_line(clause)}")
-            seq += 1
+            script_lines.append(format_clause_line(clause))
     script_text = "\n".join(script_lines)
 
     remaining_text = format_clauses_compact(remaining_pool) if remaining_pool else "（无剩余候选句）"
     remaining_dur = round(sum(_clause_duration(c) for c in remaining_pool), 1)
+
+    completion_block = ""
+    if boundary_completions:
+        comp_lines = [
+            f"- 紧接 `[{item['after_id']}]` 之后可补全：{format_clause_line(item['clause'])}"
+            for item in boundary_completions
+        ]
+        completion_block = (
+            "\n【边界可补全的合规紧邻下句（仅当上句被半截截断时可补入把话说完）】：\n"
+            + "\n".join(comp_lines) + "\n"
+        )
 
     anti_collision_line = ""
     if used_hook_ids:
@@ -486,27 +491,28 @@ def build_wash3_prompt(wash2_result: dict[str, Any],
     return (
         "直接分析，不调用外部工具或执行命令行。若平台要求通过 StructuredOutput "
         "提交结构化结果，必须调用该提交工具。\n"
-        "你是一位极其挑剔的抖音女装真实买家兼终审监制，正在执行【三洗 · 观众终审把关】。\n"
-        "请从头到尾像刷抖音一样连读下方二洗排好的成片台词（同样忽略 Whisper 同音错字，按主播清晰原声理解）。\n\n"
+        "你是一位极其挑剔的抖音女装真实买家兼合规终审监制，正在执行【三洗 · 观众终审把关】。\n"
+        "请从头到尾连读下方二洗排好的成片台词（忽略 Whisper 同音错字，按主播清晰原声理解）。\n\n"
         f"【主商品】{main_product}\n"
         f"【核心卖点参考】{points_line}\n"
         f"【二洗成片概况】共 {len(wash2_result['ordered_ids'])} 句 / 总时长 {total_sec:.1f}s（开头 hook {hook_sec:.1f}s），"
         f"目标容错区间 {low:g}–{high:g}s。\n\n"
-        "【只查 4 个硬伤（其余细微瑕疵一律放行）】\n"
-        "1. `bad_opening`（前 3–5 秒开头硬伤）：前 1–2 句有没有瞬间让人听懂卖什么品 + 够不够抓人？"
-        "如果是尺码答疑、挑色对比、寒暄废话、无主语残句或平淡流水账，必须替换为王炸开头！\n"
-        "2. `fluff_or_qa`（漏网垃圾/残句）：有没有混入挑色答疑、尺码/身高答疑、场控催单、无主语残句/悬空指代（脱离画面听不懂）、纯空泛夸赞水话？\n"
-        "3. `repetition`（车轱辘复读）：有没有同一个卖点翻来覆去车轱辘重复讲？\n"
-        "4. `off_product_or_break`（串品或逻辑断层）：有没有突然跳到别的单品，或相邻句子明显语义断裂接不上？\n\n"
-        "【核心纪律（务必遵守）】\n"
-        "- **没硬伤直接原样放行！** 若上述 4 点均无明确硬伤，直接返回 `approved: true`，`issues: []`，"
-        "`revised_sections: []`，`revised_ordered_ids: []`。**绝不为了改而改，绝不把好片剪碎！**\n"
-        "- **有硬伤才精准动刀，且保住体量不缩水！** 若发现明确硬伤，设 `approved: false`，在 `issues` 逐条写明原因，"
-        "并在 `revised_sections` / `revised_ordered_ids` 给出精修后的完整成片序列：\n"
-        f"  - 只精准删除/替换硬伤句子；若删除后总时长低于 {low:g}s，请从下方「剩余高价值干货池」中补入不重复的高价值卖点（尽量整串连贯补入），"
-        f"保住 {low:g}–{high:g}s 的容错体量（不要用垃圾凑）。\n"
+        f"{_DOUYIN_COMPLIANCE_BLOCK}\n"
+        "【只查以下 6 类明确硬伤（其余细微瑕疵一律放行）】\n"
+        "1. `compliance_violation`（违规红线，最高优先级）：有无漏网的价格/数字报价/同音优惠券/折扣/大牌名谐音款号/广告法极限词？发现必须删除（**绝不要求加品牌或价格锚点**）！\n"
+        "2. `bad_opening`（前 3–5 秒开头硬伤）：前 1–2 句是否 100% 合规、一眼亮品且靠视觉/体感/稀缺原料/痛点抓人？若是直播间串场白（如「没有买双排扣的看这件」）、尺码/挑色答疑、平淡流水账或无主语残句，必须替换为合规王炸开头！\n"
+        "3. `truncated_sentence`（半截残句硬伤）：检查每个自然段末尾是否把话说完整！若在宾语/从句/连词处半路截断（如末尾停在「产自于」「…的原材料」「所以你说能长出这么均匀的颜色」「而且/所以/如果」），优先用下方「边界可补全的合规紧邻下句」补完，否则果断删掉该残句！\n"
+        "4. `fluff_or_qa`（漏网垃圾）：挑色答疑、尺码/身高答疑、场控催单、无实体看画面废话、空泛夸赞。\n"
+        "5. `repetition`（车轱辘复读）：同一卖点反复重复。\n"
+        "6. `off_product_or_break`（串品或逻辑断层）：跳到别的单品或相邻段语义明显接不上。\n\n"
+        "【核心纪律与提速要求】\n"
+        "- **无明确硬伤直接原样放行！** 返回 `approved: true`，`issues: []`，`revised_sections: []`，`revised_ordered_ids: []`，绝不为了改而改！\n"
+        "- **有硬伤才精准修正并保住体量**：精准删改后若低于 "
+        f"{low:g}s，从下方剩余干货池补入不重复的完整高价值卖点保住 {low:g}–{high:g}s 容错体量。\n"
         f"{anti_collision_line}"
-        "- `revised_ordered_ids` 必须等于 `revised_sections` 各段 `ids` 依次拼接，所有 ID 必须 100% 来自「二洗成片」或「剩余干货池」，严禁编造或重复。\n\n"
-        f"【二洗排好的整段连读成片】：\n{script_text}\n\n"
+        "- **精简解释提速**：`verdict_summary` 限制 1 句简明摘要（≤50字），每条 `issue.reason` ≤30字，每个 `topic` ≤12字。\n"
+        "- `revised_ordered_ids` 必须与 `revised_sections` 各段 `ids` 拼接一致，所有 ID 必须 100% 来自「二洗成片」「剩余干货池」或「边界可补全下句」，严禁编造或重复。\n\n"
+        f"【二洗排好的整段连读成片】：\n{script_text}\n"
+        f"{completion_block}\n"
         f"【一洗剩余高价值干货池（共 {len(remaining_pool)} 句 / {remaining_dur:.1f}s，仅替换/补时长时取用）】：\n{remaining_text}"
     )

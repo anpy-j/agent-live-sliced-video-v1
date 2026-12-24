@@ -17,7 +17,9 @@ from ..pipeline.run import DEFAULT_JUDGE_RETRIES, _default_asr
 from ..pipeline.split import DEFAULT_MAX_DURATION, DEFAULT_MIN_DURATION, split_clauses
 from ..s1_cache import direct_input_key, seal_direct_snapshot
 from . import cache
+from .compliance import filter_compliant_clauses
 from .config import StageCallback, ai_config_snapshot, dump_json, emit
+from .selection import WASH1_REJECT_REASON
 from .prompts import (
     WASH1_CHUNK_MAX_CHARS,
     WASH1_CHUNK_OVERLAP_CLAUSES,
@@ -226,12 +228,23 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
                  on_stage: StageCallback | None = None
                  ) -> tuple[list[dict[str, Any]], dict[str, Any], int, dict[str, Any]]:
     """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v1）。"""
-    usable = sorted(
+    s2_usable = sorted(
         [c for c in clauses if c.get("usable")],
         key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
     )
-    if not usable:
+    if not s2_usable:
         raise RuleFilterEmpty("S2 数据中没有可供一洗全文粗捞的可用子句")
+
+    # 爆款精剪轻量确定性合规二次过滤（在进入一洗前拦截 S2 漏网的大牌谐音/同音价格券/极限词）
+    usable, compliance_blocked = filter_compliant_clauses(s2_usable)
+    blocked_reason_by_id = {item["id"]: item["reason"] for item in compliance_blocked}
+    for clause in s2_usable:
+        cid = int(clause["id"])
+        if cid in blocked_reason_by_id:
+            clause["usable"] = False
+            clause["reason"] = f"爆款精剪合规二次过滤：{blocked_reason_by_id[cid]}"
+    if not usable:
+        raise RuleFilterEmpty("爆款精剪合规二次过滤后没有可供一洗的可用子句")
 
     ai_cfg = ai_config_snapshot(model)
     fingerprint = cache.wash1_cache_key(
@@ -359,7 +372,7 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
             clause["reason"] = "一洗入选高价值干货池"
         else:
             clause["usable"] = False
-            clause["reason"] = "一洗剔除（非核心卖点/答疑/场控/水话）"
+            clause["reason"] = WASH1_REJECT_REASON
         clause.pop("order", None)
 
     wash1_meta = {
@@ -370,6 +383,9 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
         "pool_count": len(wash1_result["selected_ids"]),
         "pool_seconds": wash1_result["pool_seconds"],
         "input_usable_count": len(usable),
+        "s2_usable_count": len(s2_usable),
+        "compliance_blocked_count": len(compliance_blocked),
+        "compliance_blocked_ids": [item["id"] for item in compliance_blocked],
         "chunk_count": int(wash1_result.get("chunk_count") or 1),
         "summary": wash1_result.get("summary") or "",
         "dropped_invalid_ids": list(wash1_result.get("dropped_invalid_ids") or []),

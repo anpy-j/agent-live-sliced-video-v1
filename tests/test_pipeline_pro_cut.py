@@ -19,6 +19,7 @@ from agent_video.db import Store
 from agent_video.engine.scripts import render_multi
 from agent_video.pipeline import render as pipeline_render
 from agent_video.pipeline_pro_cut import cache as pro_cut_cache
+from agent_video.pipeline_pro_cut import compliance as pro_cut_compliance
 from agent_video.pipeline_pro_cut import history as pro_cut_history
 from agent_video.pipeline_pro_cut import postprocess as pro_cut_postprocess
 from agent_video.pipeline_pro_cut import prompts as pro_cut_prompts
@@ -60,7 +61,7 @@ def _sample_clauses() -> list[dict]:
         {"id": 2, "start": 8.2, "end": 12.5, "text": "整件全手工双面呢缝制穿十年都不容易变形", "usable": True},
         {"id": 3, "start": 16.0, "end": 19.0, "text": "1米6以上穿长的159以下穿短的", "usable": True},
         {"id": 4, "start": 20.0, "end": 23.0, "text": "年纪小买灰的想显瘦买黑的", "usable": True},
-        {"id": 5, "start": 27.0, "end": 31.0, "text": "经典101801廓形落肩剪裁微胖梨形穿上直接藏胯显瘦", "usable": True},
+        {"id": 5, "start": 27.0, "end": 31.0, "text": "经典直筒廓形落肩剪裁微胖梨形穿上直接藏胯显瘦", "usable": True},
         {"id": 6, "start": 31.2, "end": 35.5, "text": "姐妹们你看它腰线拉得很高小个子穿完全不压身高", "usable": True},
         {"id": 7, "start": 40.0, "end": 44.5, "text": "高支强年工艺抗皱不易起球冬天穿轻盈又保暖", "usable": True},
         {"id": 8, "start": 45.0, "end": 49.0, "text": "内搭针织裙或者羊绒衫出门气场直接拉满", "usable": True},
@@ -257,7 +258,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v1")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v2")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -309,7 +310,11 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v1")
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v2")
+            fp_v1 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v1",
+            )
+            self.assertNotEqual(fp_v1, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
                 shared, fp_new, clauses, pro_cut_prompts.validate_wash1_response,
@@ -361,7 +366,7 @@ class Module2Wash2Wash3AndAntiCollisionTest(unittest.TestCase):
             clauses = [c for c in _sample_clauses() if c["id"] not in (3, 4)]
             wash1_meta = {
                 "main_product": "皇室婴驼毛大衣",
-                "core_selling_points": ["秘鲁安第斯皇室婴驼毛", "101801经典廓形", "强捻抗皱手工双面呢"],
+                "core_selling_points": ["秘鲁安第斯皇室婴驼毛", "经典直筒廓形", "强捻抗皱手工双面呢"],
                 "selected_ids": [c["id"] for c in clauses],
             }
 
@@ -462,7 +467,7 @@ class Module2Wash2Wash3AndAntiCollisionTest(unittest.TestCase):
                 {"id": 0, "start": 0.0, "end": 4.0, "text": "1米6以上穿长的159以下穿短的", "usable": True},
                 {"id": 1, "start": 10.0, "end": 14.0, "text": "这件皇室婴驼毛大衣用的是安第斯头层绒毛", "usable": True},
                 {"id": 2, "start": 20.0, "end": 55.0, "text": "手感软糯顺滑水波纹光泽手工双面呢工艺", "usable": True},
-                {"id": 3, "start": 60.0, "end": 95.0, "text": "经典101801廓形落肩剪裁微胖直接藏胯显瘦", "usable": True},
+                {"id": 3, "start": 60.0, "end": 95.0, "text": "经典直筒廓形落肩剪裁微胖直接藏胯显瘦", "usable": True},
                 {"id": 4, "start": 100.0, "end": 120.0, "text": "高支强捻抗皱不易起球穿十年不变形", "usable": True},
             ]
             wash1_meta = {"main_product": "皇室婴驼毛大衣", "core_selling_points": ["婴驼毛", "101801版型"]}
@@ -534,27 +539,132 @@ class Module2Wash2Wash3AndAntiCollisionTest(unittest.TestCase):
 
 
 class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
-    def test_contiguous_clause_natural_merge_respects_gap_and_forbidden_barrier(self):
+    def test_contiguous_clause_natural_merge_respects_1s_gap_and_forbidden_barrier(self):
         all_clauses = [
-            {"id": 10, "start": 10.0, "end": 12.0, "text": "皇室婴驼毛头层绒毛", "usable": True},
-            {"id": 11, "start": 12.2, "end": 14.5, "text": "光泽顺滑柔软亲肤", "usable": True},      # gap 0.2s -> merge
-            {"id": 12, "start": 15.2, "end": 17.5, "text": "手工双面呢缝制", "usable": True},         # gap 0.7s > 0.5s -> split
-            {"id": 13, "start": 17.6, "end": 17.9, "text": "全网最低价买一送一", "usable": False},     # S2 forbidden barrier!
-            {"id": 14, "start": 18.0, "end": 20.5, "text": "经典廓形穿十年不变形", "usable": True},   # 12->14 gap is 0.5s, MUST NOT merge across 13!
-            {"id": 15, "start": 20.7, "end": 23.0, "text": "上身非常轻盈保暖", "usable": True},       # gap 0.2s -> merge with 14
+            {"id": 10, "start": 10.0, "end": 12.0, "text": "这一件我们给到的全部产自于", "usable": True},
+            {"id": 11, "start": 12.7, "end": 15.0, "text": "秘鲁安第斯山脉下面的皇室婴驼", "usable": True},  # gap 0.7s <= 1.0s -> merge!
+            {"id": 12, "start": 16.3, "end": 18.5, "text": "手工双面呢缝制", "usable": True},               # gap 1.3s > 1.0s -> split
+            {"id": 13, "start": 18.6, "end": 18.9, "text": "全网最低价买一送一", "usable": False},           # S2 forbidden barrier!
+            {"id": 14, "start": 19.0, "end": 21.5, "text": "经典廓形穿二十年不变形", "usable": True},       # 12->14 gap 0.5s, MUST NOT merge across 13!
+            {"id": 15, "start": 21.9, "end": 24.0, "text": "上身非常轻盈保暖", "usable": True},             # gap 0.4s -> merge with 14
         ]
-        merged = pro_cut_selection.merge_contiguous_clauses([10, 11, 12, 14, 15], all_clauses, max_gap=0.5)
+        merged = pro_cut_selection.merge_contiguous_clauses([10, 11, 12, 14, 15], all_clauses)
         self.assertEqual(len(merged), 3)
         self.assertEqual(merged[0]["members"], [10, 11])
-        self.assertEqual((merged[0]["start"], merged[0]["end"]), (10.0, 14.5))
+        self.assertEqual((merged[0]["start"], merged[0]["end"]), (10.0, 15.0))
         self.assertEqual(merged[1]["members"], [12])
-        self.assertEqual((merged[1]["start"], merged[1]["end"]), (15.2, 17.5))
+        self.assertEqual((merged[1]["start"], merged[1]["end"]), (16.3, 18.5))
         self.assertEqual(merged[2]["members"], [14, 15])
-        self.assertEqual((merged[2]["start"], merged[2]["end"]), (18.0, 23.0))
+        self.assertEqual((merged[2]["start"], merged[2]["end"]), (19.0, 24.0))
 
         # Reordered (non-increasing) adjacent IDs [14, 10] must NEVER merge
-        reordered = pro_cut_selection.merge_contiguous_clauses([14, 10, 11], all_clauses, max_gap=0.5)
+        reordered = pro_cut_selection.merge_contiguous_clauses([14, 10, 11], all_clauses)
         self.assertEqual([c["members"] for c in reordered], [[14], [10, 11]])
+
+    def test_compliance_secondary_filter_blocks_leaks_and_preserves_whitelisted_and_specs(self):
+        blocked_samples = [
+            "它是Maslara的四大金刚之一的版型1018",
+            "这一件衣服版型就是非常经典的Manuela",
+            "进口源材料任何品牌直接给你卖到3900",
+            "对平台有圈2819买到的是黄氏营图的长款",
+            "原色是最贵的姐妹们",
+            "你去罗尔平安娜专柜看一下",
+            "这个款式是整个互联网的第一条",
+            "今天有瞒减宝贝们赶快去凑单",
+            "右上角有顶圈的话先去顶圈",
+            "一个马甲我开了1000出头",
+            "900多买送紧谁能给你做",
+        ]
+        for text in blocked_samples:
+            self.assertIsNotNone(pro_cut_compliance.check_pro_cut_compliance(text), f"Must block: {text}")
+
+        allowed_samples = [
+            "穿进专柜毫无压力的万元级别质感",
+            "毛的细度只有10微米左右光泽感特别好",
+            "只有78/22这个黄金配比才是皇室婴驼",
+            "120厘米长度穿起来气场非常足",
+            "每年产量只有1%到5%非常稀缺",
+            "零下30度去哈尔滨穿都完全不冷",
+            "你买了一件能穿20年还可以传承",
+            "这条裙子是2027年的春夏新款",
+            "拿到手里一模一样的质感多元化单品",
+        ]
+        for text in allowed_samples:
+            self.assertIsNone(pro_cut_compliance.check_pro_cut_compliance(text), f"Must NOT false-block: {text}")
+
+        self.assertTrue(pro_cut_compliance.is_livestream_transition_opening("没有买双排扣的可以看一下这一件"))
+        self.assertFalse(pro_cut_compliance.is_livestream_transition_opening("自带光感的皇室婴驼毛发光大衣"))
+
+    def test_truncated_sentence_completion_and_drop_guard(self):
+        all_clauses = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "自带光感的皇室婴驼毛大衣非常高级", "usable": True},
+            # Truncated tail id=10 followed by compliant Wash1-unselected id=11 (gap 0.6s) -> auto-completed!
+            {"id": 10, "start": 10.0, "end": 12.0, "text": "这一件我们给到的全部产自于", "usable": True},
+            {"id": 11, "start": 12.6, "end": 15.0, "text": "秘鲁安第斯山脉高海拔幼驼绒", "usable": False,
+             "reason": pro_cut_selection.WASH1_REJECT_REASON},
+            # Truncated tail id=20 followed by non-compliant price clause id=21 -> MUST drop id=20, NEVER pull id=21!
+            {"id": 20, "start": 20.0, "end": 22.0, "text": "高奢给不了你的原材料", "usable": True},
+            {"id": 21, "start": 22.2, "end": 24.5, "text": "任何品牌直接卖到3900", "usable": False,
+             "reason": pro_cut_selection.WASH1_REJECT_REASON},
+        ]
+        sections = [
+            {"role": "hook", "topic": "发光大衣", "ids": [1]},
+            {"role": "selling_point", "topic": "产地与工艺", "ids": [10, 20]},
+        ]
+        fixed_secs, fixed_ids, actions = pro_cut_selection.repair_truncated_run_tails(sections, all_clauses, max_gap=1.0)
+        self.assertEqual(fixed_ids, [1, 10, 11])
+        self.assertNotIn(20, fixed_ids)
+        self.assertNotIn(21, fixed_ids)
+        self.assertEqual([a["action"] for a in actions], ["completed", "dropped"])
+
+    def test_wash3_guards_against_excessive_invalid_ids_and_abnormal_shrink(self):
+        pool_by_id = {
+            100: {"id": 100, "start": 0.0, "end": 4.0, "text": "小A版型宋锦马甲遮小腹显瘦"},
+            101: {"id": 101, "start": 5.0, "end": 48.0, "text": "重锦四重纬织造丝光缎面细节"},
+            102: {"id": 102, "start": 50.0, "end": 90.0, "text": "百分百桑蚕丝聚宝盆如意刺绣"},
+        }
+        wash2 = {
+            "main_product": "国风宋锦小A马甲",
+            "sections": [
+                {"role": "hook", "topic": "小A遮小腹", "ids": [100]},
+                {"role": "selling_point", "topic": "重锦工艺", "ids": [101, 102]},
+            ],
+            "ordered_ids": [100, 101, 102],
+            "total_seconds": 87.0,
+            "hook_seconds": 4.0,
+        }
+        # Wash 3 prompt must NOT prepend fake 01. 02. sequence numbers before [id|dur]
+        w3_prompt = pro_cut_prompts.build_wash3_prompt(wash2, pool_by_id, [], (80.0, 100.0))
+        self.assertNotIn("01. [100|", w3_prompt)
+        self.assertIn("[100|4.0s]", w3_prompt)
+
+        # Case 1: LLM hallucinates line numbers [1, 2, 3, 4, 5] -> falls back safely to Wash 2!
+        secs1, ids1, rep1 = pro_cut_selection.apply_wash3_review(
+            {
+                "approved": False,
+                "verdict_summary": "误用行号",
+                "issues": [{"type": "repetition", "affected_ids": [2], "reason": "重复"}],
+                "revised_sections": [{"role": "hook", "topic": "开头", "ids": [100, 1, 2, 3, 4, 5]}],
+                "revised_ordered_ids": [100, 1, 2, 3, 4, 5],
+            },
+            wash2, pool_by_id, target_seconds=(80.0, 100.0),
+        )
+        self.assertTrue(rep1["fallback"])
+        self.assertEqual(ids1, [100, 101, 102])
+
+        # Case 2: Valid IDs only [100, 101] shrinks 87s -> 47s (<65% and <target_min-10) -> falls back to Wash 2!
+        secs2, ids2, rep2 = pro_cut_selection.apply_wash3_review(
+            {
+                "approved": False,
+                "verdict_summary": "意外截断后半段",
+                "issues": [],
+                "revised_sections": [{"role": "hook", "topic": "开头", "ids": [100, 101]}],
+                "revised_ordered_ids": [100, 101],
+            },
+            wash2, pool_by_id, target_seconds=(80.0, 100.0),
+        )
+        self.assertTrue(rep2["fallback"])
+        self.assertEqual(ids2, [100, 101, 102])
 
     def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
         clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]

@@ -13,6 +13,7 @@ from .. import filler_rules
 from ..ai_fallback import response_check
 from ..pipeline.errors import AIReturnError
 from . import history
+from .compliance import filter_compliant_clauses, is_livestream_transition_opening
 from .config import StageCallback, dump_json, emit
 from .prompts import (
     WASH2_SCHEMA,
@@ -23,7 +24,9 @@ from .prompts import (
 from .selection import (
     DEFAULT_CONTIGUOUS_MERGE_GAP,
     apply_wash3_review,
+    find_boundary_completions,
     merge_contiguous_clauses,
+    repair_truncated_run_tails,
     validate_wash2_response,
 )
 
@@ -105,7 +108,7 @@ def _run_wash2(call_fn: Callable,
     calls = 0
     feedback = ""
     last_result: dict[str, Any] | None = None
-    max_attempts = 2 if (used_set and not history_exhausted) else 1
+    max_attempts = 2
 
     for attempt in range(max_attempts):
         calls += 1
@@ -120,16 +123,23 @@ def _run_wash2(call_fn: Callable,
         )
         last_result = result
         first_hook_id = result["hook_ids"][0] if result["hook_ids"] else None
-        if not used_set or history_exhausted or first_hook_id not in used_set:
+        first_hook_text = str(pool_by_id[first_hook_id].get("text") or "") if first_hook_id in pool_by_id else ""
+
+        hook_collision = bool(used_set and not history_exhausted and first_hook_id in used_set)
+        bad_live_hook = is_livestream_transition_opening(first_hook_text)
+        if not hook_collision and not bad_live_hook:
             return result, calls
         if attempt + 1 < max_attempts:
-            emit(
-                on_stage, "order", "start",
-                f"二洗开头 ID {first_hook_id} 与同素材历史开头撞车，自动触发更换全新王炸开头",
-            )
+            reasons: list[str] = []
+            if hook_collision:
+                reasons.append(f"开头 ID {first_hook_id} 已在同素材历史成片使用过，请严格避开 {sorted(used_set)}")
+            if bad_live_hook:
+                reasons.append(f"开头「{first_hook_text[:20]}」属于直播间串场开场白，抖音路人听不懂")
+            reason_msg = "；".join(reasons)
+            emit(on_stage, "order", "start", f"二洗开头触发自动纠偏：{reason_msg}")
             feedback = (
-                f"\n【防撞车纠正】你刚才选的开头子句 ID {first_hook_id} 已在历史成片使用过！"
-                f"请严格避开 {sorted(used_set)}，从干货池另选一个全新的高能亮品王炸开头。"
+                f"\n【开头纠正】{reason_msg}。"
+                "请从干货池另选 1–2 句 100% 合规、一眼亮品且靠视觉/体感/稀缺原料/痛点抓人的王炸开头。"
             )
 
     assert last_result is not None
@@ -157,12 +167,13 @@ def run_s4_order(clauses: list[dict[str, Any]],
                  contiguous_merge_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP,
                  on_stage: StageCallback | None = None) -> dict[str, Any]:
     """执行爆款精剪（pro_cut）S4：二洗导演精剪重排 → 三洗观众终审把关 → 连续子句合并 → 口头词/气口快剪。"""
-    pool_clauses = sorted(
+    raw_pool_clauses = sorted(
         [c for c in clauses if c.get("usable")],
         key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
     )
+    pool_clauses, order_compliance_blocked = filter_compliant_clauses(raw_pool_clauses)
     if not pool_clauses:
-        raise AIReturnError("爆款精剪一洗干货池为空，没有可供二洗编排的子句")
+        raise AIReturnError("爆款精剪一洗干货池为空（或全部命中合规拦截），没有可供二洗编排的子句")
 
     pool_by_id = {int(c["id"]): c for c in pool_clauses}
     pool_seconds = round(
@@ -209,9 +220,17 @@ def run_s4_order(clauses: list[dict[str, Any]],
     ai_calls = wash2_calls
     main_product = wash2_result["main_product"]
 
-    # 三洗｜观众终审把关（只查 4 硬伤，无硬伤原样放行，异常优雅回退二洗）
+    # 三洗｜观众终审把关（查合规/开头/半截残句/垃圾/复读/串品，无硬伤原样放行，异常优雅回退二洗）
     selected_w2_set = set(wash2_result["ordered_ids"])
     remaining_pool = [c for c in pool_clauses if int(c["id"]) not in selected_w2_set]
+    boundary_completions = find_boundary_completions(
+        wash2_result["ordered_ids"], clauses, max_gap=contiguous_merge_gap,
+    )
+    wash3_legal_by_id = dict(pool_by_id)
+    for item in boundary_completions:
+        comp_clause = item["clause"]
+        wash3_legal_by_id[int(comp_clause["id"])] = comp_clause
+
     emit(
         on_stage, "order", "start",
         f"爆款精剪 三洗观众终审把关（二洗 {len(wash2_result['ordered_ids'])} 句 / "
@@ -225,14 +244,17 @@ def run_s4_order(clauses: list[dict[str, Any]],
         target_seconds,
         core_selling_points=core_selling_points,
         used_hook_ids=used_hook_ids,
+        boundary_completions=boundary_completions,
     )
 
     try:
-        with response_check(lambda data: apply_wash3_review(data, wash2_result, pool_by_id)):
+        with response_check(
+            lambda data: apply_wash3_review(data, wash2_result, wash3_legal_by_id, target_seconds=target_seconds)
+        ):
             raw_wash3 = call_fn(model, wash3_prompt, WASH3_SCHEMA, ai_timeout)
         ai_calls += 1
         final_sections, final_ordered_ids, wash3_report = apply_wash3_review(
-            raw_wash3, wash2_result, pool_by_id,
+            raw_wash3, wash2_result, wash3_legal_by_id, target_seconds=target_seconds,
         )
     except Exception as exc:
         final_sections = copy.deepcopy(wash2_result["sections"])
@@ -248,6 +270,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
             "added_ids": [],
             "removed_ids": [],
             "dropped_invalid_ids": [],
+            "dropped_compliance_ids": [],
             "before_count": len(final_ordered_ids),
             "after_count": len(final_ordered_ids),
             "before_seconds": wash2_result["total_seconds"],
@@ -255,13 +278,19 @@ def run_s4_order(clauses: list[dict[str, Any]],
         }
         emit(on_stage, "order", "start", f"三洗观众终审异常，已回退二洗结果：{exc}")
 
+    # 半截残句确定性兜底：若段尾仍残留明显截断句，优先补入合规紧邻下句，否则删掉残句
+    final_sections, final_ordered_ids, tail_repairs = repair_truncated_run_tails(
+        final_sections, clauses, max_gap=contiguous_merge_gap,
+    )
+    all_by_id = {int(c["id"]): c for c in clauses}
+
     hook_ids = list(final_sections[0]["ids"]) if final_sections else []
     hook_duration = round(
-        sum(max(0.0, float(pool_by_id[cid]["end"]) - float(pool_by_id[cid]["start"])) for cid in hook_ids),
+        sum(max(0.0, float(all_by_id[cid]["end"]) - float(all_by_id[cid]["start"])) for cid in hook_ids),
         3,
     )
     raw_selected_seconds = round(
-        sum(max(0.0, float(pool_by_id[cid]["end"]) - float(pool_by_id[cid]["start"])) for cid in final_ordered_ids),
+        sum(max(0.0, float(all_by_id[cid]["end"]) - float(all_by_id[cid]["start"])) for cid in final_ordered_ids),
         3,
     )
 
@@ -337,6 +366,8 @@ def run_s4_order(clauses: list[dict[str, Any]],
         "wash1": resolved_wash1,
         "wash2": wash2_result,
         "wash3": wash3_report,
+        "truncated_tail_repairs": tail_repairs,
+        "order_compliance_blocked": order_compliance_blocked,
         "filler_cleanup": cleanup,
         "edit_history": {
             "entry": history_entry,
