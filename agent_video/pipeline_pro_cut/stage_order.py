@@ -24,9 +24,11 @@ from .prompts import (
 from .selection import (
     DEFAULT_CONTIGUOUS_MERGE_GAP,
     apply_wash3_review,
+    build_wash3_precheck_hints,
     find_boundary_completions,
     merge_contiguous_clauses,
     repair_truncated_run_tails,
+    restore_local_chronology,
     validate_wash2_response,
 )
 
@@ -220,7 +222,20 @@ def run_s4_order(clauses: list[dict[str, Any]],
     ai_calls = wash2_calls
     main_product = wash2_result["main_product"]
 
-    # 三洗｜观众终审把关（查合规/开头/半截残句/垃圾/复读/串品，无硬伤原样放行，异常优雅回退二洗）
+    # 先对二洗结果执行一次确定性局部顺排（修复同讲解块 <=25s 倒序），让三洗看到自然顺畅的成片
+    w2_secs_fixed, w2_ids_fixed, w2_chrono_fixes = restore_local_chronology(
+        wash2_result["sections"], clauses,
+    )
+    if w2_chrono_fixes:
+        wash2_result = {
+            **wash2_result,
+            "sections": w2_secs_fixed,
+            "ordered_ids": w2_ids_fixed,
+            "hook_ids": list(w2_secs_fixed[0]["ids"]),
+            "chronology_fixes": w2_chrono_fixes,
+        }
+
+    # 三洗｜观众终审把关（注入客观预检提示，查合规/开头品类词/半截残句/碎段/准废话/复读，异常优雅回退二洗）
     selected_w2_set = set(wash2_result["ordered_ids"])
     remaining_pool = [c for c in pool_clauses if int(c["id"]) not in selected_w2_set]
     boundary_completions = find_boundary_completions(
@@ -231,10 +246,18 @@ def run_s4_order(clauses: list[dict[str, Any]],
         comp_clause = item["clause"]
         wash3_legal_by_id[int(comp_clause["id"])] = comp_clause
 
+    precheck_hints = build_wash3_precheck_hints(
+        wash2_result,
+        clauses,
+        pool_clauses,
+        used_hook_ids=used_hook_ids,
+        max_gap=contiguous_merge_gap,
+    )
+
     emit(
         on_stage, "order", "start",
         f"爆款精剪 三洗观众终审把关（二洗 {len(wash2_result['ordered_ids'])} 句 / "
-        f"{wash2_result['total_seconds']:.1f}s，剩余池 {len(remaining_pool)} 句）",
+        f"{wash2_result['total_seconds']:.1f}s，剩余池 {len(remaining_pool)} 句，预检提示 {len(precheck_hints)} 项）",
     )
 
     wash3_prompt = build_wash3_prompt(
@@ -245,6 +268,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         core_selling_points=core_selling_points,
         used_hook_ids=used_hook_ids,
         boundary_completions=boundary_completions,
+        precheck_hints=precheck_hints,
     )
 
     try:
@@ -278,7 +302,10 @@ def run_s4_order(clauses: list[dict[str, Any]],
         }
         emit(on_stage, "order", "start", f"三洗观众终审异常，已回退二洗结果：{exc}")
 
-    # 半截残句确定性兜底：若段尾仍残留明显截断句，优先补入合规紧邻下句，否则删掉残句
+    # 终版确定性后护栏：局部顺排（确保三洗增改后也不引入同块倒序） + 半截残句修补兜底
+    final_sections, final_ordered_ids, final_chrono_fixes = restore_local_chronology(
+        final_sections, clauses,
+    )
     final_sections, final_ordered_ids, tail_repairs = repair_truncated_run_tails(
         final_sections, clauses, max_gap=contiguous_merge_gap,
     )
@@ -366,6 +393,8 @@ def run_s4_order(clauses: list[dict[str, Any]],
         "wash1": resolved_wash1,
         "wash2": wash2_result,
         "wash3": wash3_report,
+        "wash3_precheck_hints": precheck_hints,
+        "chronology_fixes": w2_chrono_fixes + final_chrono_fixes,
         "truncated_tail_repairs": tail_repairs,
         "order_compliance_blocked": order_compliance_blocked,
         "filler_cleanup": cleanup,

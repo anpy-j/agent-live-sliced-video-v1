@@ -558,3 +558,336 @@ def merge_contiguous_clauses(ordered_ids: list[int],
             "members": [int(c["id"]) for c in group],
         })
     return merged
+
+
+# ------------------------------------------------------ 品类词提取、局部顺排与三洗客观预检
+
+_CATEGORY_FAMILIES: tuple[tuple[str, ...], ...] = (
+    ("大衣", "风衣", "外套", "呢大衣", "双面尼"),
+    ("半身裙", "连衣裙", "长裙", "短裙", "半裙", "裙子", "裙"),
+    ("马甲", "背心", "坎肩", "马夹", "满假", "骂甲"),
+    ("阔腿裤", "直筒裤", "西装裤", "牛仔裤", "休闲裤", "裤子", "长裤", "短裤", "裤"),
+    ("羽绒服", "羽绒", "棉服", "棉衣"),
+    ("西装", "西服", "小西装"),
+    ("毛衣", "针织衫", "针织", "羊绒衫", "打底衫", "开衫", "卫衣"),
+    ("衬衫", "衬衣", "白衬衫", "上衣", "T恤", "小衫"),
+    ("套装", "两件套", "三件套"),
+    ("皮衣", "皮草", "皮毛一体"),
+    ("旗袍", "唐装"),
+)
+
+_STUMBLE_SELF_CORRECT_RE = re.compile(r"不是[\u4e00-\u9fff]{1,4}不是[\u4e00-\u9fff]{1,4}是[\u4e00-\u9fff]{1,4}")
+_QA_CHATTER_RE = re.compile(r"(?:一样的呀对呀|对呀它|怎么穿上去的.{0,8}对|对呀姐妹们)")
+_CARE_INSTRUCTION_RE = re.compile(r"(?:专用洗液|不[机激]洗|不能机洗|手洗|干洗|冷水洗|洗涤方式|怎么洗|护理方式)")
+_DANGLING_LEAD_RE = re.compile(r"^(?:是同一种|这个位置|这一块|这里整个位置|那种粘毛|其实这个|它整个就是)")
+
+
+def extract_category_keywords(main_product: str) -> list[str]:
+    """从主商品名提取通用女装品类词族，用于检测前 5 秒是否明确亮出品类。"""
+    product = str(main_product or "").strip()
+    if not product:
+        return []
+    matched: list[str] = []
+    seen: set[str] = set()
+    for family in _CATEGORY_FAMILIES:
+        if any(term in product for term in family):
+            for term in family:
+                if term not in seen:
+                    seen.add(term)
+                    matched.append(term)
+    if matched:
+        return matched
+    # 兜底：取商品名末尾 2 个汉字作为品类词
+    cjk = re.findall(r"[\u4e00-\u9fff]+", product)
+    if cjk:
+        tail = cjk[-1]
+        if len(tail) >= 2:
+            return [tail[-2:]]
+        return [tail]
+    return []
+
+
+def opening_mentions_category(ordered_ids: list[int],
+                              by_id: dict[int, dict[str, Any]],
+                              main_product: str,
+                              *,
+                              hook_ids: list[int] | None = None,
+                              window_seconds: float = 5.5
+                              ) -> tuple[bool, list[str], str]:
+    """检查前 5 秒（或 Hook 句）是否明确包含商品品类词。"""
+    keywords = extract_category_keywords(main_product)
+    if not keywords or not ordered_ids:
+        return True, keywords, ""
+
+    opening_ids: list[int] = []
+    seen: set[int] = set()
+    for cid in (hook_ids or []):
+        if cid in by_id and cid not in seen:
+            seen.add(cid)
+            opening_ids.append(cid)
+    acc = sum(_duration(by_id[cid]) for cid in opening_ids)
+    for cid in ordered_ids:
+        if cid in seen or cid not in by_id:
+            continue
+        if opening_ids and acc >= window_seconds:
+            break
+        seen.add(cid)
+        opening_ids.append(cid)
+        acc += _duration(by_id[cid])
+        if len(opening_ids) >= 2 and acc >= 3.5:
+            break
+
+    opening_text = "".join(str(by_id[cid].get("text") or "").strip() for cid in opening_ids)
+    hit = any(kw in opening_text for kw in keywords)
+    return hit, keywords, opening_text
+
+
+def restore_local_chronology(sections: list[dict[str, Any]],
+                             all_clauses: list[dict[str, Any]],
+                             *,
+                             max_time_span: float = 25.0,
+                             max_index_gap: int = 2
+                             ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
+    """确定性局部顺排：修正同一讲解块（源时间差 <= 25s、间距 <= max_index_gap）被 AI 倒序乱拆的片段。
+
+    - 不破坏跨大段的方案 B 带货主线重排（源时间相距 > 25s 保持 AI 编排顺序）；
+    - 先做 section 内局部顺排（含 hook，修复如 [553, 552] -> [552, 553]），再做正文跨相邻 section 局部顺排
+      （修复如 [404, 405] -> [25] -> [403] -> [403, 404, 405] -> [25]）。
+    """
+    if not sections or not all_clauses:
+        return copy.deepcopy(sections), [cid for s in sections for cid in s["ids"]], []
+
+    by_id = {int(c["id"]): c for c in all_clauses}
+    working = copy.deepcopy(sections)
+    fixes: list[dict[str, Any]] = []
+
+    def _start(cid: int) -> float:
+        return float(by_id[cid]["start"])
+
+    # 1) Section 内部局部顺排（支持 hook 与各卖点 section）
+    for sec in working:
+        ids = [int(cid) for cid in sec["ids"] if int(cid) in by_id]
+        for _ in range(len(ids)):
+            moved = False
+            for j in range(1, len(ids)):
+                cj = ids[j]
+                sj = _start(cj)
+                target_i: int | None = None
+                low_i = max(0, j - (max_index_gap + 1))
+                for i in range(low_i, j):
+                    si = _start(ids[i])
+                    if 0.0 < (si - sj) <= max_time_span + 1e-6:
+                        target_i = i
+                        break
+                if target_i is not None:
+                    before_id = ids[target_i]
+                    ids.pop(j)
+                    ids.insert(target_i, cj)
+                    fixes.append({
+                        "scope": "intra_section",
+                        "role": sec["role"],
+                        "moved_id": cj,
+                        "before_id": before_id,
+                    })
+                    moved = True
+                    break
+            if not moved:
+                break
+        sec["ids"] = ids
+
+    # 2) 正文跨相邻 section 局部顺排（不跨入 hook section[0]，保持 Hook 独立性）
+    if len(working) > 1:
+        # 将正文 section 拆为按源时间连续递增的局部块，便于跨 1-2 个间隔块把倒序句拉回前位
+        blocks: list[dict[str, Any]] = []
+        for sec_idx in range(1, len(working)):
+            sec = working[sec_idx]
+            for cid in sec["ids"]:
+                if (blocks
+                        and blocks[-1]["sec_idx"] == sec_idx
+                        and -1e-6 <= (_start(cid) - float(by_id[blocks[-1]["ids"][-1]]["end"])) <= 3.0):
+                    blocks[-1]["ids"].append(cid)
+                else:
+                    blocks.append({"sec_idx": sec_idx, "ids": [cid]})
+
+        for _ in range(len(blocks)):
+            moved = False
+            for j in range(1, len(blocks)):
+                bj = blocks[j]
+                sj = _start(bj["ids"][0])
+                target_i: int | None = None
+                low_i = max(0, j - (max_index_gap + 1))
+                for i in range(low_i, j):
+                    bi = blocks[i]
+                    si = _start(bi["ids"][0])
+                    if 0.0 < (si - sj) <= max_time_span + 1e-6:
+                        target_i = i
+                        break
+                if target_i is not None:
+                    bi = blocks[target_i]
+                    bj_moved = blocks.pop(j)
+                    bj_moved["sec_idx"] = bi["sec_idx"]
+                    blocks.insert(target_i, bj_moved)
+                    fixes.append({
+                        "scope": "cross_section",
+                        "moved_ids": list(bj_moved["ids"]),
+                        "before_id": bi["ids"][0],
+                    })
+                    moved = True
+                    break
+            if not moved:
+                break
+
+        # 按重排后的 blocks 重建正文 sections（保留各 section 原始 role/topic，清空变空的 section）
+        rebuilt_body: list[dict[str, Any]] = []
+        for blk in blocks:
+            meta = working[blk["sec_idx"]]
+            if (rebuilt_body
+                    and rebuilt_body[-1]["_orig_idx"] == blk["sec_idx"]):
+                rebuilt_body[-1]["ids"].extend(blk["ids"])
+            else:
+                rebuilt_body.append({
+                    "_orig_idx": blk["sec_idx"],
+                    "role": meta["role"],
+                    "topic": meta.get("topic") or meta["role"],
+                    "ids": list(blk["ids"]),
+                })
+        working = [working[0]] + [
+            {"role": s["role"], "topic": s["topic"], "ids": s["ids"]}
+            for s in rebuilt_body
+            if s["ids"]
+        ]
+
+    ordered = [cid for sec in working for cid in sec["ids"]]
+    return working, ordered, fixes
+
+
+def _char_bigrams(text: str) -> set[str]:
+    cleaned = _PUNCT_STRIP_RE.sub("", str(text or ""))
+    if len(cleaned) < 2:
+        return set()
+    return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)}
+
+
+def build_wash3_precheck_hints(wash2_result: dict[str, Any],
+                               all_clauses: list[dict[str, Any]],
+                               pool_clauses: list[dict[str, Any]],
+                               *,
+                               used_hook_ids: list[int] | None = None,
+                               max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                               ) -> list[dict[str, Any]]:
+    """为三洗生成客观预检提示（仅做事实提醒，交由三洗 AI 审慎决策，绝不盲改好片）。"""
+    from .compliance import is_livestream_transition_opening
+
+    hints: list[dict[str, Any]] = []
+    ordered_ids = list(wash2_result.get("ordered_ids") or [])
+    if not ordered_ids:
+        return hints
+
+    by_id = {int(c["id"]): c for c in all_clauses}
+    main_product = str(wash2_result.get("main_product") or "")
+    hook_ids = list(wash2_result.get("hook_ids") or (wash2_result["sections"][0]["ids"] if wash2_result.get("sections") else []))
+    used_hooks = set(used_hook_ids or [])
+
+    # 1) P0 预检：前 5 秒是否明确包含主商品品类词
+    has_cat, keywords, opening_text = opening_mentions_category(
+        ordered_ids, by_id, main_product, hook_ids=hook_ids, window_seconds=5.5,
+    )
+    if not has_cat and keywords:
+        # 从一洗干货池中找含品类词、非串场白、未撞车且时长 1.5-5.5s 的候选句提示给三洗
+        cand_refs: list[str] = []
+        for clause in pool_clauses:
+            cid = int(clause["id"])
+            if cid in used_hooks:
+                continue
+            txt = str(clause.get("text") or "").strip()
+            dur = _duration(clause)
+            if 1.5 <= dur <= 5.5 and any(kw in txt for kw in keywords) and not is_livestream_transition_opening(txt):
+                cand_refs.append(f"[{cid}|{dur:.1f}s]{txt[:22]}")
+                if len(cand_refs) >= 5:
+                    break
+        cand_tip = f"；干货池中含品类词候选参考：{' / '.join(cand_refs)}" if cand_refs else ""
+        hints.append({
+            "severity": "P0",
+            "type": "missing_product_in_opening",
+            "affected_ids": hook_ids,
+            "message": f"前 5 秒开头「{opening_text[:30]}」未出现主商品品类词（{keywords[:4]}），请替换为含品类词且自带王炸钩子的开头{cand_tip}",
+        })
+
+    # 2) 模拟合并后检查段数过碎与结尾碎段堆砌
+    merged_clips = merge_contiguous_clauses(ordered_ids, all_clauses, max_gap=max_gap)
+    total_clips = len(merged_clips)
+    tail_short_clips: list[dict[str, Any]] = []
+    acc_tail = 0.0
+    for clip in reversed(merged_clips):
+        cdur = _duration(clip)
+        if acc_tail >= 25.0:
+            break
+        if cdur < 3.0 and len(clip.get("members") or [clip["id"]]) == 1:
+            tail_short_clips.append(clip)
+        acc_tail += cdur
+    if total_clips > 18 or len(tail_short_clips) >= 4:
+        tail_ids = [int(c["id"]) for c in reversed(tail_short_clips)]
+        hints.append({
+            "severity": "WARN",
+            "type": "fragmented_or_disordered",
+            "affected_ids": tail_ids,
+            "message": (
+                f"当前合并后共 {total_clips} 段（理想 8–16 段），末尾 25s 内含 {len(tail_short_clips)} 个 <3s 孤立碎段 {tail_ids}，"
+                "请精简碎块或替换为 1–2 个连续完整的扎实卖点段"
+            ),
+        })
+
+    # 3) 检查口误自纠、问答口水、洗护说明书、段首悬空指代、极短孤句
+    flagged_fluff: list[str] = []
+    flagged_ids: list[int] = []
+    for clip in merged_clips:
+        txt = str(clip.get("text") or "").strip()
+        cid = int(clip["id"])
+        dur = _duration(clip)
+        reasons: list[str] = []
+        if _STUMBLE_SELF_CORRECT_RE.search(txt):
+            reasons.append("口误自纠")
+        if _QA_CHATTER_RE.search(txt):
+            reasons.append("答疑口水")
+        if _CARE_INSTRUCTION_RE.search(txt):
+            reasons.append("洗护说明书")
+        if _DANGLING_LEAD_RE.match(txt):
+            reasons.append("段首悬空指代")
+        if len(clip.get("members") or [cid]) == 1 and dur <= 1.3 and len(_PUNCT_STRIP_RE.sub("", txt)) <= 8:
+            reasons.append(f"{dur:.1f}s孤立极短句")
+        if reasons:
+            flagged_ids.append(cid)
+            flagged_fluff.append(f"[{cid}]({'/'.join(reasons)}：{txt[:18]})")
+    if flagged_fluff:
+        hints.append({
+            "severity": "WARN",
+            "type": "fluff_or_qa",
+            "affected_ids": flagged_ids,
+            "message": f"疑似准废话/洗护/悬空片段：{'、'.join(flagged_fluff[:6])}，请核查删除或替换",
+        })
+
+    # 4) 检查相邻非连续合并段是否同卖点高重合复读
+    redundant_pairs: list[str] = []
+    redundant_ids: list[int] = []
+    for idx in range(len(merged_clips) - 1):
+        c1, c2 = merged_clips[idx], merged_clips[idx + 1]
+        bg1, bg2 = _char_bigrams(c1["text"]), _char_bigrams(c2["text"])
+        if not bg1 or not bg2:
+            continue
+        inter = len(bg1.intersection(bg2))
+        union = len(bg1.union(bg2))
+        jaccard = inter / max(1, union)
+        # 或同时包含同一核心参数对比关键词（如都讲 10微米 vs 20微米国产）
+        same_micron = ("微米" in c1["text"] and "微米" in c2["text"] and "国产" in c1["text"] and "国产" in c2["text"])
+        if jaccard >= 0.35 or same_micron:
+            redundant_ids.extend([int(c1["id"]), int(c2["id"])])
+            redundant_pairs.append(f"[{c1['id']}]↔[{c2['id']}]")
+    if redundant_pairs:
+        hints.append({
+            "severity": "INFO",
+            "type": "repetition",
+            "affected_ids": sorted(set(redundant_ids)),
+            "message": f"相邻段 {'、'.join(redundant_pairs[:4])} 卖点重合度较高，请核查是否留最强一段即可",
+        })
+
+    return hints

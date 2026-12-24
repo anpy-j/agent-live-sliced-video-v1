@@ -258,7 +258,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v2")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v3")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -310,11 +310,11 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v2")
-            fp_v1 = pro_cut_cache.wash1_cache_key(
-                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v1",
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v3")
+            fp_v2 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v2",
             )
-            self.assertNotEqual(fp_v1, fp_new)
+            self.assertNotEqual(fp_v2, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
                 shared, fp_new, clauses, pro_cut_prompts.validate_wash1_response,
@@ -665,6 +665,78 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         )
         self.assertTrue(rep2["fallback"])
         self.assertEqual(ids2, [100, 101, 102])
+
+    def test_category_keywords_and_local_chronology_restore(self):
+        self.assertIn("大衣", pro_cut_selection.extract_category_keywords("皇室婴驼毛大衣"))
+        self.assertIn("裙子", pro_cut_selection.extract_category_keywords("精纺羊毛刺绣A字半身裙"))
+        self.assertIn("马甲", pro_cut_selection.extract_category_keywords("聚宝盆如意宋锦马甲"))
+
+        clauses = [
+            # Intra-section reversal in hook: 553 (1122.2s) placed before 552 (1119.8s)
+            {"id": 552, "start": 1119.8, "end": 1122.2, "text": "整个侧腰位是做的一个钉珠刺绣的"},
+            {"id": 553, "start": 1122.2, "end": 1124.0, "text": "大身做到的是50精纺羊毛半身裙"},
+            # Cross-section local reversal: [404, 405] -> [25] -> [403] (403 is 3.7s before 404!)
+            {"id": 25, "start": 71.5, "end": 74.1, "text": "而且这个细节我们做的是小葫芦"},
+            {"id": 403, "start": 955.9, "end": 959.6, "text": "你们看侧腰位这里有两个小葫芦"},
+            {"id": 404, "start": 959.6, "end": 962.0, "text": "寓意着葫芦整个大身面料聚宝盆"},
+            {"id": 405, "start": 962.0, "end": 964.9, "text": "然后小钱币还有如意对不对"},
+            # Distant Plan-B segment (> 25s away) must stay where placed
+            {"id": 10, "start": 10.0, "end": 14.0, "text": "重锦四重纬高支高密织造"},
+        ]
+        sections = [
+            {"role": "hook", "topic": "开头", "ids": [553, 552]},
+            {"role": "selling_point", "topic": "聚宝盆", "ids": [404, 405]},
+            {"role": "selling_point", "topic": "小葫芦", "ids": [25]},
+            {"role": "selling_point", "topic": "侧腰葫芦", "ids": [403]},
+            {"role": "proof", "topic": "工艺", "ids": [10]},
+        ]
+        fixed_secs, fixed_ids, fixes = pro_cut_selection.restore_local_chronology(sections, clauses)
+        self.assertEqual(fixed_secs[0]["ids"], [552, 553])
+        self.assertEqual(fixed_ids, [552, 553, 403, 404, 405, 25, 10])
+        self.assertGreaterEqual(len(fixes), 2)
+
+    def test_wash3_precheck_hints_catch_missing_category_care_stumble_fragmentation_and_redundancy(self):
+        clauses = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "大身做到的是50精纺羊毛强捻工艺", "usable": True},
+            {"id": 2, "start": 10.0, "end": 14.0, "text": "不是宋锦不是蜀锦是宋锦质感", "usable": True},
+            {"id": 3, "start": 20.0, "end": 24.0, "text": "国产羊驼毛20微米我们10微米细度", "usable": True},
+            {"id": 4, "start": 60.0, "end": 64.0, "text": "国产羊驼毛都是20到60微米我们10微米细度", "usable": True},
+            {"id": 5, "start": 100.0, "end": 102.0, "text": "是同一种工艺的", "usable": True},
+            {"id": 6, "start": 130.0, "end": 132.2, "text": "羊毛专用洗液不要机洗", "usable": True},
+            {"id": 7, "start": 160.0, "end": 161.2, "text": "它大概有6个切缝", "usable": True},
+            {"id": 8, "start": 190.0, "end": 192.0, "text": "上班日常都能穿", "usable": True},
+            {"id": 9, "start": 220.0, "end": 223.5, "text": "这条半身裙比较显没有肚子超显瘦", "usable": True},
+        ]
+        wash2 = {
+            "main_product": "羊毛刺绣半身裙",
+            "sections": [
+                {"role": "hook", "topic": "开头", "ids": [1]},
+                {"role": "selling_point", "topic": "正文", "ids": [2, 3, 4, 5, 6, 7, 8]},
+            ],
+            "ordered_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "hook_ids": [1],
+            "total_seconds": 21.9,
+            "hook_seconds": 3.5,
+        }
+        hints = pro_cut_selection.build_wash3_precheck_hints(wash2, clauses, clauses)
+        hint_types = {h["type"] for h in hints}
+        self.assertIn("missing_product_in_opening", hint_types)
+        self.assertIn("fragmented_or_disordered", hint_types)
+        self.assertIn("fluff_or_qa", hint_types)
+        self.assertIn("repetition", hint_types)
+        cat_hint = next(h for h in hints if h["type"] == "missing_product_in_opening")
+        self.assertIn("[9|", cat_hint["message"])
+
+        # Clean opening with category + coherent body -> 0 hints!
+        clean_w2 = {
+            "main_product": "羊毛刺绣半身裙",
+            "sections": [{"role": "hook", "topic": "开头", "ids": [9]}],
+            "ordered_ids": [9],
+            "hook_ids": [9],
+            "total_seconds": 3.5,
+            "hook_seconds": 3.5,
+        }
+        self.assertEqual(pro_cut_selection.build_wash3_precheck_hints(clean_w2, clauses, clauses), [])
 
     def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
         clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]
