@@ -760,7 +760,7 @@ async function renderMcp(){
 }
 
 async function renderSettings(tab='ai'){
-  setCrumb('系统设置');loading();const data=await api('/api/settings');
+  setCrumb('系统设置');loading();const data=await api(tab==='ai'?'/api/settings':'/api/settings?include_models=0');
   const opts=(map,selected)=>Object.entries(map).map(([value,label])=>`<option value="${value}" ${value===selected?'selected':''}>${label}</option>`).join('');
   const modelOpts=(provider,selected)=>{
     let models=data.ai_models?.[provider]||data.ai_models?.auto||[{id:'auto',name:'自动选择'}];
@@ -890,12 +890,17 @@ async function renderSettings(tab='ai'){
   paintFallbacks();updateFallbackModels();
   setupAIConnection(modelOpts);
   $('[name="ai_engine"]').addEventListener('change',e=>{$('.settings-jev').open=e.target.value==='jev'});
+  const refreshableProviders=new Set(['workbuddy','antigravity']);
   const showCatalogStatus=()=>{
     const provider=$('#aiProvider').value;
-    $('#modelRefreshRow').hidden=provider!=='workbuddy';
-    const info=data.ai_model_catalogs?.workbuddy||{};
-    const descriptions={cli_desktop:'已同步 WorkBuddy 客户端目录，并由 CLI 确认',cli:'已读取当前 CLI 模型目录',desktop:'已读取客户端目录，CLI 尚未确认',product:'当前为安装包参考目录',builtin:'当前为内置参考目录，请打开并登录 WorkBuddy 后刷新'};
-    $('#modelCatalogStatus').textContent=(descriptions[info.source]||'可刷新 WorkBuddy 模型目录')+(info.count?` · ${info.count} 个选项`:'');
+    $('#modelRefreshRow').hidden=!refreshableProviders.has(provider);
+    if(!refreshableProviders.has(provider))return;
+    const info=data.ai_model_catalogs?.[provider]||{};
+    const descriptions=provider==='antigravity'
+      ?{cli:'已读取本机 Antigravity CLI 模型目录',builtin:info.cli_found?'当前为内置参考目录，CLI 暂未返回结果，请检查登录后刷新':'当前为内置参考目录，未检测到本机 Antigravity CLI'}
+      :{cli_desktop:'已同步 WorkBuddy 客户端目录，并由 CLI 确认',cli:'已读取当前 CLI 模型目录',desktop:'已读取客户端目录，CLI 尚未确认',product:'当前为安装包参考目录',builtin:'当前为内置参考目录，请打开并登录 WorkBuddy 后刷新'};
+    const fallbackText=provider==='antigravity'?'可刷新 Antigravity 模型目录':'可刷新 WorkBuddy 模型目录';
+    $('#modelCatalogStatus').textContent=(descriptions[info.source]||fallbackText)+(info.count?` · ${info.count} 个选项`:'');
   };
   showCatalogStatus();
   $('#aiProvider').addEventListener('change',e=>{$('#aiModel').innerHTML=modelOpts(e.target.value,'auto');$('#modelTestStatus').textContent='';showCatalogStatus()});
@@ -910,9 +915,10 @@ async function renderSettings(tab='ai'){
     finally{button.disabled=false}
   });
   $('#refreshModels').addEventListener('click',async()=>{
-    const button=$('#refreshModels');button.disabled=true;button.textContent='刷新中…';
+    const button=$('#refreshModels'),provider=$('#aiProvider').value;
+    button.disabled=true;button.textContent='刷新中…';
     try{
-      const fresh=await api('/api/settings?refresh_models=1');
+      const fresh=await api(`/api/settings?refresh_models=1&provider=${encodeURIComponent(provider)}`);
       data.ai_models=fresh.ai_models;data.ai_model_catalogs=fresh.ai_model_catalogs;
       const selected=$('#aiModel').value;
       $('#aiModel').innerHTML=modelOpts($('#aiProvider').value,selected);
@@ -1064,7 +1070,7 @@ async function openNewJob(){
   ].filter(Boolean);
   if (exportInputs.some(input=>!input.value)) {
     try {
-      const settings = await api('/api/settings');
+      const settings = await api('/api/settings?include_models=0');
       if (settings.export_dir) exportInputs.forEach(input=>{if(!input.value)input.value=settings.export_dir});
     }
     catch (err) {}

@@ -413,6 +413,69 @@ class JobApiTest(unittest.TestCase):
         self.assertIn("opencode/deepseek-v4.1-flash-free", opencode_ids)
         self.assertIn("opencode/glm-5.3-flash-free", opencode_ids)
 
+    def test_settings_exposes_live_antigravity_models_and_refresh(self):
+        live_v1 = [
+            ("auto", "默认配置"),
+            ("gemini-4-neon-high", "Gemini Neon (High)"),
+            ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+        ]
+        live_v2 = [
+            *live_v1,
+            ("gemini-5-preview", "Gemini 5 Preview"),
+        ]
+        info_v1 = {"source": "cli", "count": len(live_v1), "cli_found": True, "confirmed": True}
+        info_v2 = {"source": "cli", "count": len(live_v2), "cli_found": True, "confirmed": True}
+        with patch("agent_video.server.workbuddy_model_catalog", return_value=[("auto", "自动选择")]) as wb_cat, \
+                patch("agent_video.server.workbuddy_catalog_info", return_value={"source": "cli", "count": 1, "confirmed": True}), \
+                patch("agent_video.server.antigravity_model_catalog", side_effect=[live_v1, live_v2]) as agy_cat, \
+                patch("agent_video.server.antigravity_catalog_info", side_effect=[info_v1, info_v2]):
+            initial = self.app.settings()
+            self.assertEqual(initial["ai_models"]["antigravity"], [
+                {"id": "auto", "name": "默认配置"},
+                {"id": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                {"id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},
+            ])
+            self.assertEqual(initial["ai_model_catalogs"]["antigravity"], info_v1)
+            agy_cat.assert_called_with(refresh=False)
+            wb_cat.assert_called_with(refresh=False)
+
+            refreshed = self.app.settings(refresh_models=True, refresh_provider="antigravity")
+            self.assertIn({"id": "gemini-5-preview", "name": "Gemini 5 Preview"},
+                          refreshed["ai_models"]["antigravity"])
+            self.assertEqual(refreshed["ai_model_catalogs"]["antigravity"], info_v2)
+            self.assertEqual(agy_cat.call_args.kwargs, {"refresh": True})
+            self.assertEqual(wb_cat.call_args.kwargs, {"refresh": False})
+
+    def test_settings_http_supports_antigravity_refresh_and_skip_models(self):
+        import threading
+        import urllib.request
+
+        server = Server(("127.0.0.1", 0), self.app)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        with patch("agent_video.server.workbuddy_model_catalog", return_value=[("auto", "自动选择")]) as wb_cat, \
+                patch("agent_video.server.workbuddy_catalog_info", return_value={"source": "cli", "count": 1, "confirmed": True}), \
+                patch("agent_video.server.antigravity_model_catalog", return_value=[
+                    ("auto", "默认配置"), ("gemini-4-neon-high", "Gemini Neon (High)"),
+                ]) as agy_cat, \
+                patch("agent_video.server.antigravity_catalog_info", return_value={
+                    "source": "cli", "count": 2, "cli_found": True, "confirmed": True,
+                }):
+            with urllib.request.urlopen(f"{base}/api/settings?refresh_models=1&provider=antigravity") as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(data["ai_models"]["antigravity"][1]["id"], "gemini-4-neon-high")
+            self.assertEqual(data["ai_model_catalogs"]["antigravity"]["source"], "cli")
+            agy_cat.assert_called_once_with(refresh=True)
+            wb_cat.assert_called_once_with(refresh=False)
+
+            with urllib.request.urlopen(f"{base}/api/settings?include_models=0") as resp:
+                lite = json.loads(resp.read().decode("utf-8"))
+            self.assertNotIn("ai_models", lite)
+            self.assertEqual(agy_cat.call_count, 1)
+
     def test_test_ai_model_delegates_api_provider(self):
         with patch.object(self.app.ai_access, "test",
                           return_value={"ok": True, "message": "连接成功"}) as probe:

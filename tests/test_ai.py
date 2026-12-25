@@ -563,5 +563,125 @@ class ProbeProviderTest(unittest.TestCase):
                 pipeline_ai.probe_provider(provider="opencode", model="auto")
 
 
+class AntigravityModelCatalogTest(unittest.TestCase):
+    def setUp(self):
+        from agent_video import ai
+        ai._antigravity_catalog_cache.clear()
+        ai._antigravity_catalog_metadata.clear()
+        AntigravityCli._model_cache = None
+
+    def test_fallback_models_reflect_latest_antigravity_catalog(self):
+        from agent_video.ai import ANTIGRAVITY_FALLBACK_MODELS
+        ids = {model_id for model_id, _ in ANTIGRAVITY_FALLBACK_MODELS}
+        self.assertEqual(ANTIGRAVITY_FALLBACK_MODELS[0], ("auto", "默认配置"))
+        for expected in (
+            "gemini-4-neon-high",
+            "gemini-4-carbon-high",
+            "gemini-helium-high",
+            "gemini-4-hydrogen-high",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-high",
+        ):
+            self.assertIn(expected, ids)
+        for stale in ("gemini-3.8-flash-high", "gemini-3.1-pro-high", "claude-opus-4-6-thinking"):
+            self.assertNotIn(stale, ids)
+
+    def test_catalog_reads_live_cli_output_caches_and_refreshes(self):
+        from agent_video.ai import antigravity_catalog_info, antigravity_model_catalog
+        with tempfile.TemporaryDirectory() as tmp:
+            agy = Path(tmp) / "agy.exe"
+            agy.write_text("stub", encoding="utf-8")
+            first = Mock(
+                returncode=0,
+                stdout=(
+                    "\x1b[32mFetching available models...\x1b[0m\n"
+                    "gemini-4-neon-high\tGemini Neon (High)\n"
+                    "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+                    "gemini-4-neon-high\tDuplicate Should Skip\n"
+                ),
+            )
+            second = Mock(
+                returncode=0,
+                stdout=(
+                    "Fetching available models...\n"
+                    "gemini-4-neon-high\tGemini Neon (High)\n"
+                    "gemini-5-next\tGemini 5 Next\n"
+                ),
+            )
+            with patch("agent_video.ai.os.access", return_value=True), \
+                    patch("agent_video.ai.subprocess.run", side_effect=[first, second]) as run:
+                catalog = antigravity_model_catalog(agy)
+                self.assertEqual(catalog, [
+                    ("auto", "默认配置"),
+                    ("gemini-4-neon-high", "Gemini Neon (High)"),
+                    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                ])
+                info = antigravity_catalog_info()
+                self.assertEqual(info["source"], "cli")
+                self.assertTrue(info["confirmed"])
+                self.assertTrue(info["cli_found"])
+                self.assertEqual(info["count"], 3)
+                # Cached within TTL
+                self.assertEqual(antigravity_model_catalog(agy), catalog)
+                self.assertEqual(run.call_count, 1)
+                # Explicit refresh bypasses cache and sees new models
+                refreshed = antigravity_model_catalog(agy, refresh=True)
+                self.assertEqual(run.call_count, 2)
+                self.assertIn(("gemini-5-next", "Gemini 5 Next"), refreshed)
+
+    def test_failed_cli_falls_back_without_long_cache_lockin(self):
+        from agent_video import ai
+        with tempfile.TemporaryDirectory() as tmp:
+            agy = Path(tmp) / "agy.exe"
+            agy.write_text("stub", encoding="utf-8")
+            ok = Mock(returncode=0, stdout="gemini-4-neon-high\tGemini Neon (High)\n")
+            with patch("agent_video.ai.os.access", return_value=True), \
+                    patch("agent_video.ai.subprocess.run",
+                          side_effect=[subprocess.TimeoutExpired("agy", 30), ok]) as run:
+                fallback = ai.antigravity_model_catalog(agy)
+                self.assertEqual(fallback, list(ai.ANTIGRAVITY_FALLBACK_MODELS))
+                info = ai.antigravity_catalog_info()
+                self.assertEqual(info["source"], "builtin")
+                self.assertFalse(info["confirmed"])
+                self.assertTrue(info["cli_found"])
+                # Expire only the short fallback TTL (< main TTL)
+                for key, (ts, items, confirmed) in list(ai._antigravity_catalog_cache.items()):
+                    ai._antigravity_catalog_cache[key] = (
+                        ts - (ai._ANTIGRAVITY_FALLBACK_TTL_SECONDS + 1), items, confirmed
+                    )
+                recovered = ai.antigravity_model_catalog(agy)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(recovered, [
+                    ("auto", "默认配置"),
+                    ("gemini-4-neon-high", "Gemini Neon (High)"),
+                ])
+                self.assertEqual(ai.antigravity_catalog_info()["source"], "cli")
+
+    def test_missing_cli_reports_builtin_without_cli_found(self):
+        from agent_video import ai
+        with patch("agent_video.ai._antigravity_cli_entries", return_value=[]):
+            catalog = ai.antigravity_model_catalog()
+        self.assertEqual(catalog, list(ai.ANTIGRAVITY_FALLBACK_MODELS))
+        info = ai.antigravity_catalog_info()
+        self.assertEqual(info["source"], "builtin")
+        self.assertFalse(info["cli_found"])
+        self.assertFalse(info["confirmed"])
+
+    def test_cli_entries_discover_env_override_and_windows_localappdata(self):
+        from agent_video import ai
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy = root / "agy" / "bin" / "agy.exe"
+            agy.parent.mkdir(parents=True)
+            agy.write_text("stub", encoding="utf-8")
+            with patch.dict(os.environ, {"ANTIGRAVITY_CLI": str(agy)}, clear=False):
+                self.assertEqual(ai._antigravity_cli_entries(), [agy])
+            with patch.dict(os.environ, {"ANTIGRAVITY_CLI": "", "LOCALAPPDATA": str(root)}, clear=False), \
+                    patch("agent_video.ai.shutil.which", return_value=None), \
+                    patch("agent_video.ai.Path.home", return_value=root / "home"):
+                self.assertIn(agy, ai._antigravity_cli_entries())
+
+
 if __name__ == "__main__":
     unittest.main()

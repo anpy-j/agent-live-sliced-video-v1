@@ -22,9 +22,9 @@ except ImportError:  # pragma: no cover - Windows fallback keeps single-process 
     fcntl = None  # type: ignore[assignment]
 
 from .ai import (
-    ANTIGRAVITY_FALLBACK_MODELS,
     CODEX_MODELS,
     OPENCODE_FALLBACK_MODELS,
+    antigravity_model_catalog, antigravity_catalog_info,
     workbuddy_model_catalog, workbuddy_catalog_info,
 )
 from .db import Store, utc_now
@@ -1027,7 +1027,9 @@ try {{
             return {"job_id": job_id, "stage_id": stage_id, "queued": True}
         raise KeyError(f"未知工具: {name}")
 
-    def settings(self, *, refresh_models: bool = False) -> dict[str, Any]:
+    def settings(self, *, refresh_models: bool = False,
+                 refresh_provider: str | None = None,
+                 include_models: bool = True) -> dict[str, Any]:
         keys = ["engine_python", "skill_path", "mcp_enabled", "mcp_token",
                 "ai_engine", "ai_provider", "ai_model", "jev_base_url", "export_dir", "ai_fallbacks", "cloud_server"]
         result = {key: self.store.get_setting(key) for key in keys}
@@ -1043,26 +1045,33 @@ try {{
             result["jev_api_key"] = ""
         result["engine_path"] = str(self.resource_root / "agent_video" / "engine")
         result["engine_bundled"] = True
-        result["ai_models"] = {
-            "api": [{"id": self.store.get_setting("api_model", ""), "name": self.store.get_setting("api_model", "请先配置 API")}],
-            "auto": [{"id": "auto", "name": "自动选择"}],
-            "opencode": [
-                {"id": model_id, "name": name}
-                for model_id, name in [("auto", "默认配置"), *OPENCODE_FALLBACK_MODELS]
-            ],
-            "codex": [
-                {"id": model_id, "name": name} for model_id, name in CODEX_MODELS
-            ],
-            "workbuddy": [
-                {"id": model_id, "name": name}
-                for model_id, name in workbuddy_model_catalog(refresh=refresh_models)
-            ],
-            "antigravity": [
-                {"id": model_id, "name": name}
-                for model_id, name in ANTIGRAVITY_FALLBACK_MODELS
-            ],
-        }
-        result["ai_model_catalogs"] = {"workbuddy": workbuddy_catalog_info()}
+        if include_models:
+            target_provider = str(refresh_provider or "").strip().lower()
+            refresh_workbuddy = refresh_models and target_provider in ("", "workbuddy")
+            refresh_antigravity = refresh_models and target_provider in ("", "antigravity")
+            result["ai_models"] = {
+                "api": [{"id": self.store.get_setting("api_model", ""), "name": self.store.get_setting("api_model", "请先配置 API")}],
+                "auto": [{"id": "auto", "name": "自动选择"}],
+                "opencode": [
+                    {"id": model_id, "name": name}
+                    for model_id, name in [("auto", "默认配置"), *OPENCODE_FALLBACK_MODELS]
+                ],
+                "codex": [
+                    {"id": model_id, "name": name} for model_id, name in CODEX_MODELS
+                ],
+                "workbuddy": [
+                    {"id": model_id, "name": name}
+                    for model_id, name in workbuddy_model_catalog(refresh=refresh_workbuddy)
+                ],
+                "antigravity": [
+                    {"id": model_id, "name": name}
+                    for model_id, name in antigravity_model_catalog(refresh=refresh_antigravity)
+                ],
+            }
+            result["ai_model_catalogs"] = {
+                "workbuddy": workbuddy_catalog_info(),
+                "antigravity": antigravity_catalog_info(),
+            }
         return result
 
     def test_ai_model(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1511,7 +1520,12 @@ class Handler(BaseHTTPRequestHandler):
                     job["deliverables"] = self.app.deliverable_info(job)
                 return self.json_response(job or {"error": "任务不存在"}, 200 if job else 404)
             if path == "/api/settings":
-                return self.json_response(self.app.settings(refresh_models=urllib.parse.parse_qs(query).get("refresh_models") == ["1"]))
+                qs = urllib.parse.parse_qs(query)
+                return self.json_response(self.app.settings(
+                    refresh_models=qs.get("refresh_models") == ["1"],
+                    refresh_provider=(qs.get("provider") or [None])[0],
+                    include_models=qs.get("include_models") != ["0"],
+                ))
             if path == "/api/skill":
                 return self.json_response(self.app.skill())
             if path == "/api/mcp":

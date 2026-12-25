@@ -262,14 +262,164 @@ def workbuddy_model_catalog(executable: Path | None = None, *, refresh: bool = F
 
 ANTIGRAVITY_FALLBACK_MODELS = [
     ("auto", "默认配置"),
-    ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-    ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
-    ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
-    ("gemini-3.1-pro-high", "Gemini 3.1 Pro (High)"),
-    ("gemini-3.1-pro-low", "Gemini 3.1 Pro (Low)"),
-    ("claude-sonnet-4-6", "Claude Sonnet 4.6 (Thinking)"),
-    ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
+    ("gemini-4-neon-high", "Gemini Neon (High)"),
+    ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+    ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+    ("gemini-4-neon-low", "Gemini Neon (Low)"),
+    ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+    ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+    ("gemini-helium-high", "Gemini Helium (High)"),
+    ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+    ("gemini-helium-medium", "Gemini Helium (Medium)"),
+    ("gemini-helium-low", "Gemini Helium (Low)"),
+    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+    ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"),
+    ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+    ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
 ]
+
+_ANTIGRAVITY_CATALOG_TTL_SECONDS = 120
+_ANTIGRAVITY_FALLBACK_TTL_SECONDS = 15
+_ANTIGRAVITY_PROBE_TIMEOUT_SECONDS = 30
+_antigravity_catalog_cache: dict[str, tuple[float, list[tuple[str, str]], bool]] = {}
+_antigravity_catalog_metadata: dict[str, dict[str, Any]] = {}
+_antigravity_catalog_state = threading.local()
+_antigravity_catalog_lock = threading.Lock()
+
+
+def antigravity_catalog_info() -> dict[str, Any]:
+    with _antigravity_catalog_lock:
+        return dict(_antigravity_catalog_metadata.get(
+            getattr(_antigravity_catalog_state, "key", ""),
+            {"source": "builtin", "confirmed": False},
+        ))
+
+
+def _antigravity_cli_entries(executable: Path | None = None) -> list[Path]:
+    """查找本机 Antigravity CLI（agy）可执行文件，优先使用显式传入或环境变量路径。"""
+    given = executable or os.environ.get("ANTIGRAVITY_CLI")
+    if given:
+        path = Path(given).expanduser()
+        return [path] if path.is_file() else []
+    candidates: list[Path] = []
+    which = shutil.which("agy")
+    if which:
+        candidates.append(Path(which))
+    local_app = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    candidates.extend([
+        Path.home() / ".local" / "bin" / "agy",
+        local_app / "agy" / "bin" / "agy.exe",
+        Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+        Path.home() / ".antigravity" / "bin" / ("agy.exe" if sys.platform == "win32" else "agy"),
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/local/bin/agy"),
+    ])
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            key = str(candidate.resolve())
+        except OSError:
+            key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(candidate)
+    return unique
+
+
+def _parse_antigravity_models_output(stdout: str) -> list[tuple[str, str]]:
+    """解析 `agy models` 输出的制表符分隔模型列表。"""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", stdout or "")
+    parsed: list[tuple[str, str]] = []
+    seen_ids: set[str] = {"auto"}
+    for line in clean.splitlines():
+        parts = line.strip().split("\t", 1)
+        if len(parts) != 2:
+            continue
+        model_id = parts[0].strip()
+        display_name = parts[1].strip() or model_id
+        if not model_id or model_id.startswith("Fetching") or model_id in seen_ids:
+            continue
+        seen_ids.add(model_id)
+        parsed.append((model_id, display_name))
+    return parsed
+
+
+def _antigravity_live_models(executable: Path | None = None) -> list[tuple[str, str]]:
+    """实时调用本机 Antigravity CLI `agy models` 读取当前可用模型目录。"""
+    for entry in _antigravity_cli_entries(executable):
+        if not (entry.is_file() and os.access(entry, os.X_OK)):
+            continue
+        try:
+            result = subprocess.run(
+                [str(entry), "models"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=_ANTIGRAVITY_PROBE_TIMEOUT_SECONDS,
+                env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        rc = getattr(result, "returncode", 0)
+        if isinstance(rc, int) and rc != 0:
+            continue
+        parsed = _parse_antigravity_models_output(result.stdout or "")
+        if parsed:
+            return parsed
+    return []
+
+
+def antigravity_model_catalog(executable: Path | None = None, *, refresh: bool = False) -> list[tuple[str, str]]:
+    """优先实时读取本机 Antigravity CLI 模型目录；失败时回退到内置最新参考目录。"""
+    entries = _antigravity_cli_entries(executable)
+    resolved = entries[0] if entries else None
+    cache_key = str(resolved) if resolved else "*"
+    if resolved:
+        try:
+            cache_key += f":{resolved.stat().st_mtime_ns}"
+        except OSError:
+            pass
+
+    _antigravity_catalog_state.key = cache_key
+    now = time.monotonic()
+    with _antigravity_catalog_lock:
+        cached = _antigravity_catalog_cache.get(cache_key)
+        if not refresh and cached:
+            ts, catalog, confirmed = cached
+            ttl = _ANTIGRAVITY_CATALOG_TTL_SECONDS if confirmed else _ANTIGRAVITY_FALLBACK_TTL_SECONDS
+            if now - ts < ttl:
+                return list(catalog)
+
+    live_models = _antigravity_live_models(resolved) if resolved else []
+    if live_models:
+        catalog = [("auto", "默认配置"), *live_models]
+        source = "cli"
+        confirmed = True
+    else:
+        catalog = list(ANTIGRAVITY_FALLBACK_MODELS)
+        source = "builtin"
+        confirmed = False
+
+    with _antigravity_catalog_lock:
+        _antigravity_catalog_metadata[cache_key] = {
+            "source": source,
+            "count": len(catalog),
+            "cli_found": bool(resolved),
+            "confirmed": confirmed,
+        }
+        _antigravity_catalog_cache[cache_key] = (time.monotonic(), catalog, confirmed)
+    return list(catalog)
 
 CODEX_MODELS = [
     ("auto", "默认配置"),
@@ -1056,29 +1206,10 @@ class AntigravityCli(CliProvider):
     display_name = "Antigravity CLI"
     _model_cache: tuple[float, list[tuple[str, str]]] | None = None
 
-    def models(self) -> list[tuple[str, str]]:
-        now = time.monotonic()
-        cache = type(self)._model_cache
-        if cache and now - cache[0] < 300:
-            return cache[1]
-        choices = ANTIGRAVITY_FALLBACK_MODELS
-        if self.executable.is_file() and os.access(self.executable, os.X_OK):
-            try:
-                result = subprocess.run(
-                    [str(self.executable), "models"], capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=15,
-                    env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
-                )
-                parsed = []
-                for line in result.stdout.splitlines():
-                    parts = line.strip().split("\t", 1)
-                    if len(parts) == 2 and parts[0] and not parts[0].startswith("Fetching"):
-                        parsed.append((parts[0], parts[1]))
-                if parsed:
-                    choices = [("auto", "默认配置"), *parsed]
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        type(self)._model_cache = (now, choices)
+    def models(self, *, refresh: bool = False) -> list[tuple[str, str]]:
+        force = refresh or type(self)._model_cache is None
+        choices = antigravity_model_catalog(self.executable, refresh=force)
+        type(self)._model_cache = (time.monotonic(), choices)
         return choices
 
     _ALIASES: dict[str, str] = {
