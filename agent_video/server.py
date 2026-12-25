@@ -372,13 +372,21 @@ class Application:
             from .jianying import default_export_dir, next_available_title
             output_dir = payload.get("export_dir") or default_export_dir()
             title = next_available_title(
-                str(payload["draft_name"]), self.store.list_job_titles(), output_dir
+                str(payload["draft_name"]),
+                self.store.list_job_titles(),
+                output_dir,
+                pipeline_version=version,
             )
         else:
             default_title = f"{vt.title}_成片重组" if job_type == "remix" else vt.title
-            title = str(payload.get("title") or default_title).strip()[:120]
-        if not title:
-            title = "成片重组" if job_type == "remix" else (vt.title or "虚拟时间线剪辑")
+            raw_title = str(payload.get("title") or default_title).strip()
+            if not raw_title:
+                raw_title = "成片重组" if job_type == "remix" else (vt.title or "虚拟时间线剪辑")
+            if job_type != "remix":
+                from .jianying import apply_draft_version_suffix
+                title = apply_draft_version_suffix(raw_title, version, max_length=120)
+            else:
+                title = raw_title[:120]
 
         if job_type == "remix":
             target_seconds = ""
@@ -530,9 +538,21 @@ class Application:
             entry = library["drafts"].get(draft["id"]) or {}
             draft["folder"] = entry.get("folder", "")
             draft["note"] = entry.get("note", "")
-            draft["suggested_title"] = next_available_title(
-                draft["name"], titles, export_dir
+            plain_title = next_available_title(draft["name"], titles, export_dir)
+            v1_title = next_available_title(
+                draft["name"], titles, export_dir, pipeline_version="v1"
             )
+            pro_cut_title = next_available_title(
+                draft["name"], titles, export_dir, pipeline_version="pro_cut"
+            )
+            draft["suggested_titles"] = {
+                "v1": v1_title,
+                "pro_cut": pro_cut_title,
+                "v2": plain_title,
+                "v3": plain_title,
+                "clean_cut": plain_title,
+            }
+            draft["suggested_title"] = v1_title
             root = path_key(draft["path"]) + os.sep if draft.get("path") else None
             timelines = list(draft.get("timelines") or [])
             if draft.get("recommended_timeline"):

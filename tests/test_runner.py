@@ -190,6 +190,50 @@ class SucceedArtifactsTest(unittest.TestCase):
 
             self.assertEqual(exported[0].parent.name, "伯恩夫人0926-1")
 
+    def test_export_outputs_versioned_titles_increment_without_collision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner = JobRunner(Store(root / "agent.db"), root)
+            workspace = root / "workspace"
+            deliverables = workspace / "deliverables"
+            deliverables.mkdir(parents=True)
+            (deliverables / "素材1222-爆款精剪.mp4").write_bytes(b"pro-cut-video")
+            export_dir = root / "exports"
+            merge_manifest = {
+                "pipeline_version": "pro_cut",
+                "output": "deliverables/素材1222-爆款精剪.mp4",
+                "source": str(root / "media.mp4"),
+                "segments": [{"id": 0, "start": 0.0, "end": 3.0}],
+            }
+
+            first_merge = runner._export_outputs(
+                workspace, merge_manifest, str(export_dir), "merge",
+                "素材1222-爆款精剪", str(root / "media.mp4"))
+            second_merge = runner._export_outputs(
+                workspace, merge_manifest, str(export_dir), "merge",
+                "素材1222-爆款精剪", str(root / "media.mp4"))
+            self.assertEqual(first_merge[0].name, "素材1222-爆款精剪.mp4")
+            self.assertEqual(second_merge[0].name, "素材1222-爆款精剪-1.mp4")
+
+            def fake_render(media, segment, output, workdir, **kwargs):
+                Path(output).write_bytes(b"clip")
+                return output
+
+            with patch.object(runner_module, "render_segment", side_effect=fake_render):
+                first_seg = runner._export_outputs(
+                    workspace, merge_manifest, str(export_dir), "segments",
+                    "素材1222-爆款精剪", str(root / "media.mp4"))
+                second_seg = runner._export_outputs(
+                    workspace, merge_manifest, str(export_dir), "segments",
+                    "素材1222-爆款精剪", str(root / "media.mp4"))
+                v1_seg = runner._export_outputs(
+                    workspace, {**merge_manifest, "pipeline_version": "v1"},
+                    str(export_dir), "segments", "素材1222-V1", str(root / "media.mp4"))
+
+            self.assertEqual(first_seg[0].parent.name, "素材1222-爆款精剪")
+            self.assertEqual(second_seg[0].parent.name, "素材1222-爆款精剪-1")
+            self.assertEqual(v1_seg[0].parent.name, "素材1222-V1")
+
 
 class EditCountTest(unittest.TestCase):
     def test_succeed_increments_edit_count(self):

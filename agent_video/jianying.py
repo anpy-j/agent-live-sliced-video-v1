@@ -258,11 +258,82 @@ def list_jianying_drafts(
     return result
 
 
-def draft_title_base(draft_name: str, now: datetime | None = None) -> str:
+DRAFT_VERSION_SUFFIXES: dict[str, str] = {
+    "v1": "V1",
+    "pro_cut": "爆款精剪",
+}
+
+_MANAGED_VERSION_SUFFIX_RE = re.compile(r"(?i)(?:[-_\s]*)(?:v1|爆款精剪)(?:-\d+)?$")
+_VERSION_TARGET_SUFFIX_RE: dict[str, re.Pattern[str]] = {
+    "V1": re.compile(r"(?i)(?:[-_\s]*)v1(?:-\d+)?$"),
+    "爆款精剪": re.compile(r"(?:[-_\s]*)爆款精剪(?:-\d+)?$"),
+}
+
+
+def draft_version_suffix(pipeline_version: object = None) -> str:
+    if pipeline_version is None:
+        return ""
+    version = str(pipeline_version).strip().lower()
+    if version == "pro-cut":
+        version = "pro_cut"
+    return DRAFT_VERSION_SUFFIXES.get(version, "")
+
+
+def strip_draft_version_suffix(title: str) -> str:
+    current = str(title or "").strip()
+    while current:
+        stripped = _MANAGED_VERSION_SUFFIX_RE.sub("", current).rstrip("-_ \t")
+        if not stripped or stripped == current:
+            break
+        current = stripped
+    return current
+
+
+def apply_draft_version_suffix(
+    title: str,
+    pipeline_version: object = None,
+    *,
+    replace_unversioned: bool = False,
+    max_length: int | None = None,
+) -> str:
+    text = str(title or "").strip()
+    if not text:
+        return ""
+    suffix = draft_version_suffix(pipeline_version)
+    if not suffix:
+        result = strip_draft_version_suffix(text) if replace_unversioned else text
+        return result[:max_length] if max_length else result
+
+    target_re = _VERSION_TARGET_SUFFIX_RE[suffix]
+    if target_re.search(text):
+        prefix = target_re.sub("", text).rstrip("-_ \t")
+        if not prefix or strip_draft_version_suffix(prefix) == prefix:
+            if max_length and len(text) > max_length:
+                base = strip_draft_version_suffix(text).rstrip("-_ \t")
+                limit = max(1, max_length - len(suffix) - 1)
+                trimmed = base[:limit].rstrip("-_ \t")
+                return f"{trimmed}-{suffix}" if trimmed else suffix[:max_length]
+            return text
+
+    base = strip_draft_version_suffix(text).rstrip("-_ \t")
+    if not base:
+        base = text.rstrip("-_ \t")
+    if max_length:
+        limit = max(1, max_length - len(suffix) - 1)
+        base = base[:limit].rstrip("-_ \t")
+    return f"{base}-{suffix}" if base else suffix[:max_length]
+
+
+def draft_title_base(
+    draft_name: str,
+    now: datetime | None = None,
+    pipeline_version: object = None,
+) -> str:
     clean_name = re.sub(r"[\\/:*?\"<>|]+", "", str(draft_name)).strip()
     if not clean_name:
         clean_name = "剪映草稿"
-    return f"{clean_name}{(now or datetime.now()).strftime('%m%d')}"
+    base = f"{clean_name}{(now or datetime.now()).strftime('%m%d')}"
+    return apply_draft_version_suffix(base, pipeline_version)
 
 
 def next_available_title(
@@ -270,8 +341,9 @@ def next_available_title(
     existing_titles: Iterable[str],
     export_dir: str | Path | None = None,
     now: datetime | None = None,
+    pipeline_version: object = None,
 ) -> str:
-    base = draft_title_base(draft_name, now)
+    base = draft_title_base(draft_name, now, pipeline_version=pipeline_version)
     used = {str(title).casefold() for title in existing_titles}
     folder = Path(export_dir).expanduser() if export_dir else None
 

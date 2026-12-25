@@ -473,7 +473,7 @@ class JobApiTest(unittest.TestCase):
             "export_mode": "segments",
         })
         self.assertEqual(job["job_type"], "timeline")
-        self.assertEqual(job["title"], "F家限定 / 时间线01 · 约 1 分钟")
+        self.assertEqual(job["title"], "F家限定 / 时间线01 · 约 1 分钟-V1")
         self.assertIsNotNone(job.get("timeline_meta"))
         self.assertEqual(job["timeline_meta"]["segment_count"], 1)
         self.assertEqual(job["target_seconds"], "90-120")
@@ -528,6 +528,99 @@ class JobApiTest(unittest.TestCase):
             encoding="utf-8"))
         self.assertEqual(restored["dedupe_strength"], "strict")
         self.assertTrue((Path(job["workspace"]) / "virtual_timeline.json").is_file())
+
+    def test_timeline_job_version_naming_single_batch_and_direct_isolation(self):
+        draft_file = self.root / "draft_content.json"
+        draft_content = {
+            "materials": {"videos": [{"id": "v1", "path": str(self.video)}]},
+            "tracks": [{
+                "type": "video",
+                "segments": [{
+                    "id": "s1",
+                    "material_id": "v1",
+                    "source_timerange": {"start": 0, "duration": 60000000},
+                    "target_timerange": {"start": 0, "duration": 60000000},
+                }]
+            }]
+        }
+        draft_file.write_text(json.dumps(draft_content, ensure_ascii=False), encoding="utf-8")
+        export_dir = self.root / "draft-exports"
+
+        # Single draft auto_title: V1 and pro_cut get version suffixes, repeated runs increment
+        v1_first = self.app.create_job({
+            "job_type": "timeline", "pipeline_version": "v1",
+            "draft_path": str(draft_file), "draft_name": "【伊丽莎白】素材",
+            "auto_title": True, "export_dir": str(export_dir),
+        })
+        v1_second = self.app.create_job({
+            "job_type": "timeline", "pipeline_version": "v1",
+            "draft_path": str(draft_file), "draft_name": "【伊丽莎白】素材",
+            "auto_title": True, "export_dir": str(export_dir),
+        })
+        pro_first = self.app.create_job({
+            "job_type": "timeline", "pipeline_version": "pro_cut",
+            "draft_path": str(draft_file), "draft_name": "【伊丽莎白】素材",
+            "auto_title": True, "export_dir": str(export_dir),
+        })
+        pro_second = self.app.create_job({
+            "job_type": "timeline", "pipeline_version": "pro_cut",
+            "draft_path": str(draft_file), "draft_name": "【伊丽莎白】素材",
+            "auto_title": True, "export_dir": str(export_dir),
+        })
+        self.assertRegex(v1_first["title"], r"^【伊丽莎白】素材\d{4}-V1$")
+        self.assertEqual(v1_second["title"], f"{v1_first['title']}-1")
+        self.assertRegex(pro_first["title"], r"^【伊丽莎白】素材\d{4}-爆款精剪$")
+        self.assertEqual(pro_second["title"], f"{pro_first['title']}-1")
+
+        # Batch drafts under pro_cut and v1
+        batch_pro = [
+            self.app.create_job({
+                "job_type": "timeline", "pipeline_version": "pro_cut",
+                "draft_path": str(draft_file), "draft_name": name,
+                "auto_title": True, "export_dir": str(export_dir),
+            })["title"]
+            for name in ("草稿甲", "草稿乙")
+        ]
+        self.assertTrue(all(t.endswith("-爆款精剪") for t in batch_pro))
+
+        # Other versions remain unchanged (no version suffix)
+        for ver in ("v2", "v3", "clean_cut"):
+            other = self.app.create_job({
+                "job_type": "timeline", "pipeline_version": ver,
+                "draft_path": str(draft_file), "draft_name": f"其他版本_{ver}",
+                "auto_title": True, "export_dir": str(export_dir),
+            })
+            self.assertRegex(other["title"], rf"^其他版本_{ver}\d{{4}}$")
+
+        # Explicit title: no duplicate suffix, replaces opposite version suffix
+        no_dup_v1 = self.app.create_job({
+            "job_type": "timeline", "pipeline_version": "v1",
+            "draft_path": str(draft_file), "title": "自定义素材V1",
+            "export_dir": str(export_dir),
+        })
+        self.assertEqual(no_dup_v1["title"], "自定义素材V1")
+        switched_to_pro = self.app.create_job({
+            "job_type": "timeline", "pipeline_version": "pro_cut",
+            "draft_path": str(draft_file), "title": "自定义素材-V1",
+            "export_dir": str(export_dir),
+        })
+        self.assertEqual(switched_to_pro["title"], "自定义素材-爆款精剪")
+        no_dup_pro = self.app.create_job({
+            "job_type": "timeline", "pipeline_version": "pro_cut",
+            "draft_path": str(draft_file), "title": "自定义素材爆款精剪",
+            "export_dir": str(export_dir),
+        })
+        self.assertEqual(no_dup_pro["title"], "自定义素材爆款精剪")
+
+        # Direct jobs are NOT given draft version suffixes
+        direct_v1 = self.app.create_job({
+            "source_path": str(self.video), "title": "直播直出", "pipeline_version": "v1",
+        })
+        direct_pro = self.app.create_job({
+            "source_path": str(self.video), "title": "直播直出", "pipeline_version": "pro_cut",
+        })
+        self.assertEqual(direct_v1["title"], "直播直出")
+        self.assertEqual(direct_pro["title"], "直播直出")
 
 
 class JianyingDraftLibraryTest(unittest.TestCase):
@@ -594,6 +687,18 @@ class JianyingDraftLibraryTest(unittest.TestCase):
         self.assertEqual(payload["folders"], [])
         self.assertEqual(payload["drafts"][0]["folder"], "")
         self.assertEqual(payload["drafts"][0]["note"], "")
+
+    def test_listing_provides_versioned_suggested_titles(self):
+        drafts = [{"id": "draft-c", "name": "【伊丽莎白】素材", "cover_path": None}]
+        with patch("agent_video.jianying.list_jianying_drafts", return_value=drafts):
+            payload = self.app.list_jianying_drafts()
+        item = payload["drafts"][0]
+        self.assertTrue(item["suggested_title"].endswith("-V1"))
+        self.assertEqual(item["suggested_titles"]["v1"], item["suggested_title"])
+        self.assertTrue(item["suggested_titles"]["pro_cut"].endswith("-爆款精剪"))
+        self.assertFalse(item["suggested_titles"]["v2"].endswith("-V1"))
+        self.assertFalse(item["suggested_titles"]["v3"].endswith("-V1"))
+        self.assertFalse(item["suggested_titles"]["clean_cut"].endswith("-V1"))
 
 
 if __name__ == "__main__":
