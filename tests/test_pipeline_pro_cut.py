@@ -56,9 +56,9 @@ def _make_sample_video(path: Path, duration: float = 4.0) -> None:
 def _sample_clauses() -> list[dict]:
     """Synthetic women's wear coat clauses with homophones, contiguous groups, and noise."""
     return [
-        {"id": 0, "start": 0.0, "end": 3.5, "text": "这件黄氏婴驼大衣用的是秘鲁安迪斯高海拔头层绒毛", "usable": True},
-        {"id": 1, "start": 3.7, "end": 8.0, "text": "手感软糯顺滑光泽像水波纹一样非常高级", "usable": True},
-        {"id": 2, "start": 8.2, "end": 12.5, "text": "整件全手工双面呢缝制穿十年都不容易变形", "usable": True},
+        {"id": 0, "start": 0.0, "end": 2.5, "text": "这件黄氏婴驼大衣用的是秘鲁安迪斯高海拔头层绒毛", "usable": True},
+        {"id": 1, "start": 2.7, "end": 5.5, "text": "手感软糯顺滑光泽像水波纹一样非常高级", "usable": True},
+        {"id": 2, "start": 5.7, "end": 8.5, "text": "整件全手工双面呢缝制穿十年都不容易变形", "usable": True},
         {"id": 3, "start": 16.0, "end": 19.0, "text": "1米6以上穿长的159以下穿短的", "usable": True},
         {"id": 4, "start": 20.0, "end": 23.0, "text": "年纪小买灰的想显瘦买黑的", "usable": True},
         {"id": 5, "start": 27.0, "end": 31.0, "text": "经典直筒廓形落肩剪裁微胖梨形穿上直接藏胯显瘦", "usable": True},
@@ -133,8 +133,8 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
     def test_compact_format_pause_gaps_and_chunking_with_overlap(self):
         clauses = _sample_clauses()
         compact = pro_cut_prompts.format_clauses_compact(clauses, pause_gap=3.0)
-        self.assertIn("[0|3.5s]", compact)
-        self.assertIn("\n\n[3|3.0s]", compact)  # gap 16.0 - 12.5 = 3.5s > 3.0s
+        self.assertIn("[0|2.5s]", compact)
+        self.assertIn("\n\n[3|3.0s]", compact)  # gap 16.0 - 8.5 = 7.5s > 3.0s
 
         # Single pass when <= 28,000 chars
         single = pro_cut_prompts.split_clauses_into_chunks(clauses)
@@ -258,7 +258,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v3")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v4")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -310,11 +310,11 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v3")
-            fp_v2 = pro_cut_cache.wash1_cache_key(
-                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v2",
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v4")
+            fp_v3 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v3",
             )
-            self.assertNotEqual(fp_v2, fp_new)
+            self.assertNotEqual(fp_v3, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
                 shared, fp_new, clauses, pro_cut_prompts.validate_wash1_response,
@@ -701,10 +701,10 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             {"id": 2, "start": 10.0, "end": 14.0, "text": "不是宋锦不是蜀锦是宋锦质感", "usable": True},
             {"id": 3, "start": 20.0, "end": 24.0, "text": "国产羊驼毛20微米我们10微米细度", "usable": True},
             {"id": 4, "start": 60.0, "end": 64.0, "text": "国产羊驼毛都是20到60微米我们10微米细度", "usable": True},
-            {"id": 5, "start": 100.0, "end": 102.0, "text": "是同一种工艺的", "usable": True},
-            {"id": 6, "start": 130.0, "end": 132.2, "text": "羊毛专用洗液不要机洗", "usable": True},
+            {"id": 5, "start": 100.0, "end": 101.2, "text": "是同一种工艺的", "usable": True},
+            {"id": 6, "start": 130.0, "end": 131.3, "text": "羊毛专用洗液不要机洗", "usable": True},
             {"id": 7, "start": 160.0, "end": 161.2, "text": "它大概有6个切缝", "usable": True},
-            {"id": 8, "start": 190.0, "end": 192.0, "text": "上班日常都能穿", "usable": True},
+            {"id": 8, "start": 190.0, "end": 192.0, "text": "来大衣给我一下你看我披在肩膀上", "usable": True},
             {"id": 9, "start": 220.0, "end": 223.5, "text": "这条半身裙比较显没有肚子超显瘦", "usable": True},
         ]
         wash2 = {
@@ -715,13 +715,14 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             ],
             "ordered_ids": [1, 2, 3, 4, 5, 6, 7, 8],
             "hook_ids": [1],
-            "total_seconds": 21.9,
+            "total_seconds": 21.2,
             "hook_seconds": 3.5,
         }
         hints = pro_cut_selection.build_wash3_precheck_hints(wash2, clauses, clauses)
         hint_types = {h["type"] for h in hints}
         self.assertIn("missing_product_in_opening", hint_types)
-        self.assertIn("fragmented_or_disordered", hint_types)
+        self.assertIn("fragmented_or_disordered", hint_types)  # 3 consecutive <1.6s clips: 5, 6, 7
+        self.assertIn("bloated_or_live_filler", hint_types)    # id=8 assistant direction
         self.assertIn("fluff_or_qa", hint_types)
         self.assertIn("repetition", hint_types)
         cat_hint = next(h for h in hints if h["type"] == "missing_product_in_opening")
@@ -737,6 +738,107 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             "hook_seconds": 3.5,
         }
         self.assertEqual(pro_cut_selection.build_wash3_precheck_hints(clean_w2, clauses, clauses), [])
+
+    def test_punchy_pacing_overlong_detection_bloated_filler_and_slim_cap(self):
+        # 1) 20 punchy 4.2s segments (84s total) MUST NOT trigger fragmentation false positive!
+        punchy_clauses = [
+            {"id": i, "start": i * 20.0, "end": i * 20.0 + 4.2,
+             "text": f"这件大衣第{i}个核心卖点亮点编号{i:02d}实测表现极佳", "usable": True}
+            for i in range(20)
+        ]
+        punchy_w2 = {
+            "main_product": "皇室婴驼毛大衣",
+            "sections": [{"role": "hook", "topic": "开头", "ids": [0]},
+                         {"role": "selling_point", "topic": "金句", "ids": list(range(1, 20))}],
+            "ordered_ids": list(range(20)),
+            "hook_ids": [0],
+            "total_seconds": 84.0,
+            "hook_seconds": 4.2,
+        }
+        punchy_hints = pro_cut_selection.build_wash3_precheck_hints(punchy_w2, punchy_clauses, punchy_clauses)
+        self.assertEqual([h for h in punchy_hints if h["type"] == "fragmented_or_disordered"], [])
+        self.assertEqual([h for h in punchy_hints if h["type"] == "overlong_segment"], [])
+
+        # 2) Bloated 14.5s contiguous segment triggers P0 overlong_segment + bloated_or_live_filler
+        bloated_clauses = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "会发光的皇室婴驼毛大衣自带光泽感", "usable": True},
+            {"id": 10, "start": 20.0, "end": 23.5, "text": "所以你说能长出这么均匀的颜色肯定是不多的对吧", "usable": True},
+            {"id": 11, "start": 23.7, "end": 27.5, "text": "因为羊驼有白的灰的黄的它长的还有黄的", "usable": True},
+            {"id": 12, "start": 27.8, "end": 31.0, "text": "我跟你说能明白吗所以它这么亮所以它这么亮", "usable": True},
+            {"id": 13, "start": 31.2, "end": 34.5, "text": "花色是染不出来的这个原色是长出来的", "usable": True},
+            {"id": 20, "start": 60.0, "end": 64.0, "text": "零下30度去哈尔滨穿都完全不冷", "usable": True},
+        ]
+        bloated_w2 = {
+            "main_product": "皇室婴驼毛大衣",
+            "sections": [{"role": "hook", "topic": "开头", "ids": [1]},
+                         {"role": "selling_point", "topic": "原色", "ids": [10, 11, 12, 13]}],
+            "ordered_ids": [1, 10, 11, 12, 13],
+            "hook_ids": [1],
+            "total_seconds": 18.0,
+            "hook_seconds": 3.5,
+        }
+        b_hints = pro_cut_selection.build_wash3_precheck_hints(bloated_w2, bloated_clauses, bloated_clauses)
+        self.assertTrue(any(h["type"] == "overlong_segment" and h["severity"] == "P0" for h in b_hints))
+        self.assertTrue(any(h["type"] == "bloated_or_live_filler" for h in b_hints))
+
+        # 3) Laundry list detection
+        self.assertIsNotNone(pro_cut_selection.is_bloated_or_live_filler("搭毛衫搭毛衣搭T恤搭长袖搭衬衫随便穿"))
+
+        # 4) Focused slimming pass in run_s4_order slims >10s clip & replenishes id=20; deterministic cap also protects!
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ws = root / "edits" / "job_slim"
+            ws.mkdir(parents=True)
+            slim_calls = 0
+
+            def fake_ai_slim(model, prompt, schema, timeout):
+                nonlocal slim_calls
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    return {
+                        "main_product": "皇室婴驼毛大衣",
+                        "hook_reason": "发光大衣开场",
+                        "sections": [
+                            {"role": "hook", "topic": "发光大衣", "ids": [1]},
+                            {"role": "selling_point", "topic": "原色", "ids": [10, 11, 12, 13]},
+                        ],
+                        "ordered_ids": [1, 10, 11, 12, 13],
+                    }
+                if schema is pro_cut_prompts.WASH3_SCHEMA:
+                    # Simulate Wash 3 lazily approving despite >10s segment!
+                    return {
+                        "approved": True, "verdict_summary": "放行", "issues": [],
+                        "revised_sections": [], "revised_ordered_ids": [],
+                    }
+                # Focused OVERLONG_SLIM_SCHEMA call slims clip #2 down to golden quote [13] and replenishes [20]!
+                slim_calls += 1
+                self.assertIs(schema, pro_cut_prompts.OVERLONG_SLIM_SCHEMA)
+                return {
+                    "replacements": [{"clip_index": 2, "keep_ids": [13], "reason": "删11秒铺垫留原色金句"}],
+                    "replenish_ids": [20],
+                }
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res = pro_cut_order.run_s4_order(
+                    [dict(c) for c in bloated_clauses], str(ws), root / "shared",
+                    str(root / "dummy.mp4"), "dummy.mp4", 70.0,
+                    call_fn=fake_ai_slim, model="test-model", target_seconds=(80.0, 100.0),
+                    plugins={"filler": False, "breath": False},
+                    wash1_meta={"main_product": "皇室婴驼毛大衣", "core_selling_points": ["原色", "零下30度"]},
+                )
+            self.assertEqual(slim_calls, 1)
+            self.assertEqual(res["ordered_ids"], [1, 13, 20])
+            self.assertTrue(all(c["end"] - c["start"] <= 10.0 for c in res["selected_candidates"]))
+
+        # 5) Deterministic hard cap trims bloated sub-clauses first when LLM slimming fails
+        capped_secs, capped_ids, cap_acts = pro_cut_selection.enforce_clip_duration_cap(
+            [{"role": "hook", "topic": "开头", "ids": [1]},
+             {"role": "selling_point", "topic": "原色", "ids": [10, 11, 12, 13]}],
+            bloated_clauses, hard_max_seconds=10.0, target_cap_seconds=9.0,
+        )
+        self.assertTrue(cap_acts)
+        self.assertIn(13, capped_ids)
+        capped_clips = pro_cut_selection.merge_contiguous_clauses(capped_ids, bloated_clauses)
+        self.assertTrue(all(c["end"] - c["start"] <= 10.0 for c in capped_clips))
 
     def test_cross_segment_non_adjacent_repetition_detection_and_multi_dimension_clean(self):
         # 3 non-adjacent segments (ids 20, 40, 60) all repeating micron fineness comparison (>28s total)

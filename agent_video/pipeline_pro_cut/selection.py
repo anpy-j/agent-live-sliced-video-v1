@@ -580,6 +580,52 @@ _STUMBLE_SELF_CORRECT_RE = re.compile(r"不是[\u4e00-\u9fff]{1,4}不是[\u4e00-
 _QA_CHATTER_RE = re.compile(r"(?:一样的呀对呀|对呀它|怎么穿上去的.{0,8}对|对呀姐妹们)")
 _CARE_INSTRUCTION_RE = re.compile(r"(?:专用洗液|不[机激]洗|不能机洗|手洗|干洗|冷水洗|洗涤方式|怎么洗|护理方式)")
 _DANGLING_LEAD_RE = re.compile(r"^(?:是同一种|这个位置|这一块|这里整个位置|那种粘毛|其实这个|它整个就是)")
+_BLOATED_OR_LIVE_FILLER_RE = re.compile(
+    r"(?:"
+    r"来.{0,4}给我一下|拿给我一下|披在肩膀上|帮我拿一下|"
+    r"漂不漂亮|咱单从.{0,6}的角度来说|肯定是不多的|这一辈子.{0,8}只有|能明白吗|懂我的意思吗|"
+    r"(?:搭|配)[\u4e00-\u9fffA-Za-z]{1,4}(?:搭|配)[\u4e00-\u9fffA-Za-z]{1,4}(?:搭|配)[\u4e00-\u9fffA-Za-z]{1,4}(?:搭|配)|"
+    r"([\u4e00-\u9fff0-9]{3,7})\1"
+    r")"
+)
+
+OVERLONG_PRECHECK_SECONDS = 9.5
+OVERLONG_SOFT_CLAUSE_COUNT = 5
+OVERLONG_SOFT_SECONDS = 8.5
+OVERLONG_HARD_CAP_SECONDS = 10.0
+
+
+def find_overlong_clips(merged_clips: list[dict[str, Any]],
+                        *,
+                        max_seconds: float = OVERLONG_PRECHECK_SECONDS,
+                        max_clauses_at_soft_cap: int = OVERLONG_SOFT_CLAUSE_COUNT,
+                        soft_cap_seconds: float = OVERLONG_SOFT_SECONDS) -> list[dict[str, Any]]:
+    """找出合并后超过短平快时长红线的超长段。"""
+    result: list[dict[str, Any]] = []
+    for idx, clip in enumerate(merged_clips, start=1):
+        dur = round(_duration(clip), 2)
+        members = [int(m) for m in (clip.get("members") or [clip["id"]])]
+        if dur > max_seconds + 1e-6 or (len(members) >= max_clauses_at_soft_cap and dur > soft_cap_seconds + 1e-6):
+            result.append({
+                "clip_index": idx,
+                "clip_id": int(clip["id"]),
+                "duration": dur,
+                "members": members,
+                "text": str(clip.get("text") or ""),
+            })
+    return result
+
+
+def is_bloated_or_live_filler(text: str) -> str | None:
+    """检测单句是否属于直播间喊助理调度、绕弯科普废话、自我复述或 4+ 报菜名。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    m = _BLOATED_OR_LIVE_FILLER_RE.search(raw)
+    if m:
+        snippet = m.group(0)[:14]
+        return f"段内废话/调度/复述「{snippet}」"
+    return None
 
 
 def extract_category_keywords(main_product: str) -> list[str]:
@@ -956,57 +1002,93 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
             "message": f"前 5 秒开头「{opening_text[:30]}」未出现主商品品类词（{keywords[:4]}），请替换为含品类词且自带王炸钩子的开头{cand_tip}",
         })
 
-    # 2) 模拟合并后检查段数过碎与结尾碎段堆砌
+    # 2) 模拟合并后检查 P0 超长啰嗦段（>9.5s 或 >=5 句且 >8.5s）
     merged_clips = merge_contiguous_clauses(ordered_ids, all_clauses, max_gap=max_gap)
-    total_clips = len(merged_clips)
-    tail_short_clips: list[dict[str, Any]] = []
-    acc_tail = 0.0
-    for clip in reversed(merged_clips):
-        cdur = _duration(clip)
-        if acc_tail >= 25.0:
-            break
-        if cdur < 3.0 and len(clip.get("members") or [clip["id"]]) == 1:
-            tail_short_clips.append(clip)
-        acc_tail += cdur
-    if total_clips > 18 or len(tail_short_clips) >= 4:
-        tail_ids = [int(c["id"]) for c in reversed(tail_short_clips)]
+    overlong_items = find_overlong_clips(
+        merged_clips,
+        max_seconds=OVERLONG_PRECHECK_SECONDS,
+        max_clauses_at_soft_cap=OVERLONG_SOFT_CLAUSE_COUNT,
+        soft_cap_seconds=OVERLONG_SOFT_SECONDS,
+    )
+    for item in overlong_items:
+        members = item["members"]
+        breakdown = " / ".join(
+            f"[{m}|{_duration(by_id[m]):.1f}s]{str(by_id[m].get('text') or '').strip()[:16]}"
+            for m in members if m in by_id
+        )
         hints.append({
-            "severity": "WARN",
-            "type": "fragmented_or_disordered",
-            "affected_ids": tail_ids,
+            "severity": "P0",
+            "type": "overlong_segment",
+            "affected_ids": members,
             "message": (
-                f"当前合并后共 {total_clips} 段（理想 8–16 段），末尾 25s 内含 {len(tail_short_clips)} 个 <3s 孤立碎段 {tail_ids}，"
-                "请精简碎块或替换为 1–2 个连续完整的扎实卖点段"
+                f"段{item['clip_index']}（{item['duration']:.1f}s，含 {len(members)} 句）超过 9.5s 短平快红线，"
+                f"必须削掉段内铺垫/绕弯/复述子句压至 ≤8.5s，并从剩余干货池补入 2–7s 硬核实测/卖点金句：{breakdown}"
             ),
         })
 
-    # 3) 检查口误自纠、问答口水、洗护说明书、段首悬空指代、极短孤句
-    flagged_fluff: list[str] = []
-    flagged_ids: list[int] = []
+    # 2b) 仅当出现连续 >=3 个 <1.6s 的断头碎句才报过碎（16-26 个 2-8s 短平快金句段完全正常，绝不误报！）
+    stutter_run: list[int] = []
+    stutter_runs: list[list[int]] = []
     for clip in merged_clips:
-        txt = str(clip.get("text") or "").strip()
-        cid = int(clip["id"])
-        dur = _duration(clip)
-        reasons: list[str] = []
-        if _STUMBLE_SELF_CORRECT_RE.search(txt):
-            reasons.append("口误自纠")
-        if _QA_CHATTER_RE.search(txt):
-            reasons.append("答疑口水")
-        if _CARE_INSTRUCTION_RE.search(txt):
-            reasons.append("洗护说明书")
-        if _DANGLING_LEAD_RE.match(txt):
-            reasons.append("段首悬空指代")
-        if len(clip.get("members") or [cid]) == 1 and dur <= 1.3 and len(_PUNCT_STRIP_RE.sub("", txt)) <= 8:
-            reasons.append(f"{dur:.1f}s孤立极短句")
-        if reasons:
-            flagged_ids.append(cid)
-            flagged_fluff.append(f"[{cid}]({'/'.join(reasons)}：{txt[:18]})")
-    if flagged_fluff:
+        if len(clip.get("members") or [clip["id"]]) == 1 and _duration(clip) < 1.6:
+            stutter_run.append(int(clip["id"]))
+        else:
+            if len(stutter_run) >= 3:
+                stutter_runs.append(stutter_run)
+            stutter_run = []
+    if len(stutter_run) >= 3:
+        stutter_runs.append(stutter_run)
+    if stutter_runs:
+        flat_stutter = [cid for run in stutter_runs for cid in run]
+        hints.append({
+            "severity": "WARN",
+            "type": "fragmented_or_disordered",
+            "affected_ids": flat_stutter,
+            "message": f"检测到连续 ≥3 个 <1.6s 断头极短碎句 {flat_stutter}，请删掉无实质卖点的碎句或替换为完整 2–7s 金句",
+        })
+
+    # 3) 逐子句精准检查：直播调度/绕弯废话/报菜名 + 口误自纠/问答口水/洗护说明书/段首悬空指代
+    bloated_hits: list[str] = []
+    bloated_ids: list[int] = []
+    fluff_hits: list[str] = []
+    fluff_ids: list[int] = []
+    for clip in merged_clips:
+        clip_members = [int(m) for m in (clip.get("members") or [clip["id"]])]
+        clip_txt = str(clip.get("text") or "").strip()
+        if _DANGLING_LEAD_RE.match(clip_txt):
+            fluff_ids.append(clip_members[0])
+            fluff_hits.append(f"[{clip_members[0]}](段首悬空指代：{clip_txt[:16]})")
+        for m_id in clip_members:
+            if m_id not in by_id:
+                continue
+            m_txt = str(by_id[m_id].get("text") or "").strip()
+            bloat_reason = is_bloated_or_live_filler(m_txt)
+            if bloat_reason:
+                bloated_ids.append(m_id)
+                bloated_hits.append(f"[{m_id}]({bloat_reason})")
+            reasons: list[str] = []
+            if _STUMBLE_SELF_CORRECT_RE.search(m_txt):
+                reasons.append("口误自纠")
+            if _QA_CHATTER_RE.search(m_txt):
+                reasons.append("答疑口水")
+            if _CARE_INSTRUCTION_RE.search(m_txt):
+                reasons.append("洗护说明书")
+            if reasons:
+                fluff_ids.append(m_id)
+                fluff_hits.append(f"[{m_id}]({'/'.join(reasons)}：{m_txt[:16]})")
+    if bloated_hits:
+        hints.append({
+            "severity": "WARN",
+            "type": "bloated_or_live_filler",
+            "affected_ids": sorted(set(bloated_ids)),
+            "message": f"检测到段内直播调度/绕弯废话/复述/报菜名子句：{'、'.join(bloated_hits[:6])}，请精准削掉这些子句只留刀锋金句",
+        })
+    if fluff_hits:
         hints.append({
             "severity": "WARN",
             "type": "fluff_or_qa",
-            "affected_ids": flagged_ids,
-            "message": f"疑似准废话/洗护/悬空片段：{'、'.join(flagged_fluff[:6])}，请核查删除或替换",
+            "affected_ids": sorted(set(fluff_ids)),
+            "message": f"疑似准废话/洗护/悬空子句：{'、'.join(fluff_hits[:6])}，请核查删除或替换",
         })
 
     # 4) 全片跨段同卖点复读检测（覆盖非相邻多段聚类与超长单卖点，以及相邻高重合）
@@ -1033,3 +1115,193 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
             })
 
     return hints
+
+
+def apply_overlong_slim_response(slim_data: dict[str, Any],
+                                 sections: list[dict[str, Any]],
+                                 overlong_clips: list[dict[str, Any]],
+                                 pool_by_id: dict[int, dict[str, Any]],
+                                 all_clauses: list[dict[str, Any]]
+                                 ) -> tuple[list[dict[str, Any]], list[int], dict[str, Any]]:
+    """应用聚焦超长段瘦身修订：仅原地替换指定超长段的子句，并可追加合规短金句补时长。"""
+    if not isinstance(slim_data, dict):
+        raise AIReturnError("超长段瘦身返回不是 JSON 对象")
+    raw_replacements = slim_data.get("replacements")
+    if not isinstance(raw_replacements, list):
+        raise AIReturnError("超长段瘦身返回缺少 replacements 数组")
+
+    by_id = {int(c["id"]): c for c in all_clauses}
+    overlong_by_idx = {int(item["clip_index"]): item for item in overlong_clips}
+
+    # 为每个超长段计算要删除的成员 ID 集合（严格限定为原成员子集，至少保留 1 句）
+    drop_ids: set[int] = set()
+    slimmed_records: list[dict[str, Any]] = []
+    for rep in raw_replacements:
+        if not isinstance(rep, dict):
+            continue
+        cidx = rep.get("clip_index")
+        if not isinstance(cidx, int) or isinstance(cidx, bool) or cidx not in overlong_by_idx:
+            continue
+        item = overlong_by_idx[cidx]
+        orig_members = [int(m) for m in item["members"]]
+        orig_set = set(orig_members)
+        raw_keep = rep.get("keep_ids")
+        if not isinstance(raw_keep, list):
+            continue
+        keep_ids: list[int] = []
+        seen_k: set[int] = set()
+        for cid in raw_keep:
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid in orig_set and cid not in seen_k:
+                if check_pro_cut_compliance(str(by_id[cid].get("text") or "")) is None:
+                    seen_k.add(cid)
+                    keep_ids.append(cid)
+        if not keep_ids:
+            continue
+        removed_here = [m for m in orig_members if m not in seen_k]
+        if removed_here:
+            drop_ids.update(removed_here)
+            slimmed_records.append({
+                "clip_index": cidx,
+                "removed_ids": removed_here,
+                "kept_ids": keep_ids,
+                "reason": str(rep.get("reason") or "").strip(),
+            })
+
+    updated_sections: list[dict[str, Any]] = []
+    used_ids: set[int] = set()
+    for sec in sections:
+        kept = [int(cid) for cid in sec["ids"] if int(cid) not in drop_ids]
+        if kept:
+            updated_sections.append({**sec, "ids": kept})
+            used_ids.update(kept)
+
+    if not updated_sections:
+        updated_sections = copy.deepcopy(sections)
+        used_ids = {int(cid) for sec in updated_sections for cid in sec["ids"]}
+
+    # 校验并补入短金句（仅接收剩余干货池中合规且未使用的 ID）
+    added_ids: list[int] = []
+    raw_replenish = slim_data.get("replenish_ids")
+    if isinstance(raw_replenish, list):
+        for cid in raw_replenish:
+            if (isinstance(cid, int) and not isinstance(cid, bool)
+                    and cid in pool_by_id and cid not in used_ids):
+                if check_pro_cut_compliance(str(pool_by_id[cid].get("text") or "")) is None:
+                    used_ids.add(cid)
+                    added_ids.append(cid)
+
+    if added_ids:
+        add_sec = {"role": "proof", "topic": "硬核卖点补充", "ids": added_ids}
+        if updated_sections and updated_sections[-1]["role"] == "cta":
+            updated_sections.insert(len(updated_sections) - 1, add_sec)
+        else:
+            updated_sections.append(add_sec)
+
+    ordered_ids = [int(cid) for sec in updated_sections for cid in sec["ids"]]
+    return updated_sections, ordered_ids, {
+        "slimmed_clips": slimmed_records,
+        "dropped_ids": sorted(drop_ids),
+        "added_ids": added_ids,
+    }
+
+
+def enforce_clip_duration_cap(sections: list[dict[str, Any]],
+                              all_clauses: list[dict[str, Any]],
+                              *,
+                              hard_max_seconds: float = OVERLONG_HARD_CAP_SECONDS,
+                              target_cap_seconds: float = 9.0,
+                              max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                              ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
+    """确定性单段硬上限兜底：若合并后仍有 > hard_max_seconds (10.0s) 的多子句超长段，优先删段内废话子句并压至 <= target_cap_seconds。"""
+    if not sections or not all_clauses:
+        return copy.deepcopy(sections), [cid for s in sections for cid in s["ids"]], []
+
+    by_id = {int(c["id"]): c for c in all_clauses}
+    working = copy.deepcopy(sections)
+    actions: list[dict[str, Any]] = []
+
+    for _ in range(4):
+        ordered = [int(cid) for s in working for cid in s["ids"]]
+        hook_protected = set(int(cid) for cid in (working[0]["ids"] if working else []))
+        merged = merge_contiguous_clauses(ordered, all_clauses, max_gap=max_gap)
+        overlong = [c for c in merged if _duration(c) > hard_max_seconds + 1e-6 and len(c.get("members") or []) >= 2]
+        if not overlong:
+            break
+
+        drop_this_pass: set[int] = set()
+        for clip in overlong:
+            members = [int(m) for m in clip["members"]]
+            orig_dur = round(_duration(clip), 2)
+            # 先按权重挑出要删的废话子句（绝不删 Hook 保护句）
+            keep = list(members)
+            removed_local: list[int] = []
+
+            def _span_dur(id_list: list[int]) -> float:
+                if not id_list:
+                    return 0.0
+                sub_merged = merge_contiguous_clauses(id_list, all_clauses, max_gap=max_gap)
+                return max((_duration(c) for c in sub_merged), default=0.0)
+
+            # 1) 优先删除明显命中废话/调度/复述/口水模式的非 Hook 子句
+            filler_candidates = [
+                m for m in keep
+                if m in by_id and m not in hook_protected and (
+                    is_bloated_or_live_filler(str(by_id[m].get("text") or "")) is not None
+                    or _STUMBLE_SELF_CORRECT_RE.search(str(by_id[m].get("text") or ""))
+                    or _QA_CHATTER_RE.search(str(by_id[m].get("text") or ""))
+                    or _CARE_INSTRUCTION_RE.search(str(by_id[m].get("text") or ""))
+                )
+            ]
+            for m in filler_candidates:
+                if len(keep) <= 1 or _span_dur(keep) <= target_cap_seconds:
+                    break
+                keep.remove(m)
+                removed_local.append(m)
+
+            # 2) 若仍超过 hard_max_seconds，从非 Hook 两端裁剪低密度铺垫（绝不误删 Hook 首句）
+            while len(keep) >= 2 and _span_dur(keep) > hard_max_seconds - 0.1:
+                non_hook = [m for m in keep if m not in hook_protected]
+                if not non_hook:
+                    break
+                first_id, last_id = keep[0], keep[-1]
+                if first_id in hook_protected and last_id not in hook_protected:
+                    victim = last_id
+                elif last_id in hook_protected and first_id not in hook_protected:
+                    victim = first_id
+                elif first_id in hook_protected and last_id in hook_protected:
+                    victim = non_hook[-1]
+                elif len(keep) >= 2 and has_truncated_ending(str(by_id[keep[-2]].get("text") or "")) is not None:
+                    victim = first_id
+                else:
+                    f_txt = str(by_id[first_id].get("text") or "").strip()
+                    if re.match(r"^(?:所以|因为|其实|你看|大家看|这个|那个|就是|然后|但是|而且|它)", f_txt):
+                        victim = first_id
+                    elif _duration(by_id[first_id]) <= _duration(by_id[last_id]):
+                        victim = first_id
+                    else:
+                        victim = last_id
+                keep.remove(victim)
+                removed_local.append(victim)
+
+            if removed_local:
+                drop_this_pass.update(removed_local)
+                actions.append({
+                    "clip_id": int(clip["id"]),
+                    "orig_seconds": orig_dur,
+                    "new_max_seconds": round(_span_dur(keep), 2),
+                    "removed_ids": removed_local,
+                    "kept_ids": keep,
+                })
+
+        if not drop_this_pass:
+            break
+        next_sections: list[dict[str, Any]] = []
+        for sec in working:
+            kept = [int(cid) for cid in sec["ids"] if int(cid) not in drop_this_pass]
+            if kept:
+                next_sections.append({**sec, "ids": kept})
+        if not next_sections:
+            break
+        working = next_sections
+
+    return working, [int(cid) for s in working for cid in s["ids"]], actions

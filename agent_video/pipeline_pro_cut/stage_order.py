@@ -16,16 +16,22 @@ from . import history
 from .compliance import filter_compliant_clauses, is_livestream_transition_opening
 from .config import StageCallback, dump_json, emit
 from .prompts import (
+    OVERLONG_SLIM_SCHEMA,
     WASH2_SCHEMA,
     WASH3_SCHEMA,
+    build_overlong_slim_prompt,
     build_wash2_prompt,
     build_wash3_prompt,
 )
 from .selection import (
     DEFAULT_CONTIGUOUS_MERGE_GAP,
+    OVERLONG_HARD_CAP_SECONDS,
+    apply_overlong_slim_response,
     apply_wash3_review,
     build_wash3_precheck_hints,
+    enforce_clip_duration_cap,
     find_boundary_completions,
+    find_overlong_clips,
     merge_contiguous_clauses,
     repair_truncated_run_tails,
     restore_local_chronology,
@@ -302,7 +308,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         }
         emit(on_stage, "order", "start", f"三洗观众终审异常，已回退二洗结果：{exc}")
 
-    # 终版确定性后护栏：局部顺排（确保三洗增改后也不引入同块倒序） + 半截残句修补兜底
+    # 终版确定性后护栏：局部顺排 + 半截残句修补兜底
     final_sections, final_ordered_ids, final_chrono_fixes = restore_local_chronology(
         final_sections, clauses,
     )
@@ -310,6 +316,65 @@ def run_s4_order(clauses: list[dict[str, Any]],
         final_sections, clauses, max_gap=contiguous_merge_gap,
     )
     all_by_id = {int(c["id"]): c for c in clauses}
+
+    # 超长段二次聚焦瘦身（仅当三洗后仍残留 >10.0s 超长段时触发，最多 1 次聚焦 LLM 瘦身 + 确定性硬上限兜底）
+    overlong_slim_report: dict[str, Any] | None = None
+    preview_clips = merge_contiguous_clauses(
+        final_ordered_ids, clauses, max_gap=contiguous_merge_gap, virtual_timeline=virtual_timeline,
+    )
+    residual_overlong = [
+        item for item in find_overlong_clips(
+            preview_clips,
+            max_seconds=OVERLONG_HARD_CAP_SECONDS,
+            max_clauses_at_soft_cap=999,
+            soft_cap_seconds=OVERLONG_HARD_CAP_SECONDS,
+        )
+        if len(item["members"]) >= 2
+    ]
+    if residual_overlong:
+        emit(
+            on_stage, "order", "start",
+            f"检测到 {len(residual_overlong)} 个超过 {OVERLONG_HARD_CAP_SECONDS:g}s 的超长段，触发聚焦段内削废瘦身",
+        )
+        used_after_w3 = set(final_ordered_ids)
+        rem_for_slim = [c for c in pool_clauses if int(c["id"]) not in used_after_w3]
+        cur_sec = sum(max(0.0, float(all_by_id[cid]["end"]) - float(all_by_id[cid]["start"])) for cid in final_ordered_ids)
+        slim_prompt = build_overlong_slim_prompt(
+            residual_overlong,
+            all_by_id,
+            rem_for_slim,
+            main_product=main_product,
+            current_total_seconds=cur_sec,
+            target_seconds=target_seconds,
+        )
+        try:
+            with response_check(
+                lambda data: apply_overlong_slim_response(
+                    data, final_sections, residual_overlong, pool_by_id, clauses,
+                )
+            ):
+                raw_slim = call_fn(model, slim_prompt, OVERLONG_SLIM_SCHEMA, ai_timeout)
+            ai_calls += 1
+            final_sections, final_ordered_ids, overlong_slim_report = apply_overlong_slim_response(
+                raw_slim, final_sections, residual_overlong, pool_by_id, clauses,
+            )
+            final_sections, final_ordered_ids, slim_chrono = restore_local_chronology(final_sections, clauses)
+            final_chrono_fixes.extend(slim_chrono)
+            final_sections, final_ordered_ids, slim_tail = repair_truncated_run_tails(
+                final_sections, clauses, max_gap=contiguous_merge_gap,
+            )
+            tail_repairs.extend(slim_tail)
+        except Exception as exc:
+            overlong_slim_report = {"fallback": True, "error": str(exc), "slimmed_clips": [], "dropped_ids": [], "added_ids": []}
+            emit(on_stage, "order", "start", f"超长段聚焦瘦身 LLM 异常，将由确定性规则兜底压时长：{exc}")
+
+    # 确定性单段硬上限兜底：确保终版 0 个 >10.0s 多子句超长唠嗑段
+    final_sections, final_ordered_ids, hard_cap_actions = enforce_clip_duration_cap(
+        final_sections, clauses,
+        hard_max_seconds=OVERLONG_HARD_CAP_SECONDS,
+        target_cap_seconds=9.0,
+        max_gap=contiguous_merge_gap,
+    )
 
     hook_ids = list(final_sections[0]["ids"]) if final_sections else []
     hook_duration = round(
@@ -394,6 +459,8 @@ def run_s4_order(clauses: list[dict[str, Any]],
         "wash2": wash2_result,
         "wash3": wash3_report,
         "wash3_precheck_hints": precheck_hints,
+        "overlong_slim": overlong_slim_report,
+        "hard_cap_actions": hard_cap_actions,
         "chronology_fixes": w2_chrono_fixes + final_chrono_fixes,
         "truncated_tail_repairs": tail_repairs,
         "order_compliance_blocked": order_compliance_blocked,
