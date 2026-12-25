@@ -311,10 +311,24 @@ async function renderJianyingDrafts(force=false){
       paintFolderMenu();draw();
     }));
   };
+  const draftCardInfo=draft=>{
+    const timeline=draft.recommended_timeline;
+    const editCount=Math.max(0,Number(draft.edit_count)||0);
+    const seconds=Math.max(0,Math.floor(Number(timeline?.timeline_duration)||0));
+    const note=String(draft.note||'');
+    const suggestedTitle=suggestedTitleForDraft(draft,prefs.pipelineVersion);
+    return [`已剪辑 ${editCount} 次（按成功产出累计）`,timeline?`最长时间线：${timeline.name||timeline.title||'时间线'} · ${durationText(seconds)}`:draft.timeline_error||'未发现有效时间线',`成片名称：${suggestedTitle}`,draft.folder?`文件夹：${draft.folder}`:'',note?`备注：${note}`:'',draft.modified_at?`更新：${formatTime(draft.modified_at)}`:''].filter(Boolean).join('\n');
+  };
+  const syncDraftCardTitles=()=>{
+    $$('[data-draft-card]').forEach(card=>{
+      const draft=drafts.find(item=>item.id===card.dataset.draftCard);
+      if(draft)card.title=draftCardInfo(draft);
+    });
+  };
   const draw=()=>{
     const keyword=prefs.query.trim().toLocaleLowerCase();
     const folderMatch=draft=>prefs.folder===''?true:prefs.folder==='__none__'?!draft.folder:draft.folder===prefs.folder;
-    const visible=drafts.filter(d=>`${d.name} ${d.suggested_title}`.toLocaleLowerCase().includes(keyword)&&folderMatch(d)).sort((a,b)=>new Date(b.modified_at||0)-new Date(a.modified_at||0));
+    const visible=drafts.filter(d=>`${d.name} ${suggestedTitleForDraft(d,prefs.pipelineVersion)}`.toLocaleLowerCase().includes(keyword)&&folderMatch(d)).sort((a,b)=>new Date(b.modified_at||0)-new Date(a.modified_at||0));
     const filtered=prefs.query.trim()||prefs.folder!=='';
     const cards=visible.map(draft=>{
       const timeline=draft.recommended_timeline;
@@ -323,7 +337,7 @@ async function renderJianyingDrafts(force=false){
       const seconds=Math.max(0,Math.floor(Number(timeline?.timeline_duration)||0));
       const clock=`${Math.floor(seconds/60).toString().padStart(2,'0')}:${(seconds%60).toString().padStart(2,'0')}`;
       const note=String(draft.note||'');
-      const info=[`已剪辑 ${editCount} 次（按成功产出累计）`,timeline?`最长时间线：${timeline.name||timeline.title||'时间线'} · ${durationText(seconds)}`:draft.timeline_error||'未发现有效时间线',`成片名称：${draft.suggested_title}`,draft.folder?`文件夹：${draft.folder}`:'',note?`备注：${note}`:'',draft.modified_at?`更新：${formatTime(draft.modified_at)}`:''].filter(Boolean).join('\n');
+      const info=draftCardInfo(draft);
       const noteBadge=note?`<span class="draft-note" title="${escapeHtml(note)}">${escapeHtml(note)}</span>`:'';
       const unavailableLabel=/时间线为空|没有任何片段|没有找到视频轨道/.test(draft.timeline_error||'')?'无视频片段':'读取失败';
       const stateBadge=activeCount?`<span class="draft-state busy${note?' shifted':''}">剪辑中 · ${activeCount}</span>`:!timeline?`<span class="draft-state unavailable${note?' shifted':''}" title="${escapeHtml(draft.timeline_error||'未发现可剪辑的时间线')}">${unavailableLabel}</span>`:'';
@@ -358,6 +372,7 @@ async function renderJianyingDrafts(force=false){
   $$('[data-pipeline-version]').forEach(button=>button.addEventListener('click',()=>{
     prefs.pipelineVersion=button.dataset.pipelineVersion;
     $$('[data-pipeline-version]').forEach(item=>item.setAttribute('aria-pressed',String(item.dataset.pipelineVersion===prefs.pipelineVersion)));
+    syncDraftCardTitles();
   }));
   paintFolderMenu();
   const folderButton=$('#draftFolderButton'),folderMenu=$('#draftFolderMenu');
@@ -438,6 +453,56 @@ function openDraftContextMenu(draft,folders,point,onSaved){
   newFolder.focus();
 }
 
+const DRAFT_VERSION_SUFFIXES={v1:'V1',pro_cut:'爆款精剪'};
+function draftVersionSuffix(version){
+  const key=String(version||'').trim().toLowerCase().replace(/^pro-cut$/,'pro_cut');
+  return DRAFT_VERSION_SUFFIXES[key]||'';
+}
+function stripDraftVersionSuffix(title){
+  let current=String(title||'').trim();
+  while(current){
+    const next=current.replace(/(?:[-_\s]*)(?:v1|爆款精剪)(?:-\d+)?$/i,'').replace(/[-_\s]+$/,'');
+    if(!next||next===current)break;
+    current=next;
+  }
+  return current;
+}
+function applyDraftVersionSuffix(title,version,{replaceUnversioned=false}={}){
+  const text=String(title||'').trim();
+  if(!text)return '';
+  const suffix=draftVersionSuffix(version);
+  if(!suffix)return replaceUnversioned?stripDraftVersionSuffix(text):text;
+  const targetRe=suffix==='V1'?/(?:[-_\s]*)v1(?:-\d+)?$/i:/(?:[-_\s]*)爆款精剪(?:-\d+)?$/;
+  if(targetRe.test(text)){
+    const prefix=text.replace(targetRe,'').replace(/[-_\s]+$/,'');
+    if(!prefix||stripDraftVersionSuffix(prefix)===prefix)return text;
+  }
+  const base=stripDraftVersionSuffix(text).replace(/[-_\s]+$/,'');
+  return base?`${base}-${suffix}`:`${text}-${suffix}`;
+}
+function draftVersionSlot(version){return draftVersionSuffix(version)||'__default__';}
+function suggestedTitleForDraft(draft,version){
+  if(!draft)return '';
+  if(draft.suggested_titles&&typeof draft.suggested_titles==='object'){
+    if(draft.suggested_titles[version])return draft.suggested_titles[version];
+    const slotKey=draftVersionSlot(version);
+    if(draft.suggested_titles[slotKey])return draft.suggested_titles[slotKey];
+  }
+  const base=draft._baseSuggestedTitle??stripDraftVersionSuffix(draft.suggested_title||draft.name||'');
+  return applyDraftVersionSuffix(base,version,{replaceUnversioned:true});
+}
+function advanceDraftSuggestedTitle(draft,version,usedTitle){
+  if(!draft)return;
+  if(!draft._baseSuggestedTitle)draft._baseSuggestedTitle=stripDraftVersionSuffix(draft.suggested_title||draft.name||'');
+  const next=nextSuggestedTitle(usedTitle||suggestedTitleForDraft(draft,version));
+  if(!draft.suggested_titles||typeof draft.suggested_titles!=='object')draft.suggested_titles={};
+  const slot=draftVersionSlot(version);
+  draft.suggested_titles[version]=next;
+  if(slot==='__default__'){
+    for(const ver of ['v2','v3','clean_cut'])draft.suggested_titles[ver]=next;
+  }
+  draft.suggested_title=suggestedTitleForDraft(draft,state.draftLibrary.pipelineVersion||'v1');
+}
 function nextSuggestedTitle(title){const match=String(title).match(/-(\d+)$/);return match?`${title.slice(0,-match[0].length)}-${Number(match[1])+1}`:`${title}-1`;}
 async function enqueueJianyingDraft(draft,defaults,button){
   const pipelineVersion=state.draftLibrary.pipelineVersion||'v1';
@@ -448,9 +513,10 @@ async function enqueueJianyingDraft(draft,defaults,button){
   try{
     const targetMin=pipelineVersion==='pro_cut'?80:(defaults.target_min||120);
     const targetMax=pipelineVersion==='pro_cut'?100:(defaults.target_max||180);
-    const job=await api('/api/jobs',{method:'POST',body:JSON.stringify({job_type:'timeline',pipeline_version:pipelineVersion,draft_path:timeline.path,title:draft.suggested_title,draft_name:draft.name,auto_title:true,product_name:'',export_mode:isCleanCut?'merge':(defaults.export_mode||'segments'),export_dir:defaults.export_dir||'',target_min:targetMin,target_max:targetMax})});
+    const submittedTitle=suggestedTitleForDraft(draft,pipelineVersion);
+    const job=await api('/api/jobs',{method:'POST',body:JSON.stringify({job_type:'timeline',pipeline_version:pipelineVersion,draft_path:timeline.path,title:submittedTitle,draft_name:draft.name,auto_title:true,product_name:'',export_mode:isCleanCut?'merge':(defaults.export_mode||'segments'),export_dir:defaults.export_dir||'',target_min:targetMin,target_max:targetMax})});
     draft.active_job_count=Number(draft.active_job_count||0)+1;
-    draft.suggested_title=nextSuggestedTitle(job.title||draft.suggested_title);
+    advanceDraftSuggestedTitle(draft,pipelineVersion,job.title||submittedTitle);
     renderJianyingDrafts();
     toast(`“${draft.name}”已加入 ${pipelineVersionDisplay(pipelineVersion)} 剪辑队列`);
   }catch(err){button.disabled=false;button.classList.remove('is-queuing');button.innerHTML='<span>开始剪辑</span>';toast(err.message)}
@@ -1118,8 +1184,11 @@ function setJobMode(mode){
     const input=$('#timelineTitleInput');
     input.placeholder=isRemix?'留空则使用“时间线标题_成片重组”':'留空则使用时间线标题（如：F家限定 / 时间线01）';
     if(input.dataset.userEdited!=='true'&&input.value){
-      if(isRemix&&!input.value.endsWith('_成片重组'))input.value=`${input.value}_成片重组`;
-      if(!isRemix&&input.value.endsWith('_成片重组'))input.value=input.value.slice(0,-5);
+      if(isRemix&&!input.value.endsWith('_成片重组'))input.value=`${stripDraftVersionSuffix(input.value)}_成片重组`;
+      if(!isRemix){
+        const plain=input.value.endsWith('_成片重组')?input.value.slice(0,-5):input.value;
+        input.value=applyDraftVersionSuffix(plain,$('#timelinePipelineVersion')?.value||'v1',{replaceUnversioned:true});
+      }
     }
   }
   if($('#timelineTitleHint'))$('#timelineTitleHint').textContent=isRemix?'生成新的 MP4 成片，不修改原集合时间线。':'最终输出为“成片名称.mp4”。';
@@ -1142,7 +1211,10 @@ async function inspectTimeline(path){
     resultBox.innerHTML = `<div class="timeline-inspect-head"><span class="timeline-inspect-title">${escapeHtml(data.title)}</span><span class="timeline-inspect-badge">${escapeHtml(data.duration_text)} · ${data.segment_count} 个片段</span></div><div class="timeline-inspect-meta">底层素材：${data.source_count} 个文件（对 AI 与成片展示隐藏）</div>`;
     resultBox.style.display = 'grid';
     const mode=$('input[name="job_mode_select"]:checked')?.value||'direct';
-    if(titleInput && titleInput.dataset.userEdited !== 'true') titleInput.value = mode==='remix'?`${data.title}_成片重组`:data.title;
+    if(titleInput && titleInput.dataset.userEdited !== 'true'){
+      const timelineVer=$('#timelinePipelineVersion')?.value||'v1';
+      titleInput.value = mode==='remix'?`${data.title}_成片重组`:applyDraftVersionSuffix(data.title,timelineVer,{replaceUnversioned:true});
+    }
     error.textContent = '';
   } catch(err) {
     resultBox.style.display = 'none';
@@ -1195,9 +1267,12 @@ async function openNewJobForDraft(draft,defaults={}){
   if(radio)radio.checked=true;
   setJobMode('timeline');
   const input=$('#timelineDraftInput'),title=$('#timelineTitleInput');
+  const version=state.draftLibrary.pipelineVersion||'v1';
+  const suggested=suggestedTitleForDraft(draft,version);
   input.value=draft.path;
   input.dataset.selectStrategy='longest';
-  title.value=draft.suggested_title;
+  if($('#timelinePipelineVersion'))$('#timelinePipelineVersion').value=version;
+  title.value=suggested;
   title.dataset.userEdited='true';
   title.dataset.autoTitle='true';
   title.dataset.draftName=draft.name;
@@ -1205,11 +1280,10 @@ async function openNewJobForDraft(draft,defaults={}){
   $('#newJobForm [name="timeline_target_max"]').value=String(defaults.target_max||180);
   $('#newJobForm [name="timeline_export_dir"]').value=defaults.export_dir||'D:\\切片\\袁艺灵\\AI粗筛视频';
   $('#newJobForm [name="timeline_export_mode"]').value=defaults.export_mode||'segments';
-  if($('#timelinePipelineVersion'))$('#timelinePipelineVersion').value=state.draftLibrary.pipelineVersion||'v1';
   syncTimelineDurationChips();
   syncPipelineVersionUi();
   await loadTimelineChoices(draft.path);
-  title.value=draft.suggested_title;
+  title.value=suggestedTitleForDraft(draft,$('#timelinePipelineVersion')?.value||version);
 }
 
 $('#newJobForm [name="title"]')?.addEventListener('input',e=>{e.target.dataset.userEdited=e.target.value?'true':''});
@@ -1243,13 +1317,19 @@ $('#directPipelineVersion')?.addEventListener('change', e => {
   }
 });
 $('#timelinePipelineVersion')?.addEventListener('change', e => {
-  const isProCut = e.target.value === 'pro_cut';
+  const version = e.target.value;
+  const isProCut = version === 'pro_cut';
   const minInput = $('#newJobForm [name="timeline_target_min"]');
   const maxInput = $('#newJobForm [name="timeline_target_max"]');
   if (minInput && maxInput) {
     minInput.value = isProCut ? '80' : '70';
     maxInput.value = isProCut ? '100' : '90';
     syncTimelineDurationChips();
+  }
+  const mode = $('input[name="job_mode_select"]:checked')?.value || 'direct';
+  const titleInput = $('#timelineTitleInput');
+  if (mode === 'timeline' && titleInput && titleInput.value.trim()) {
+    titleInput.value = applyDraftVersionSuffix(titleInput.value, version, { replaceUnversioned: true });
   }
 });
 
@@ -1328,11 +1408,12 @@ $('#newJobForm').addEventListener('submit',async e=>{
         const targetMax = parseFloat($('#newJobForm [name="timeline_target_max"]')?.value) || (pipelineVersion === 'pro_cut' ? 100 : 90);
         if (!isCleanCut && targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
         if (!isCleanCut && targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
+        const submittedTitle = title ? applyDraftVersionSuffix(title, pipelineVersion) : '';
         payload = {
           job_type: 'timeline',
           pipeline_version: pipelineVersion,
           draft_path: draftPath,
-          title: title,
+          title: submittedTitle,
           draft_name: $('#timelineTitleInput')?.dataset.draftName || '',
           auto_title: $('#timelineTitleInput')?.dataset.autoTitle === 'true',
           product_name: isCleanCut ? '' : ($('#newJobForm [name="timeline_product_name"]')?.value || ''),

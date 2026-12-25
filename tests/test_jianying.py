@@ -6,7 +6,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_video.jianying import (
-    _discovery_cache, draft_title_base, list_jianying_drafts, next_available_title,
+    _discovery_cache,
+    apply_draft_version_suffix,
+    draft_title_base,
+    draft_version_suffix,
+    list_jianying_drafts,
+    next_available_title,
+    strip_draft_version_suffix,
 )
 
 
@@ -100,6 +106,116 @@ class JianyingDraftsTest(unittest.TestCase):
 
     def test_title_base_uses_draft_name_and_current_date(self):
         self.assertEqual(draft_title_base("米兰", datetime(2026, 10, 2)), "米兰1002")
+
+    def test_version_suffix_helpers_append_dedup_and_replace(self):
+        self.assertEqual(draft_version_suffix("v1"), "V1")
+        self.assertEqual(draft_version_suffix("V1"), "V1")
+        self.assertEqual(draft_version_suffix("pro_cut"), "爆款精剪")
+        self.assertEqual(draft_version_suffix("pro-cut"), "爆款精剪")
+        for version in (None, "", "v2", "v3", "clean_cut"):
+            self.assertEqual(draft_version_suffix(version), "")
+
+        # Standard appending
+        self.assertEqual(
+            apply_draft_version_suffix("【伊丽莎白】素材1222", "v1"),
+            "【伊丽莎白】素材1222-V1",
+        )
+        self.assertEqual(
+            apply_draft_version_suffix("【伊丽莎白】素材1222", "pro_cut"),
+            "【伊丽莎白】素材1222-爆款精剪",
+        )
+        for version in ("v2", "v3", "clean_cut"):
+            self.assertEqual(
+                apply_draft_version_suffix("【伊丽莎白】素材1222", version),
+                "【伊丽莎白】素材1222",
+            )
+
+        # Prevent duplicate suffix (with or without '-', with or without counter)
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-V1", "v1"), "【伊丽莎白】素材1222-V1")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222V1", "v1"), "【伊丽莎白】素材1222V1")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-v1", "v1"), "【伊丽莎白】素材1222-v1")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-V1-1", "v1"), "【伊丽莎白】素材1222-V1-1")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-爆款精剪", "pro_cut"), "【伊丽莎白】素材1222-爆款精剪")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222爆款精剪", "pro_cut"), "【伊丽莎白】素材1222爆款精剪")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-爆款精剪-2", "pro_cut"), "【伊丽莎白】素材1222-爆款精剪-2")
+
+        # Switching between V1 and pro_cut replaces suffix instead of stacking
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-V1", "pro_cut"), "【伊丽莎白】素材1222-爆款精剪")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222V1", "pro_cut"), "【伊丽莎白】素材1222-爆款精剪")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-V1-1", "pro_cut"), "【伊丽莎白】素材1222-爆款精剪")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-爆款精剪", "v1"), "【伊丽莎白】素材1222-V1")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222爆款精剪", "v1"), "【伊丽莎白】素材1222-V1")
+        self.assertEqual(apply_draft_version_suffix("【伊丽莎白】素材1222-爆款精剪-1", "v1"), "【伊丽莎白】素材1222-V1")
+        self.assertEqual(
+            apply_draft_version_suffix("【伊丽莎白】素材1222-V1", "v2", replace_unversioned=True),
+            "【伊丽莎白】素材1222",
+        )
+        self.assertEqual(
+            apply_draft_version_suffix("【伊丽莎白】素材1222-爆款精剪", "clean_cut", replace_unversioned=True),
+            "【伊丽莎白】素材1222",
+        )
+
+        # Boundary cases
+        self.assertEqual(apply_draft_version_suffix("V1", "v1"), "V1")
+        self.assertEqual(apply_draft_version_suffix("爆款精剪", "pro_cut"), "爆款精剪")
+        self.assertEqual(strip_draft_version_suffix("V1"), "V1")
+        self.assertEqual(apply_draft_version_suffix("素材1222-V10", "v1"), "素材1222-V10-V1")
+        self.assertEqual(apply_draft_version_suffix("素材1222-V2", "pro_cut"), "素材1222-V2-爆款精剪")
+        long_result = apply_draft_version_suffix("甲" * 130, "pro_cut", max_length=120)
+        self.assertLessEqual(len(long_result), 120)
+        self.assertTrue(long_result.endswith("-爆款精剪"))
+
+    def test_next_available_title_supports_version_suffix_and_increments_per_version(self):
+        export_dir = self.root / "exports"
+        export_dir.mkdir()
+        now = datetime(2026, 12, 22, 10, 0)
+
+        self.assertEqual(
+            next_available_title("【伊丽莎白】素材", [], export_dir, now, pipeline_version="v1"),
+            "【伊丽莎白】素材1222-V1",
+        )
+        self.assertEqual(
+            next_available_title("【伊丽莎白】素材", [], export_dir, now, pipeline_version="pro_cut"),
+            "【伊丽莎白】素材1222-爆款精剪",
+        )
+        self.assertEqual(
+            next_available_title("【伊丽莎白】素材", [], export_dir, now, pipeline_version="v2"),
+            "【伊丽莎白】素材1222",
+        )
+
+        # V1 existing title does not force pro_cut to increment, and vice versa
+        (export_dir / "【伊丽莎白】素材1222-爆款精剪").mkdir()
+        self.assertEqual(
+            next_available_title(
+                "【伊丽莎白】素材",
+                ["【伊丽莎白】素材1222-V1"],
+                export_dir,
+                now,
+                pipeline_version="v1",
+            ),
+            "【伊丽莎白】素材1222-V1-1",
+        )
+        self.assertEqual(
+            next_available_title(
+                "【伊丽莎白】素材",
+                ["【伊丽莎白】素材1222-V1"],
+                export_dir,
+                now,
+                pipeline_version="pro_cut",
+            ),
+            "【伊丽莎白】素材1222-爆款精剪-1",
+        )
+        (export_dir / "【伊丽莎白】素材1222-爆款精剪-1.mp4").write_bytes(b"mp4")
+        self.assertEqual(
+            next_available_title(
+                "【伊丽莎白】素材",
+                ["【伊丽莎白】素材1222-爆款精剪"],
+                export_dir,
+                now,
+                pipeline_version="pro_cut",
+            ),
+            "【伊丽莎白】素材1222-爆款精剪-2",
+        )
 
 
 if __name__ == "__main__":
