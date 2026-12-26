@@ -6,6 +6,7 @@ from typing import Any
 
 from ..pipeline.ai import ORDER_SECTION_ROLES
 from ..pipeline.errors import AIReturnError
+from ..pipeline_versions import PRO_CUT_DEFAULT_TARGET
 from .compliance import check_pro_cut_compliance
 
 # --------------------------------------------------------------------- 常量配置
@@ -14,9 +15,31 @@ WASH1_SINGLE_PASS_MAX_CHARS = 28_000
 WASH1_CHUNK_MAX_CHARS = 22_000
 WASH1_CHUNK_OVERLAP_CLAUSES = 6
 PAUSE_BREAK_SECONDS = 3.0
-
-WASH1_POOL_TARGET_SECONDS = (150, 220)
 MAX_HOOK_SECONDS = 6.0
+
+
+def resolve_wash1_pool_target(target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET) -> tuple[int, int]:
+    """按成片目标时长动态计算一洗干货池目标体量（默认 110–130s → 208–286s，约 210–280s）。"""
+    low_target, high_target = float(target_seconds[0]), float(target_seconds[1])
+    effective_max = max(low_target, high_target)
+    pool_low = max(180, int(round(effective_max * 1.6)))
+    pool_high = max(240, int(round(effective_max * 2.2)))
+    if pool_high < pool_low + 40:
+        pool_high = pool_low + 40
+    return (pool_low, pool_high)
+
+
+def estimate_punchy_clip_range(target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET) -> tuple[int, int]:
+    """按 2–8s 短平快金句节奏估算目标片长对应的理想合并段数区间（默认 110–130s → 20–35 段）。"""
+    low, high = float(target_seconds[0]), float(target_seconds[1])
+    effective_low = min(low, high)
+    effective_high = max(low, high)
+    min_clips = max(8, int(round(effective_low / 5.5)))
+    max_clips = max(min_clips + 6, int(round(effective_high / 3.7)))
+    return (min_clips, max_clips)
+
+
+WASH1_POOL_TARGET_SECONDS = resolve_wash1_pool_target(PRO_CUT_DEFAULT_TARGET)
 
 # ------------------------------------------------------------------ 公共合规红线文案
 
@@ -279,21 +302,31 @@ def build_wash1_prompt(clauses: list[dict[str, Any]],
                        product_name: str | None = None,
                        chunk_index: int = 0,
                        chunk_total: int = 1,
-                       target_pool_seconds: tuple[int, int] = WASH1_POOL_TARGET_SECONDS) -> str:
+                       target_seconds: tuple[float, float] | None = None,
+                       target_pool_seconds: tuple[int, int] | None = None) -> str:
     compact_text = format_clauses_compact(clauses)
     total_dur = round(sum(_clause_duration(c) for c in clauses), 1)
+    resolved_target = target_seconds if target_seconds is not None else PRO_CUT_DEFAULT_TARGET
+    resolved_pool = (
+        target_pool_seconds
+        if target_pool_seconds is not None
+        else resolve_wash1_pool_target(resolved_target)
+    )
+    pool_low, pool_high = int(resolved_pool[0]), int(resolved_pool[1])
+    target_min = float(resolved_target[0])
     if chunk_total > 1:
-        low_s = max(50, round(target_pool_seconds[0] / chunk_total))
-        high_s = max(80, round(target_pool_seconds[1] / chunk_total))
+        low_s = max(50, round(pool_low / chunk_total))
+        high_s = max(80, round(pool_high / chunk_total))
         chunk_note = (
             f"【超长场次分块说明】当前为全文第 {chunk_index + 1}/{chunk_total} 块"
-            f"（共 {len(clauses)} 句 / {total_dur}s）。请在本块内捞出约 {low_s}–{high_s} 秒高价值讲货句子。\n"
+            f"（共 {len(clauses)} 句 / {total_dur}s）。请在本块内捞出约 {low_s}–{high_s} 秒高价值讲货句子"
+            "（若本块有效干货不足则宁缺毋滥、保留全部真干货，绝不塞垃圾凑数）。\n"
         )
     else:
-        low_s, high_s = target_pool_seconds
         chunk_note = (
             f"【全场口播概况】共 {len(clauses)} 句 / 约 {total_dur} 秒。"
-            f"请捞出约 {low_s}–{high_s} 秒高价值讲货干货池（若有效讲货不足 {low_s} 秒则全部捞出，绝不凑垃圾）。\n"
+            f"请捞出约 {pool_low}–{pool_high} 秒高价值讲货干货池"
+            f"（若源素材有效干货本身不足 {pool_low} 秒甚至不足 {target_min:g} 秒，则宁缺毋滥、保留全部真干货，绝不塞垃圾凑数）。\n"
         )
 
     if product_name and str(product_name).strip():
@@ -328,7 +361,7 @@ def build_wash1_prompt(clauses: list[dict[str, Any]],
         "     ③ **震撼视觉/稀缺/硬核实测**（如「会发光的皇室婴驼大衣」「这款是红色卫衣(位移)里面真算天花板了」「如果蕾丝有等级，我这一件给到夯」「零下30度去哈尔滨都不冷」）。\n"
         "3. **不因口头禅误杀真卖点**：句子含「姐妹们/宝贝/宝宝/家人们/看到了吗/真的/其实」时，只要在讲实质卖点，必须保留。\n"
         "4. **先提炼主商品与 3–5 个合规核心王炸卖点**：`core_selling_points` 全部聚焦面料/原料/工艺/版型/显瘦体感/耐穿价值，严禁包含任何大牌名、款号、价格或极限词。\n"
-        "5. **短平快金句导向（约 150–220 秒高密度干货池，狠刀削掉段内废话）**：\n"
+        f"5. **短平快金句导向（约 {pool_low}–{pool_high} 秒高密度干货池，狠刀削掉段内废话）**：\n"
         "   - 这是抖音卖货切片，不是直播录像！每个卖点只捞 **1–3 句最狠、最干脆的刀锋金句**（小串控制在 **2–8 秒**，绝不把 12–22 秒长独白整坨捞进来），把中间绕弯铺垫、重复举例和口水句直接跳过；但**不要为了省 1 秒跳过紧邻的关键承接句导致语义断层**，确保留下的句子语义完整不半截截断。\n"
         "   - 务必重点捞回高促单硬核实测句：保暖温标（如零下30-40度）、穿一年不起球、不粘毛顺滑实测、细节拱针、钻不刮手不刮衣、改版次数、显瘦遮小腹/藏胯等！\n"
         "6. **坚决封杀以下 5 类段内卖货废话与全部常规垃圾**：\n"
@@ -416,7 +449,7 @@ def validate_wash1_response(data: dict[str, Any],
 
 
 def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
-                       target_seconds: tuple[float, float],
+                       target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
                        *,
                        main_product: str = "",
                        core_selling_points: list[str] | None = None,
@@ -424,6 +457,7 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
                        angle: str | None = None) -> str:
     low, high = target_seconds
     mid = round((low + high) / 2.0, 1)
+    clip_min, clip_max = estimate_punchy_clip_range(target_seconds)
     pool_text = format_clauses_compact(pool_clauses)
     pool_dur = round(sum(_clause_duration(c) for c in pool_clauses), 1)
     points = [p for p in (core_selling_points or []) if str(p).strip()]
@@ -487,7 +521,7 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
         "     * 细度：只留「国产羊驼毛直径20微米，我们这件10微米直径」（5s），砍掉 12 秒“我跟你说能明白吗20到60”；\n"
         "     * 织法：只留「它是四重纬不是普通三重纬，织得更密更挺括基本不出褶」（6–8s），砍掉前面 10 秒古代官服铺垫；\n"
         "     * 叠穿：只留「搭个大衣也不窝囊，而且这个钻根本不刮手不刮衣服」（3–4s），砍掉“来大衣给我一下…”现场调度！\n"
-        "2. **同主题归拢一次讲透 + 拒绝车轱辘复读（80–100 秒高密度多维覆盖）**：\n"
+        f"2. **同主题归拢一次讲透 + 拒绝车轱辘复读（{low:g}–{high:g} 秒高密度多维覆盖）**：\n"
         "   - 主线：**真王炸开头 (`hook`) → 原料/面料金句 → 工艺/版型金句 → 硬核实测证明 (`proof`) → 穿搭/场景与简短收口**。\n"
         "   - **主语词（品类/颜色，如“红色卫衣”）多句出现完全正常**；但对同一**非主语核心卖点**（如德绒/蕾丝/微弹/领型/中低腰）：\n"
         "     * 若讲的是**不同维度/互补新信息**（如一句讲德绒不厚不显壮、一句讲德绒控温保暖），**全部保留并归拢在相邻区块一次讲透再切换**（不要第 1 段讲一句、隔 40 秒第 13 段再蹦一句）；\n"
@@ -496,8 +530,8 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
         "   - 严禁同块倒序（源时间差 ≤ 25s 的同讲解句必须保原序）；\n"
         "   - **不要为了砍 1 秒强行跳过中间紧邻承接句造成断层**（如 `[22]→[24]` 跳过 `[23]`），也不要塞入 1.1s 无信息孤句；每段末尾必须是语义完整的陈述/反问句，绝不半路截断。\n"
         "4. **封杀 5 类段内卖货废话**：①绕弯科普铺垫（肯定是不多的对吧/一辈子只有那一个月/古代官服长铺垫）；②自我复述口水（我跟你说能明白吗/所以它这么亮复读）；③喊助理互动调度（来大衣给我一下/漂不漂亮宝贝）；④4种以上报菜名（搭毛衫搭毛衣搭T恤搭长袖…）；⑤洗护说明书/口误自纠/弹幕口水/段首悬空指代。\n\n"
-        "【硬标准 3：80–100s 高密度容错体量】\n"
-        f"- 目标总时长：**{low:g}–{high:g} 秒**（理想约 {mid:g} 秒），用真干货次级卖点/工艺实测做厚内容，严禁塞垃圾或复读凑时长。\n"
+        f"【硬标准 3：{low:g}–{high:g}s 高密度容错体量】\n"
+        f"- 目标总时长：**{low:g}–{high:g} 秒**（理想约 {mid:g} 秒，保持 2–8s 短平快金句节奏，自然对应约 {clip_min}–{clip_max} 个段），用真干货次级卖点/工艺实测做厚内容，严禁塞垃圾或复读凑时长。\n"
         f"{short_pool_note}"
         "\n【精简输出提速】`hook_reason` 限制 1 句简明摘要（≤35字），每个 section 的 `topic` ≤12字；`ordered_ids` 必须与各 section 的 `ids` 拼接一致，100% 来自下方干货池不重复。\n\n"
         f"【一洗高价值干货池】：\n{pool_text}"
@@ -510,13 +544,14 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
 def build_wash3_prompt(wash2_result: dict[str, Any],
                        pool_by_id: dict[int, dict[str, Any]],
                        remaining_pool: list[dict[str, Any]],
-                       target_seconds: tuple[float, float],
+                       target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
                        *,
                        core_selling_points: list[str] | None = None,
                        used_hook_ids: list[int] | None = None,
                        boundary_completions: list[dict[str, Any]] | None = None,
                        precheck_hints: list[dict[str, Any]] | None = None) -> str:
     low, high = target_seconds
+    clip_min, clip_max = estimate_punchy_clip_range(target_seconds)
     main_product = wash2_result["main_product"]
     total_sec = float(wash2_result["total_seconds"])
     hook_sec = float(wash2_result["hook_seconds"])
@@ -580,15 +615,15 @@ def build_wash3_prompt(wash2_result: dict[str, Any],
         "   - **绝不因缺少字面品类词误杀真王炸 Hook**：观众第 0.1 秒看视频画面就认识品类，**严禁为了凑字面品类词把真王炸替换为平淡工艺句**！\n"
         "   - **硬禁承接残头句（P0 必改）**：开头首句严禁以「而且/但是/所以/因为/然后/这种/这个/那个/其实/就是/还有/包括」等残缺承接词开头！\n"
         "   - **封杀“伪 Hook”（发现必须替换！）**：平铺直叙的材质/版型说明书式陈述（如「我卫衣的料子里面做了德绒」「裤子是中低腰的」「大身做到的是50精纺羊毛」）属于正文卖点，不是爆款 Hook；尺码/挑色/直播串场答疑同样禁止做开头！必须替换为干货池中的 3 类真王炸 Hook（①强痛点/反差击穿 > ②情绪/场景画面冲击 > ③震撼视觉/稀缺/硬核实测）！\n"
-        "3. `overlong_segment`（P0 超长啰嗦段硬红线！）：合并后单段时长严禁 > 9.5 秒（理想 2–8 秒）！一旦预检提示指出某段 > 9.5s（或 ≥ 5 句且 > 8.5s），**注意：源时间轴紧邻的子句即使拆分到两个 section 仍会合并为同一超长段，必须实际删除该段内部的冗余铺垫/绕弯/复述子句才能压到 ≤ 8.5 秒**，只留最狠的 1–3 句刀锋金句，并从剩余干货池补入不重复的 2–7 秒高能实测/卖点段保住 80–100s！\n"
+        f"3. `overlong_segment`（P0 超长啰嗦段硬红线！）：合并后单段时长严禁 > 9.5 秒（理想 2–8 秒）！一旦预检提示指出某段 > 9.5s（或 ≥ 5 句且 > 8.5s），**注意：源时间轴紧邻的子句即使拆分到两个 section 仍会合并为同一超长段，必须实际删除该段内部的冗余铺垫/绕弯/复述子句才能压到 ≤ 8.5 秒**，只留最狠的 1–3 句刀锋金句，并从剩余干货池补入不重复的 2–7 秒高能实测/卖点段保住 {low:g}–{high:g}s！\n"
         "4. `bloated_or_live_filler`（段内废话/喊助理/报菜名）：删掉喊助理调度（来大衣给我一下）、互动口水（漂不漂亮宝贝）、绕弯铺垫（肯定是不多的对吧/一辈子只有那一个月/能明白吗）、连报 4 种以上内搭报菜名、洗护说明书、口误自纠、段首悬空指代。\n"
         "5. `truncated_sentence`：段尾半截残句优先用边界邻句补完或删除；同时避免为了省 1 秒跳过紧邻承接句造成断层（如 `[22]→[24]` 跳过 `[23]`）或留出 1.1s 无信息孤句。\n"
-        "6. `fragmented_or_disordered`：同讲解块（≤ 25s）倒序必须顺排；**16–26 个 2–8s 短平快金句段是理想节奏（不要误判过碎）**，仅当出现连续 ≥ 3 个 < 1.6s 无实质卖点的断头碎句才清理。\n"
+        f"6. `fragmented_or_disordered`：同讲解块（≤ 25s）倒序必须顺排；**{clip_min}–{clip_max} 个 2–8s 短平快金句段是理想节奏（不要误判过碎）**，仅当出现连续 ≥ 3 个 < 1.6s 无实质卖点的断头碎句才清理。\n"
         "7. `repetition`（主语词豁免 + 互补归拢 vs 车轱辘去重，0 误杀！）：\n"
         "   - 主商品品类/颜色主语词（如“红色/卫衣/大衣/半身裙/裤子”）在多句中出现讲不同维度时**100% 保留，绝不误删**！\n"
         "   - 对预检提醒的**跨段高频/分散非主语卖点词**（如德绒/蕾丝/微弹/领型/牛仔/过年），请严格按两条执行（绝不机械硬删！）：\n"
         "     ① 若这几句讲的是**不同维度/互补新信息**（如一句讲德绒不厚不显壮、一句讲德绒控温自发热），**全部保留并归拢到相邻区块一次讲透**（不要第 1 段讲一句、隔 40 秒第 13 段再蹦一句）；\n"
-        "     ② 只有**反复报词无新信息的车轱辘**（如连说 4 句“做了德绒/加了德绒/双面德绒”或 3 处都在说“配牛仔裤好看”）才删到只留最强 1 句，并从剩余池补入尚未覆盖的硬核维度保住 80–100s！\n"
+        f"     ② 只有**反复报词无新信息的车轱辘**（如连说 4 句“做了德绒/加了德绒/双面德绒”或 3 处都在说“配牛仔裤好看”）才删到只留最强 1 句，并从剩余池补入尚未覆盖的硬核维度保住 {low:g}–{high:g}s！\n"
         "8. `off_product_or_break`：串品或明显逻辑断层。\n\n"
         "【核心纪律与防撒谎门禁】\n"
         "- **严禁嘴上说改了却返回 `approved: true`**：只要你认为需要任何删改/替换/归拢，或存在任意未解决的 P0 硬伤（承接残头、`overlong_segment` > 9.5s、合规违规），**必须返回 `approved: false` 并完整输出修订后的 `revised_sections` 与 `revised_ordered_ids`**！\n"

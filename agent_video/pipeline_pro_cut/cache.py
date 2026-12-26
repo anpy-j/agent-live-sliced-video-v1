@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import s1_cache
+from .prompts import WASH1_POOL_TARGET_SECONDS
 
-WASH1_SCHEMA_VERSION = "pro-cut-wash1-v5"
+WASH1_SCHEMA_VERSION = "pro-cut-wash1-v6"
 S3_SCHEMA_VERSION = WASH1_SCHEMA_VERSION
 
 
@@ -160,13 +161,15 @@ def wash1_cache_key(filtered_clauses: list[dict[str, Any]],
                     product_name: str | None,
                     ai_config: dict[str, Any],
                     *,
+                    target_pool_seconds: tuple[int, int] | None = None,
                     vocab_fingerprint: str | None = None,
                     schema_version: str = WASH1_SCHEMA_VERSION) -> str:
     """计算爆款精剪（pro_cut）一洗全文粗捞的确定性缓存指纹。
 
     覆盖：S2 过滤后的子句集合哈希 + 规则快照哈希 + product_name +
-    AI engine/provider/model + 一洗 schema 版本号（pro-cut-wash1-v1）。
+    AI engine/provider/model + 一洗目标干货池体量 + schema 版本号（pro-cut-wash1-v6）。
     """
+    pool_target = target_pool_seconds if target_pool_seconds is not None else WASH1_POOL_TARGET_SECONDS
     canonical_clauses = [
         {
             "id": c.get("id"),
@@ -180,6 +183,7 @@ def wash1_cache_key(filtered_clauses: list[dict[str, Any]],
     ]
     payload = {
         "schema_version": schema_version,
+        "target_pool_seconds": [int(pool_target[0]), int(pool_target[1])],
         "clauses_hash": _digest(canonical_clauses),
         "rules_hash": _digest({
             "pinyin_snapshot": pinyin_snapshot,
@@ -202,12 +206,14 @@ def s3_cache_key(filtered_clauses: list[dict[str, Any]],
                  *,
                  merge_min: float | None = None,
                  merge_max: float | None = None,
+                 target_pool_seconds: tuple[int, int] | None = None,
                  vocab_fingerprint: str | None = None,
                  schema_version: str = WASH1_SCHEMA_VERSION) -> str:
-    """兼容别名：统一指向一洗缓存指纹（pro-cut-wash1-v1）。"""
+    """兼容别名：统一指向一洗缓存指纹（pro-cut-wash1-v6）。"""
     _ = (merge_min, merge_max)
     return wash1_cache_key(
         filtered_clauses, pinyin_snapshot, product_name, ai_config,
+        target_pool_seconds=target_pool_seconds,
         vocab_fingerprint=vocab_fingerprint, schema_version=schema_version,
     )
 
@@ -221,7 +227,7 @@ def load_wash1_cache(shared_dir: Path, fingerprint: str,
                      validator: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]],
                      *, schema_version: str = WASH1_SCHEMA_VERSION
                      ) -> tuple[dict[str, Any] | None, Path | None]:
-    """从 shared/s3/ 读取并校验一洗缓存（pro-cut-wash1-v1）。"""
+    """从 shared/s3/ 读取并校验一洗缓存（pro-cut-wash1-v6）。"""
     path = s3_cache_path(shared_dir, fingerprint)
     if not path.is_file():
         return None, None

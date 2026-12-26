@@ -270,6 +270,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         pool_clauses,
         used_hook_ids=used_hook_ids,
         max_gap=contiguous_merge_gap,
+        target_seconds=target_seconds,
     )
 
     emit(

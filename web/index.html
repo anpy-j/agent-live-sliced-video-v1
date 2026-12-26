@@ -85,7 +85,7 @@
             <label class="field">剪辑版本
               <select name="pipeline_version" id="directPipelineVersion">
                 <option value="v1" selected>V1 · 经典 AI 剪辑（默认）</option>
-                <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（80–100s）</option>
+                <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（110–130s）</option>
                 <option value="v2">V2 · 完整表达编排与验收</option>
                 <option value="v3">V3 · 逐子句 AI 精选</option>
                 <option value="clean_cut">纯净粗剪 · 规则去杂直出（零 AI · 合片 + SRT + TXT）</option>
@@ -101,7 +101,7 @@
               <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="directPipelineVersion">
                 <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b><em>推荐</em></span>
                 <small>三洗漏斗 + 去重后处理</small>
-                <span class="pipeline-card-tags"><i>80–100s</i><i>共享缓存</i><i>防撞车</i></span>
+                <span class="pipeline-card-tags"><i>110–130s</i><i>共享缓存</i><i>防撞车</i></span>
               </button>
               <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="directPipelineVersion">
                 <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
@@ -148,8 +148,8 @@
             <div class="duration-presets" id="durationPresets">
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
               <button type="button" class="preset-chip active" data-min="70" data-max="90">70–90s 默认</button>
-              <button type="button" class="preset-chip" data-min="80" data-max="100">80–100s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>
+              <button type="button" class="preset-chip" data-min="110" data-max="130">110–130s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="120" data-max="180">120–180s 深度</button>
             </div>
             <small class="field-hint">AI 精选编排（S4）会通读初筛候选，剔除无效话术，选择完整表达并编成连贯成片；有效内容不足时按实际时长输出。</small>
@@ -172,7 +172,7 @@
           <label class="field" id="timelineVersionField">剪辑版本
             <select name="timeline_pipeline_version" id="timelinePipelineVersion">
               <option value="v1" selected>V1 · 经典 AI 剪辑（默认）</option>
-              <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（80–100s）</option>
+              <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（110–130s）</option>
               <option value="v2">V2 · 完整表达编排与验收</option>
               <option value="v3">V3 · 逐子句 AI 精选</option>
               <option value="clean_cut">纯净粗剪 · 规则去杂直出（零 AI · 合片 + SRT + TXT）</option>
@@ -188,7 +188,7 @@
             <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="timelinePipelineVersion">
               <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b><em>推荐</em></span>
               <small>三洗漏斗 + 去重后处理</small>
-              <span class="pipeline-card-tags"><i>80–100s</i><i>共享缓存</i><i>防撞车</i></span>
+              <span class="pipeline-card-tags"><i>110–130s</i><i>共享缓存</i><i>防撞车</i></span>
             </button>
             <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="timelinePipelineVersion">
               <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
@@ -228,8 +228,8 @@
             <div class="duration-presets" id="timelineDurationPresets">
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
               <button type="button" class="preset-chip active" data-min="70" data-max="90">70–90s 默认</button>
-              <button type="button" class="preset-chip" data-min="80" data-max="100">80–100s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>
+              <button type="button" class="preset-chip" data-min="110" data-max="130">110–130s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="120" data-max="180">120–180s 深度</button>
             </div>
             <small class="field-hint">这里控制的是最终 AI 成片时长，不是剪映草稿本身的 30–60 分钟时长。</small>

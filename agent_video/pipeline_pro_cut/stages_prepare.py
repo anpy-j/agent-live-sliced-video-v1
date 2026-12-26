@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、一洗全文粗捞（pro-cut-wash1-v1 共享缓存）。"""
+"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、一洗全文粗捞（pro-cut-wash1-v6 共享缓存）。"""
 from __future__ import annotations
 
 import copy
@@ -15,6 +15,7 @@ from ..pipeline.errors import AIReturnError, AsrError, RuleFilterEmpty
 from ..pipeline.filter import filter_clauses
 from ..pipeline.run import DEFAULT_JUDGE_RETRIES, _default_asr
 from ..pipeline.split import DEFAULT_MAX_DURATION, DEFAULT_MIN_DURATION, split_clauses
+from ..pipeline_versions import PRO_CUT_DEFAULT_TARGET
 from ..s1_cache import direct_input_key, seal_direct_snapshot
 from . import cache
 from .compliance import filter_compliant_clauses
@@ -27,6 +28,7 @@ from .prompts import (
     WASH1_SINGLE_PASS_MAX_CHARS,
     build_wash1_prompt,
     format_clauses_compact,
+    resolve_wash1_pool_target,
     split_clauses_into_chunks,
     validate_wash1_response,
 )
@@ -184,6 +186,8 @@ def _call_wash1_chunk(call_fn: Callable,
                       product_name: str | None,
                       chunk_index: int,
                       chunk_total: int,
+                      target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
+                      target_pool_seconds: tuple[int, int] | None = None,
                       timeout: int,
                       retries: int) -> tuple[dict[str, Any], int]:
     prompt = build_wash1_prompt(
@@ -191,6 +195,8 @@ def _call_wash1_chunk(call_fn: Callable,
         product_name=product_name,
         chunk_index=chunk_index,
         chunk_total=chunk_total,
+        target_seconds=target_seconds,
+        target_pool_seconds=target_pool_seconds,
     )
     attempts = 0
     last_err: AIReturnError | None = None
@@ -218,6 +224,7 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
                  call_fn: Callable,
                  model: str,
                  product_name: str | None = None,
+                 target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
                  ai_timeout: int = 300,
                  judge_retries: int = DEFAULT_JUDGE_RETRIES,
                  force_refresh_s3: bool = False,
@@ -227,7 +234,7 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
                  timeline_extra: dict[str, Any] | None = None,
                  on_stage: StageCallback | None = None
                  ) -> tuple[list[dict[str, Any]], dict[str, Any], int, dict[str, Any]]:
-    """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v1）。"""
+    """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v6）。"""
     s2_usable = sorted(
         [c for c in clauses if c.get("usable")],
         key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
@@ -246,9 +253,11 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
     if not usable:
         raise RuleFilterEmpty("爆款精剪合规二次过滤后没有可供一洗的可用子句")
 
+    target_pool_seconds = resolve_wash1_pool_target(target_seconds)
     ai_cfg = ai_config_snapshot(model)
     fingerprint = cache.wash1_cache_key(
         clauses, pinyin_snapshot, product_name, ai_cfg,
+        target_pool_seconds=target_pool_seconds,
     )
     s3_status: dict[str, Any] = {
         "hit": False,
@@ -301,6 +310,8 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
                 product_name=product_name,
                 chunk_index=idx,
                 chunk_total=len(chunks),
+                target_seconds=target_seconds,
+                target_pool_seconds=target_pool_seconds,
                 timeout=ai_timeout,
                 retries=judge_retries,
             )
@@ -360,7 +371,12 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
             shared_dir,
             fingerprint,
             wash1_result,
-            meta={"product_name": product_name or "", "ai": ai_cfg, "chunk_count": len(chunks)},
+            meta={
+                "product_name": product_name or "",
+                "ai": ai_cfg,
+                "chunk_count": len(chunks),
+                "target_pool_seconds": [target_pool_seconds[0], target_pool_seconds[1]],
+            },
         )
         s3_status["path"] = str(saved_path)
 
@@ -382,6 +398,7 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
         "selected_ids": list(wash1_result["selected_ids"]),
         "pool_count": len(wash1_result["selected_ids"]),
         "pool_seconds": wash1_result["pool_seconds"],
+        "target_pool_seconds": [target_pool_seconds[0], target_pool_seconds[1]],
         "input_usable_count": len(usable),
         "s2_usable_count": len(s2_usable),
         "compliance_blocked_count": len(compliance_blocked),

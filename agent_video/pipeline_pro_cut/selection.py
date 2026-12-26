@@ -9,6 +9,7 @@ from typing import Any
 from ..engine.scripts.textnorm import incomplete_ending, to_simplified
 from ..pipeline.ai import ORDER_SECTION_ROLES
 from ..pipeline.errors import AIReturnError
+from ..pipeline_versions import PRO_CUT_DEFAULT_TARGET
 from .compliance import check_pro_cut_compliance
 from .prompts import MAX_HOOK_SECONDS
 
@@ -235,7 +236,7 @@ def apply_wash3_review(data: dict[str, Any],
                        wash2_result: dict[str, Any],
                        legal_by_id: dict[int, dict[str, Any]],
                        *,
-                       target_seconds: tuple[float, float] = (80.0, 100.0),
+                       target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
                        all_clauses: list[dict[str, Any]] | None = None,
                        pool_clauses: list[dict[str, Any]] | None = None,
                        used_hook_ids: list[int] | None = None,
@@ -1499,11 +1500,13 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                                pool_clauses: list[dict[str, Any]],
                                *,
                                used_hook_ids: list[int] | None = None,
-                               max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                               max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP,
+                               target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET
                                ) -> list[dict[str, Any]]:
     """为三洗生成客观预检提示（仅做事实提醒，交由三洗 AI 审慎决策，绝不盲改好片）。"""
     from .compliance import is_livestream_transition_opening
 
+    low_target, high_target = float(target_seconds[0]), float(target_seconds[1])
     hints: list[dict[str, Any]] = []
     ordered_ids = list(wash2_result.get("ordered_ids") or [])
     if not ordered_ids:
@@ -1594,7 +1597,7 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
             ),
         })
 
-    # 2b) 仅当出现连续 >=3 个 <1.6s 的断头碎句才报过碎（16-26 个 2-8s 短平快金句段完全正常，绝不误报！）
+    # 2b) 仅当出现连续 >=3 个 <1.6s 的断头碎句才报过碎（20-35 个 2-8s 短平快金句段完全正常，绝不误报！）
     stutter_run: list[int] = []
     stutter_runs: list[list[int]] = []
     for clip in merged_clips:
@@ -1670,7 +1673,7 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 "affected_ids": alert["clip_ids"],
                 "message": (
                     f"检测到全片多个段落跨段重复同一细分卖点「{alert['topic']}」（{seg_label}，共 {alert['total_seconds']:.1f}s），"
-                    "请核查：① 若讲不同维度/互补新信息则归拢到相邻区块一次讲透；② 若属车轱辘复读则只留讲得最透的 1 段，并补入未覆盖的核心卖点保住 80–100s"
+                    f"请核查：① 若讲不同维度/互补新信息则归拢到相邻区块一次讲透；② 若属车轱辘复读则只留讲得最透的 1 段，并补入未覆盖的核心卖点保住 {low_target:g}–{high_target:g}s"
                 ),
             })
         else:

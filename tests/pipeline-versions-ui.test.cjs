@@ -52,8 +52,8 @@ async function run(){
   await proCut.click();await page.locator('[data-edit-jianying]').click();
   await page.waitForFunction(()=>!document.querySelector('[data-edit-jianying]').disabled);
   assert.equal(submissions.at(-1).pipeline_version,'pro_cut');
-  assert.equal(submissions.at(-1).target_min,70);
-  assert.equal(submissions.at(-1).target_max,90);
+  assert.equal(submissions.at(-1).target_min,110);
+  assert.equal(submissions.at(-1).target_max,130);
   await v2.click();holdPost=true;await page.locator('[data-edit-jianying]').click();
   await page.waitForFunction(()=>document.querySelector('[data-edit-jianying]').disabled);
   await v1.click();resolvePost();holdPost=false;

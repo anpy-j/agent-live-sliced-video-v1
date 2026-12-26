@@ -142,10 +142,15 @@ async function run() {
   await page.locator('#newJobButton').click();
   await page.locator('#newJobDialog[open]').waitFor();
 
-  // Direct mode should NOT modify title when switching versions
+  // Direct mode should NOT modify title when switching versions, and pro_cut defaults to 110-130s
   await page.locator('#newJobForm [name="title"]').fill('直播直出素材');
   await page.locator('#directPipelineVersion').selectOption('pro_cut');
   assert.equal(await page.locator('#newJobForm [name="title"]').inputValue(), '直播直出素材');
+  assert.equal(await page.locator('#newJobForm [name="target_min"]').inputValue(), '110');
+  assert.equal(await page.locator('#newJobForm [name="target_max"]').inputValue(), '130');
+  await page.locator('#directPipelineVersion').selectOption('v1');
+  assert.equal(await page.locator('#newJobForm [name="target_min"]').inputValue(), '70');
+  assert.equal(await page.locator('#newJobForm [name="target_max"]').inputValue(), '90');
 
   // Switch to timeline mode and inspect a draft
   await page.locator('#modeCardTimeline').click();
@@ -156,12 +161,18 @@ async function run() {
   // Switch V1 -> pro_cut -> V1 -> v2 -> pro_cut via select and pipeline cards
   await page.locator('#timelinePipelineVersion').selectOption('pro_cut');
   assert.equal(await page.locator('#timelineTitleInput').inputValue(), '【伊丽莎白】素材1222-爆款精剪');
+  assert.equal(await page.locator('#newJobForm [name="timeline_target_min"]').inputValue(), '110');
+  assert.equal(await page.locator('#newJobForm [name="timeline_target_max"]').inputValue(), '130');
 
   await page.locator('#timelinePipelineCards [data-pipeline-card="v1"]').click();
   assert.equal(await page.locator('#timelineTitleInput').inputValue(), '【伊丽莎白】素材1222-V1');
+  assert.equal(await page.locator('#newJobForm [name="timeline_target_min"]').inputValue(), '70');
+  assert.equal(await page.locator('#newJobForm [name="timeline_target_max"]').inputValue(), '90');
 
   await page.locator('#timelinePipelineCards [data-pipeline-card="pro_cut"]').click();
   assert.equal(await page.locator('#timelineTitleInput').inputValue(), '【伊丽莎白】素材1222-爆款精剪');
+  assert.equal(await page.locator('#newJobForm [name="timeline_target_min"]').inputValue(), '110');
+  assert.equal(await page.locator('#newJobForm [name="timeline_target_max"]').inputValue(), '130');
 
   await page.locator('#timelinePipelineVersion').selectOption('v2');
   assert.equal(await page.locator('#timelineTitleInput').inputValue(), '【伊丽莎白】素材1222');
@@ -180,6 +191,9 @@ async function run() {
   assert.equal(submissions.at(-1).job_type, 'timeline');
   assert.equal(submissions.at(-1).pipeline_version, 'pro_cut');
   assert.equal(submissions.at(-1).title, '自定义标题-爆款精剪');
+  assert.equal(submissions.at(-1).target_min, 110);
+  assert.equal(submissions.at(-1).target_max, 130);
+  assert.equal(submissions.at(-1).target_seconds, '110-130');
 
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ passed: true, totalSubmissions: submissions.length }));

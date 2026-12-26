@@ -8,7 +8,11 @@ from unittest.mock import Mock, patch
 from agent_video.db import Store
 from agent_video.server import Application
 from agent_video.runner import JobRunner, _run_pipeline_child
-from agent_video.pipeline_versions import normalize_version
+from agent_video.pipeline_versions import (
+    PRO_CUT_DEFAULT_TARGET,
+    PRO_CUT_DEFAULT_TARGET_STR,
+    normalize_version,
+)
 from agent_video.pipeline import run as v1
 from agent_video.pipeline_v3 import run as v3
 from agent_video.pipeline.filter import activate_account_vocab as activate_v1
@@ -57,10 +61,16 @@ class VersionsTest(unittest.TestCase):
             for version in ('v1', 'v2', 'v3'):
                 job = app.create_job({'source_path': str(source), 'pipeline_version': version})
                 self.assertEqual(job['pipeline_version'], version)
+                self.assertEqual(job['target_seconds'], '70-90')
                 self.assertEqual(len(job['stages']), 6 if version == 'v2' else 5)
                 with self.assertRaises(ValueError):
                     app.store.update_job(job['id'], pipeline_version='v2')
                 self.assertEqual(app.store.get_job(job['id'])['pipeline_version'], version)
+            pro_cut_job = app.create_job({'source_path': str(source), 'pipeline_version': 'pro_cut'})
+            self.assertEqual(PRO_CUT_DEFAULT_TARGET, (110.0, 130.0))
+            self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, '110-130')
+            self.assertEqual(pro_cut_job['pipeline_version'], 'pro_cut')
+            self.assertEqual(pro_cut_job['target_seconds'], '110-130')
             for version in ('v2', 'v3'):
                 with self.assertRaises(ValueError):
                     app.create_job({'job_type': 'remix', 'pipeline_version': version})

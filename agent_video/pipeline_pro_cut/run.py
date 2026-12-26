@@ -106,6 +106,7 @@ def run_pipeline_stage(media: str, workdir: str, stage: str, *,
         judged, wash1_meta, judge_calls, s3_status = run_s3_wash1(
             clauses, workdir, shared, source_name, duration, pinyin_snapshot,
             call_fn=ai_call, model=model, product_name=product_name,
+            target_seconds=target_seconds,
             ai_timeout=ai_timeout, judge_retries=j_ret,
             force_refresh_s3=refresh, on_stage=on_stage,
         )
@@ -240,6 +241,7 @@ def run_pipeline(media: str, workdir: str, *,
     judged, wash1_meta, judge_calls, s3_status = run_s3_wash1(
         clauses, workdir, shared, source_name, duration, pinyin_snapshot,
         call_fn=ai_call, model=model, product_name=product_name,
+        target_seconds=target_seconds,
         ai_timeout=ai_timeout, judge_retries=j_ret,
         force_refresh_s3=refresh_s3, timeline_extra=timeline_extra,
         on_stage=on_stage,

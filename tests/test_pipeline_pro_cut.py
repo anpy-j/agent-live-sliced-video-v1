@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Comprehensive tests for 爆款精剪 (pro_cut) 3-wash funnel (80-100s) and V1 zero-regression."""
+"""Comprehensive tests for 爆款精剪 (pro_cut) 3-wash funnel (110-130s) and V1 zero-regression."""
 from __future__ import annotations
 
 import json
@@ -69,9 +69,9 @@ def _sample_clauses() -> list[dict]:
 
 
 class Module0VersionAndDefaultsTest(unittest.TestCase):
-    def test_pro_cut_defaults_80_100_and_v1_zero_regression(self):
-        self.assertEqual(PRO_CUT_DEFAULT_TARGET, (80.0, 100.0))
-        self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, "80-100")
+    def test_pro_cut_defaults_110_130_and_v1_zero_regression(self):
+        self.assertEqual(PRO_CUT_DEFAULT_TARGET, (110.0, 130.0))
+        self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, "110-130")
         self.assertEqual(normalize_version(), "v1")
         for raw in ("pro_cut", "PRO_CUT", "pro-cut"):
             self.assertEqual(normalize_version(raw), "pro_cut")
@@ -105,7 +105,7 @@ class Module0VersionAndDefaultsTest(unittest.TestCase):
                                  ["asr", "filter", "judge", "order", "render"])
 
                 self.assertEqual(pro_cut_job["pipeline_version"], "pro_cut")
-                self.assertEqual(pro_cut_job["target_seconds"], "80-100")
+                self.assertEqual(pro_cut_job["target_seconds"], "110-130")
                 self.assertEqual([s["stage_id"] for s in pro_cut_job["stages"]],
                                  ["asr", "filter", "judge", "order", "render"])
                 self.assertEqual(json.loads(rules_path.read_text(encoding="utf-8")), original_rules)
@@ -119,7 +119,7 @@ class Module0VersionAndDefaultsTest(unittest.TestCase):
                 with patch("agent_video.runner.os.setsid", create=True), \
                      patch("agent_video.pipeline_pro_cut.run.run_pipeline", return_value={"ok": True}) as full_fn, \
                      patch("agent_video.pipeline_pro_cut.run.run_pipeline_stage", return_value={"ok": True}) as stage_fn:
-                    _run_pipeline_child(queue, "fixture.mp4", temp, (80.0, 100.0), stage, pipeline_version="pro_cut")
+                    _run_pipeline_child(queue, "fixture.mp4", temp, (110.0, 130.0), stage, pipeline_version="pro_cut")
                 if stage:
                     stage_fn.assert_called_once()
                     full_fn.assert_not_called()
@@ -170,9 +170,21 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
 
     def test_wash1_prompt_and_illegal_id_filtering_and_dedup(self):
         clauses = _sample_clauses()
+        # Dynamic Wash 1 pool sizing scales with target_seconds and defaults to ~210-280s (208-286s) for 110-130s
+        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((110.0, 130.0)), (208, 286))
+        self.assertEqual(pro_cut_prompts.WASH1_POOL_TARGET_SECONDS, (208, 286))
+        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((80.0, 100.0)), (180, 240))
+        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((150.0, 180.0)), (288, 396))
+        self.assertEqual(pro_cut_prompts.estimate_punchy_clip_range((110.0, 130.0)), (20, 35))
+
         prompt = pro_cut_prompts.build_wash1_prompt(clauses)
-        for phrase in ("皇室婴驼", "安第斯", "驼绒", "强捻", "宋锦", "150–220", "1米6以上穿长的"):
+        for phrase in ("皇室婴驼", "安第斯", "驼绒", "强捻", "宋锦", "208–286", "110 秒", "宁缺毋滥", "1米6以上穿长的"):
             self.assertIn(phrase, prompt)
+        self.assertNotIn("150–220", prompt)
+
+        custom_prompt = pro_cut_prompts.build_wash1_prompt(clauses, target_seconds=(150.0, 180.0))
+        self.assertIn("288–396", custom_prompt)
+        self.assertIn("150 秒", custom_prompt)
 
         # Illegal IDs (999, -1, True, "bad") and duplicates (0, 2) must be stripped while preserving order
         raw = {
@@ -258,7 +270,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v5")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v6")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -310,11 +322,15 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v5")
-            fp_v4 = pro_cut_cache.wash1_cache_key(
-                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v4",
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v6")
+            fp_v5 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v5",
             )
-            self.assertNotEqual(fp_v4, fp_new)
+            fp_custom_pool = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", target_pool_seconds=(288, 396),
+            )
+            self.assertNotEqual(fp_v5, fp_new)
+            self.assertNotEqual(fp_custom_pool, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
                 shared, fp_new, clauses, pro_cut_prompts.validate_wash1_response,
@@ -397,12 +413,18 @@ class Module2Wash2Wash3AndAntiCollisionTest(unittest.TestCase):
             with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
                 res1 = pro_cut_order.run_s4_order(
                     [dict(c) for c in clauses], str(ws1), shared, str(root / "dummy.mp4"), "dummy.mp4", 60.0,
-                    call_fn=fake_ai_round1, model="test-model", target_seconds=(80.0, 100.0),
+                    call_fn=fake_ai_round1, model="test-model", target_seconds=(110.0, 130.0),
                     plugins={"filler": False, "breath": False}, wash1_meta=wash1_meta, job_id="job1",
                 )
-            # Round 1 must NOT lock "身材痛点"
+            # Round 1 must NOT lock "身材痛点" and must inject dynamic 110-130s target + short-pool notice + 20-35 pacing
             self.assertEqual(res1["angle"], "自动选优")
-            self.assertIn("80–100 秒", prompts_seen[0])
+            self.assertIn("110–130 秒", prompts_seen[0])
+            self.assertIn("20–35", prompts_seen[0])
+            self.assertIn("宁缺毋滥", prompts_seen[0])
+            self.assertNotIn("80–100", prompts_seen[0])
+            self.assertIn("110–130s", prompts_seen[1])
+            self.assertIn("20–35 个 2–8s", prompts_seen[1])
+            self.assertNotIn("80–100", prompts_seen[1])
             self.assertIn("不硬锁“身材痛点”", prompts_seen[0])
             self.assertEqual(res1["ordered_ids"], [0, 1, 2, 5, 6])
             self.assertEqual(res1["wash2"]["dropped_invalid_ids"], [888])
@@ -913,22 +935,24 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertEqual(slim_ids, [2, 3, 8, 5, 6])
 
     def test_punchy_pacing_overlong_detection_bloated_filler_and_slim_cap(self):
-        # 1) 20 punchy 4.2s segments (84s total) MUST NOT trigger fragmentation false positive!
+        # 1) 28 punchy 4.3s segments (~120.4s total, within 20-35 clips for 110-130s) MUST NOT trigger fragmentation false positive!
         punchy_clauses = [
-            {"id": i, "start": i * 20.0, "end": i * 20.0 + 4.2,
+            {"id": i, "start": i * 20.0, "end": i * 20.0 + 4.3,
              "text": f"这件大衣第{i}个核心卖点亮点编号{i:02d}实测表现极佳", "usable": True}
-            for i in range(20)
+            for i in range(28)
         ]
         punchy_w2 = {
             "main_product": "皇室婴驼毛大衣",
             "sections": [{"role": "hook", "topic": "开头", "ids": [0]},
-                         {"role": "selling_point", "topic": "金句", "ids": list(range(1, 20))}],
-            "ordered_ids": list(range(20)),
+                         {"role": "selling_point", "topic": "金句", "ids": list(range(1, 28))}],
+            "ordered_ids": list(range(28)),
             "hook_ids": [0],
-            "total_seconds": 84.0,
-            "hook_seconds": 4.2,
+            "total_seconds": 120.4,
+            "hook_seconds": 4.3,
         }
-        punchy_hints = pro_cut_selection.build_wash3_precheck_hints(punchy_w2, punchy_clauses, punchy_clauses)
+        punchy_hints = pro_cut_selection.build_wash3_precheck_hints(
+            punchy_w2, punchy_clauses, punchy_clauses, target_seconds=(110.0, 130.0),
+        )
         self.assertEqual([h for h in punchy_hints if h["type"] == "fragmented_or_disordered"], [])
         self.assertEqual([h for h in punchy_hints if h["type"] == "overlong_segment"], [])
 
@@ -1039,6 +1063,12 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertEqual(len(rep_hints), 1)
         self.assertEqual(rep_hints[0]["affected_ids"], [20, 40, 60])
         self.assertIn("跨段重复", rep_hints[0]["message"])
+        self.assertIn("110–130s", rep_hints[0]["message"])
+        custom_hints = pro_cut_selection.build_wash3_precheck_hints(
+            wash2, clauses, clauses, target_seconds=(90.0, 120.0),
+        )
+        custom_rep = [h for h in custom_hints if h["type"] == "repetition" and h["severity"] == "WARN"]
+        self.assertIn("90–120s", custom_rep[0]["message"])
 
         # Multi-dimension diverse script (each dimension covered once) -> 0 repetition alerts!
         diverse = [
