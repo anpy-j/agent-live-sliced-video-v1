@@ -316,6 +316,14 @@ def apply_wash3_review(data: dict[str, Any],
                 max_gap=max_gap,
             )
             p0_actions.extend(rep_actions)
+        if "fragmented_or_disordered" in p0_types:
+            guarded_sections, guarded_ids, micro_actions = cleanup_isolated_micro_fragments(
+                guarded_sections,
+                check_clauses,
+                target_seconds=target_seconds,
+                max_gap=max_gap,
+            )
+            p0_actions.extend(micro_actions)
 
         before_set = set(before_ids)
         after_set = set(guarded_ids)
@@ -710,19 +718,37 @@ _CARE_INSTRUCTION_RE = re.compile(r"(?:专用洗液|不[机激]洗|不能机洗|
 _DANGLING_LEAD_RE = re.compile(r"^(?:是同一种|这个位置|这一块|这里整个位置|那种粘毛|其实这个|它整个就是)")
 _BLOATED_OR_LIVE_FILLER_RE = re.compile(
     r"(?:"
-    r"来.{0,4}给我一下|拿给我一下|披在肩膀上|帮我拿一下|"
+    r"来.{0,4}给我一下|拿给我一下|披在肩膀上|帮我拿一下|给我拿一下|"
+    r"再给你(?:穿|试|看|展示|翻|脱)一下(?:反面|正面|里面|外面|背面)?|"
+    r"我先说一遍(?:啊|哈|呀)?|"
+    r"^(?:(?:姐妹们|宝贝们?|宝宝们?|大家|你们)?(?:看到了吗|看到没有|是不是啊|对不对啊|好不好看?))[。！？!?]*$|"
     r"漂不漂亮|咱单从.{0,6}的角度来说|肯定是不多的|这一辈子.{0,8}只有|能明白吗|懂我的意思吗|"
     r"(?:搭|配)[\u4e00-\u9fffA-Za-z]{1,4}(?:搭|配)[\u4e00-\u9fffA-Za-z]{1,4}(?:搭|配)[\u4e00-\u9fffA-Za-z]{1,4}(?:搭|配)|"
     r"([\u4e00-\u9fff0-9]{3,7})\1"
     r")"
 )
+_LIVE_ORDER_PUSH_RE = re.compile(
+    r"(?:上链接|发链接|拍链接|快去拍|抓紧拍|最后几件|还有几件|剩几件|余量不多|换个?账号|去领券|截单|加库存)"
+)
+_MEANINGLESS_FILLER_ONLY_RE = re.compile(
+    r"^(?:(?:姐妹们|宝贝们?|宝宝们?|家人们|大家|你们)?(?:看到了吗|看到没有|对不对|是不是|好不好|明白吗|懂了吗|对呀|是呀|嗯+|啊+|来吧|你看|看一下|真的))[啊呀呢吧嘛。！？!?]*$"
+)
+
+# 弱/悬空开头检测（缺主语短问句、突然半截结果句、平淡泛指「穿的东西」、直播元话术开场）
+_WEAK_OPENING_TAG_Q_RE = re.compile(r"(?:是不是|对不对|看到了吗|看到没有|好不好|漂不漂亮|行不行|明白吗|懂不懂)")
+_WEAK_SUDDEN_RESULT_RE = re.compile(r"^(?:一下子就|一下就|瞬间就|直接就|立马就)")
+_WEAK_VAGUE_THINGS_RE = re.compile(
+    r"^(?:这是|这就是|这个就是|它就是)(?:你|咱们|我们|大家)?[\u4e00-\u9fff]{0,16}(?:穿的|用的|买的|戴的)?(?:东西|玩意儿?)"
+)
+_WEAK_META_OPENING_RE = re.compile(r"^(?:我先说一遍|先说一遍|我跟你们说|我给大家讲|先给大家看一下)")
 
 OVERLONG_PRECHECK_SECONDS = 9.0
 OVERLONG_SOFT_CLAUSE_COUNT = 5
 OVERLONG_SOFT_SECONDS = 8.5
 OVERLONG_HARD_CAP_SECONDS = 9.5
+ISOLATED_TINY_CLIP_SECONDS = 1.45
 ISOLATED_SHORT_CLIP_SECONDS = 1.8
-ISOLATED_SHORT_MIN_COUNT = 4
+ISOLATED_SHORT_MIN_COUNT = 2
 
 
 def find_bad_opening_connector(text: str) -> str | None:
@@ -744,6 +770,81 @@ def is_manual_spec_opening(text: str) -> str | None:
     if _MANUAL_SPEC_OPENING_RE.search(cleaned):
         return f"说明书式伪Hook「{cleaned[:20]}」"
     return None
+
+
+def is_weak_or_dangling_opening(text: str, duration: float | None = None) -> str | None:
+    """检查开头是否属于缺主语悬空短问句、平淡泛指句（「这是你…穿的东西」）或直播元话术弱开头。"""
+    cleaned = re.sub(r"[\s，,。！？!?、：:；;\"'“”‘’]+", "", to_simplified(str(text or "")).strip())
+    if not cleaned:
+        return None
+    if _WEAK_META_OPENING_RE.match(cleaned):
+        return f"直播元话术弱开头「{cleaned[:20]}」"
+    if _WEAK_SUDDEN_RESULT_RE.match(cleaned):
+        return f"缺主语悬空短句开头「{cleaned[:20]}」"
+    if duration is not None and float(duration) < 2.3 and _WEAK_OPENING_TAG_Q_RE.search(cleaned):
+        return f"过短悬空反问弱开头({float(duration):.1f}s)「{cleaned[:20]}」"
+    if _WEAK_VAGUE_THINGS_RE.search(cleaned) and not _HOOK_PUNCH_RE.search(cleaned):
+        return f"平淡泛指弱开头「{cleaned[:20]}」"
+    return None
+
+
+def repair_swiss_cheese_pool(selected_ids: list[int],
+                             usable_clauses: list[dict[str, Any]],
+                             *,
+                             max_gap: float = 2.5,
+                             max_bridge_duration: float = 8.0) -> tuple[list[int], list[int]]:
+    """瑞士奶酪桥接修复：Wash 1 中若 id=a 与 id=b 均入选且 b-a==2 且源间隔 <= 2.5s，中间那 1 句合规且非垃圾则自动补入。"""
+    if len(selected_ids) < 2 or not usable_clauses:
+        return list(selected_ids), []
+
+    usable_by_id = {int(c["id"]): c for c in usable_clauses}
+    order_rank = {
+        int(c["id"]): idx
+        for idx, c in enumerate(
+            sorted(usable_clauses, key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])))
+        )
+    }
+    ordered_sel = sorted(
+        {int(cid) for cid in selected_ids if int(cid) in usable_by_id},
+        key=lambda cid: order_rank[cid],
+    )
+    selected_set = set(ordered_sel)
+    bridged: list[int] = []
+
+    for idx in range(len(ordered_sel) - 1):
+        a = ordered_sel[idx]
+        b = ordered_sel[idx + 1]
+        if b - a != 2:
+            continue
+        mid_id = a + 1
+        if mid_id in selected_set or mid_id not in usable_by_id:
+            continue
+        ca = usable_by_id[a]
+        cm = usable_by_id[mid_id]
+        cb = usable_by_id[b]
+        gap1 = float(cm["start"]) - float(ca["end"])
+        gap2 = float(cb["start"]) - float(cm["end"])
+        if not (-1e-6 <= gap1 <= max_gap + 1e-9 and -1e-6 <= gap2 <= max_gap + 1e-9):
+            continue
+        if _duration(cm) > max_bridge_duration + 1e-6:
+            continue
+        mid_txt = str(cm.get("text") or "").strip()
+        if not mid_txt or check_pro_cut_compliance(mid_txt) is not None:
+            continue
+        if (is_bloated_or_live_filler(mid_txt) is not None
+                or _LIVE_ORDER_PUSH_RE.search(mid_txt)
+                or _MEANINGLESS_FILLER_ONLY_RE.match(mid_txt)
+                or _STUMBLE_SELF_CORRECT_RE.search(mid_txt)
+                or _QA_CHATTER_RE.search(mid_txt)
+                or _CARE_INSTRUCTION_RE.search(mid_txt)):
+            continue
+        selected_set.add(mid_id)
+        bridged.append(mid_id)
+
+    if not bridged:
+        return ordered_sel, []
+    merged = sorted(selected_set, key=lambda cid: order_rank[cid])
+    return merged, bridged
 
 
 def _to_pinyin_key(text: str) -> str:
@@ -896,15 +997,10 @@ def opening_mentions_category(ordered_ids: list[int],
 def restore_local_chronology(sections: list[dict[str, Any]],
                              all_clauses: list[dict[str, Any]],
                              *,
-                             max_time_span: float = 25.0,
+                             max_time_span: float = 12.0,
                              max_index_gap: int = 2
                              ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
-    """确定性局部顺排：修正同一讲解块（源时间差 <= 25s、间距 <= max_index_gap）被 AI 倒序乱拆的片段。
-
-    - 不破坏跨大段的方案 B 带货主线重排（源时间相距 > 25s 保持 AI 编排顺序）；
-    - 先做 section 内局部顺排（含 hook，修复如 [553, 552] -> [552, 553]），再做正文跨相邻 section 局部顺排
-      （修复如 [404, 405] -> [25] -> [403] -> [403, 404, 405] -> [25]）。
-    """
+    """确定性局部顺排：仅修复同一 section 内部源时间差 <= 12s 的局部倒序，绝不跨 section 拽乱主题结构。"""
     if not sections or not all_clauses:
         return copy.deepcopy(sections), [cid for s in sections for cid in s["ids"]], []
 
@@ -915,7 +1011,7 @@ def restore_local_chronology(sections: list[dict[str, Any]],
     def _start(cid: int) -> float:
         return float(by_id[cid]["start"])
 
-    # 1) Section 内部局部顺排（支持 hook 与各卖点 section）
+    # 仅做 Section 内部局部顺排（含 hook 与各卖点 section），彻底禁止跨 section 拉句破坏结构
     for sec in working:
         ids = [int(cid) for cid in sec["ids"] if int(cid) in by_id]
         for _ in range(len(ids)):
@@ -945,68 +1041,6 @@ def restore_local_chronology(sections: list[dict[str, Any]],
             if not moved:
                 break
         sec["ids"] = ids
-
-    # 2) 正文跨相邻 section 局部顺排（不跨入 hook section[0]，保持 Hook 独立性）
-    if len(working) > 1:
-        # 将正文 section 拆为按源时间连续递增的局部块，便于跨 1-2 个间隔块把倒序句拉回前位
-        blocks: list[dict[str, Any]] = []
-        for sec_idx in range(1, len(working)):
-            sec = working[sec_idx]
-            for cid in sec["ids"]:
-                if (blocks
-                        and blocks[-1]["sec_idx"] == sec_idx
-                        and -1e-6 <= (_start(cid) - float(by_id[blocks[-1]["ids"][-1]]["end"])) <= 3.0):
-                    blocks[-1]["ids"].append(cid)
-                else:
-                    blocks.append({"sec_idx": sec_idx, "ids": [cid]})
-
-        for _ in range(len(blocks)):
-            moved = False
-            for j in range(1, len(blocks)):
-                bj = blocks[j]
-                sj = _start(bj["ids"][0])
-                target_i: int | None = None
-                low_i = max(0, j - (max_index_gap + 1))
-                for i in range(low_i, j):
-                    bi = blocks[i]
-                    si = _start(bi["ids"][0])
-                    if 0.0 < (si - sj) <= max_time_span + 1e-6:
-                        target_i = i
-                        break
-                if target_i is not None:
-                    bi = blocks[target_i]
-                    bj_moved = blocks.pop(j)
-                    bj_moved["sec_idx"] = bi["sec_idx"]
-                    blocks.insert(target_i, bj_moved)
-                    fixes.append({
-                        "scope": "cross_section",
-                        "moved_ids": list(bj_moved["ids"]),
-                        "before_id": bi["ids"][0],
-                    })
-                    moved = True
-                    break
-            if not moved:
-                break
-
-        # 按重排后的 blocks 重建正文 sections（保留各 section 原始 role/topic，清空变空的 section）
-        rebuilt_body: list[dict[str, Any]] = []
-        for blk in blocks:
-            meta = working[blk["sec_idx"]]
-            if (rebuilt_body
-                    and rebuilt_body[-1]["_orig_idx"] == blk["sec_idx"]):
-                rebuilt_body[-1]["ids"].extend(blk["ids"])
-            else:
-                rebuilt_body.append({
-                    "_orig_idx": blk["sec_idx"],
-                    "role": meta["role"],
-                    "topic": meta.get("topic") or meta["role"],
-                    "ids": list(blk["ids"]),
-                })
-        working = [working[0]] + [
-            {"role": s["role"], "topic": s["topic"], "ids": s["ids"]}
-            for s in rebuilt_body
-            if s["ids"]
-        ]
 
     ordered = [cid for sec in working for cid in sec["ids"]]
     return working, ordered, fixes
@@ -1319,23 +1353,197 @@ def detect_cross_segment_repetitions(merged_clips: list[dict[str, Any]],
 
 def detect_isolated_short_fragments(merged_clips: list[dict[str, Any]],
                                     *,
+                                    tiny_seconds: float = ISOLATED_TINY_CLIP_SECONDS,
                                     max_seconds: float = ISOLATED_SHORT_CLIP_SECONDS,
                                     min_count: int = ISOLATED_SHORT_MIN_COUNT) -> list[dict[str, Any]]:
-    """检测全片中孤立的 < 1.8s 极短合并播放段（数量 >= min_count 时返回明细，避免东一句西一句）。"""
+    """检测孤立极短碎段：任意 <= 1.45s 独立碎段或全片 >= 2 个 < 1.8s 碎段即返回明细（列为 P0）。"""
     short_clips: list[dict[str, Any]] = []
+    has_tiny = False
     for idx, clip in enumerate(merged_clips, start=1):
         members = [int(m) for m in (clip.get("members") or [clip["id"]])]
         dur = round(_duration(clip), 2)
         if len(members) == 1 and dur < max_seconds - 1e-6:
+            if dur <= tiny_seconds + 1e-6:
+                has_tiny = True
             short_clips.append({
                 "clip_index": idx,
                 "clip_id": int(clip["id"]),
                 "duration": dur,
+                "tiny": dur <= tiny_seconds + 1e-6,
                 "text": str(clip.get("text") or "").strip(),
             })
-    if len(short_clips) < min_count:
-        return []
-    return short_clips
+    if has_tiny or len(short_clips) >= min_count:
+        return short_clips
+    return []
+
+
+def _is_weak_micro_fragment(text: str) -> bool:
+    """判断 <=1.5s 孤立微碎段是否属于弱口水/悬空/无硬核参数的碎句（可优先桥接或安全清理）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    simplified = to_simplified(raw)
+    if (is_bloated_or_live_filler(simplified) is not None
+            or _LIVE_ORDER_PUSH_RE.search(simplified)
+            or _MEANINGLESS_FILLER_ONLY_RE.match(simplified)
+            or _DANGLING_LEAD_RE.match(simplified)
+            or find_bad_opening_connector(simplified) is not None
+            or _WEAK_OPENING_TAG_Q_RE.search(simplified)
+            or _WEAK_SUDDEN_RESULT_RE.match(simplified)):
+        return True
+    # 含明确量化硬核参数（微米/零下/厘米/穿20年/重纬）则不视作弱口水
+    if _GENERIC_NUM_UNIT_RE.search(simplified) or _HOOK_PUNCH_RE.search(simplified):
+        return False
+    cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", simplified))
+    return len(cjk) <= 10
+
+
+def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
+                                     all_clauses: list[dict[str, Any]],
+                                     *,
+                                     target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
+                                     max_micro_seconds: float = 1.5,
+                                     bridge_max_gap: float = 1.2,
+                                     max_merged_seconds: float = 9.0,
+                                     max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                                     ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
+    """三洗后确定性孤立微碎段清理兜底：对 <=1.5s 弱口水/悬空孤立段优先 1.2s 内自然桥接（<=9.0s），否则在时长安全时剔除。"""
+    if not sections or not all_clauses:
+        return copy.deepcopy(sections), [int(cid) for s in sections for cid in s["ids"]], []
+
+    sorted_all = sorted(
+        all_clauses,
+        key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
+    )
+    by_id = {int(c["id"]): c for c in sorted_all}
+    rank_by_id = {int(c["id"]): idx for idx, c in enumerate(sorted_all)}
+    working = copy.deepcopy(sections)
+    actions: list[dict[str, Any]] = []
+
+    ordered = [int(cid) for s in working for cid in s["ids"] if int(cid) in by_id]
+    if len(ordered) <= 1:
+        return working, ordered, []
+
+    merged_clips = merge_contiguous_clauses(ordered, sorted_all, max_gap=max_gap)
+    target_min = min(float(target_seconds[0]), float(target_seconds[1]))
+    running_total = sum(_duration(by_id[cid]) for cid in ordered)
+    used_ids = set(ordered)
+
+    def _neighbor_ok(cand: dict[str, Any]) -> bool:
+        cid = int(cand["id"])
+        if cid in used_ids or not _is_s2_usable_and_compliant(cand):
+            return False
+        txt = str(cand.get("text") or "").strip()
+        if not txt:
+            return False
+        if (is_bloated_or_live_filler(txt) is not None
+                or _LIVE_ORDER_PUSH_RE.search(txt)
+                or _MEANINGLESS_FILLER_ONLY_RE.match(txt)
+                or _STUMBLE_SELF_CORRECT_RE.search(txt)
+                or _QA_CHATTER_RE.search(txt)
+                or _CARE_INSTRUCTION_RE.search(txt)):
+            return False
+        return True
+
+    micro_ids: list[int] = []
+    for clip in merged_clips:
+        members = [int(m) for m in (clip.get("members") or [clip["id"]])]
+        if len(members) == 1 and _duration(clip) <= max_micro_seconds + 1e-6:
+            cid = members[0]
+            if _is_weak_micro_fragment(str(clip.get("text") or "")):
+                micro_ids.append(cid)
+
+    if not micro_ids:
+        return working, ordered, []
+
+    hook_sole_id = working[0]["ids"][0] if (working and len(working[0]["ids"]) == 1) else None
+    micro_set = set(micro_ids)
+
+    new_sections: list[dict[str, Any]] = []
+    for sec in working:
+        new_ids: list[int] = []
+        for cid in sec["ids"]:
+            if cid not in micro_set or cid == hook_sole_id or cid not in by_id:
+                new_ids.append(cid)
+                continue
+
+            clause = by_id[cid]
+            dur = _duration(clause)
+            rank = rank_by_id.get(cid)
+            bridged = False
+
+            # 优先尝试与紧邻后句或前句（间隔 <= bridge_max_gap）自然桥接且合并后 <= max_merged_seconds
+            if rank is not None:
+                # 1) 优先向后桥接
+                if rank + 1 < len(sorted_all):
+                    nxt = sorted_all[rank + 1]
+                    gap_after = float(nxt["start"]) - float(clause["end"])
+                    merged_span = float(nxt["end"]) - float(clause["start"])
+                    if (-1e-6 <= gap_after <= bridge_max_gap + 1e-9
+                            and merged_span <= max_merged_seconds + 1e-6
+                            and _neighbor_ok(nxt)):
+                        nxt_id = int(nxt["id"])
+                        new_ids.append(cid)
+                        new_ids.append(nxt_id)
+                        used_ids.add(nxt_id)
+                        running_total += _duration(nxt)
+                        actions.append({
+                            "action": "bridged_micro_fragment",
+                            "id": cid,
+                            "added_id": nxt_id,
+                            "direction": "after",
+                            "merged_seconds": round(merged_span, 2),
+                        })
+                        bridged = True
+                # 2) 次选向前桥接
+                if not bridged and rank - 1 >= 0:
+                    prv = sorted_all[rank - 1]
+                    gap_before = float(clause["start"]) - float(prv["end"])
+                    merged_span = float(clause["end"]) - float(prv["start"])
+                    if (-1e-6 <= gap_before <= bridge_max_gap + 1e-9
+                            and merged_span <= max_merged_seconds + 1e-6
+                            and _neighbor_ok(prv)):
+                        prv_id = int(prv["id"])
+                        new_ids.append(prv_id)
+                        new_ids.append(cid)
+                        used_ids.add(prv_id)
+                        running_total += _duration(prv)
+                        actions.append({
+                            "action": "bridged_micro_fragment",
+                            "id": cid,
+                            "added_id": prv_id,
+                            "direction": "before",
+                            "merged_seconds": round(merged_span, 2),
+                        })
+                        bridged = True
+
+            if bridged:
+                continue
+
+            # 无法自然桥接：在总时长安全时剔除孤立微碎废句（绝不清空整片）
+            remaining_count = len(used_ids) - 1
+            safe_to_drop = remaining_count >= 1 and (
+                (running_total >= target_min and running_total - dur >= target_min - 1.0)
+                or (running_total < target_min and remaining_count >= 2 and dur <= max_micro_seconds + 1e-6)
+            )
+            if safe_to_drop:
+                used_ids.discard(cid)
+                running_total -= dur
+                actions.append({
+                    "action": "dropped_micro_fragment",
+                    "id": cid,
+                    "duration": round(dur, 2),
+                    "text": str(clause.get("text") or "").strip()[:24],
+                })
+            else:
+                new_ids.append(cid)
+
+        if new_ids:
+            new_sections.append({**sec, "ids": new_ids})
+
+    if not new_sections:
+        return working, ordered, []
+    return new_sections, [int(cid) for s in new_sections for cid in s["ids"]], actions
 
 
 def detect_structural_jump_cuts(merged_clips: list[dict[str, Any]],
@@ -1493,8 +1701,15 @@ def check_unresolved_p0_flaws(sections: list[dict[str, Any]],
 
     flaws: list[dict[str, Any]] = []
     first_id = ordered_ids[0]
-    first_text = str(by_id[first_id].get("text") or "").strip()
+    first_clause = by_id[first_id]
+    first_text = str(first_clause.get("text") or "").strip()
+    first_dur = _duration(first_clause)
+    hook_ids_all = [int(cid) for cid in (sections[0]["ids"] if sections else []) if int(cid) in by_id]
+    opening_text = "".join(str(by_id[cid].get("text") or "").strip() for cid in hook_ids_all)
+
     bad_conn = find_bad_opening_connector(first_text)
+    weak_open = is_weak_or_dangling_opening(first_text, duration=first_dur)
+    manual_open = is_manual_spec_opening(opening_text)
     if bad_conn:
         flaws.append({
             "type": "bad_opening_connector",
@@ -1506,6 +1721,18 @@ def check_unresolved_p0_flaws(sections: list[dict[str, Any]],
             "type": "bad_opening",
             "affected_ids": [first_id],
             "reason": f"首句为直播间串场开场白：{first_text[:20]}",
+        })
+    elif weak_open:
+        flaws.append({
+            "type": "bad_opening",
+            "affected_ids": [first_id],
+            "reason": f"首句为悬空/平淡弱开头（{weak_open}）",
+        })
+    elif manual_open:
+        flaws.append({
+            "type": "bad_opening",
+            "affected_ids": hook_ids_all or [first_id],
+            "reason": f"开头为说明书式伪 Hook（{manual_open}）",
         })
 
     merged_clips = merge_contiguous_clauses(ordered_ids, all_clauses, max_gap=max_gap)
@@ -1527,6 +1754,17 @@ def check_unresolved_p0_flaws(sections: list[dict[str, Any]],
             "type": "repetition",
             "affected_ids": list(rep["drop_members"]),
             "reason": rep["reason"],
+        })
+
+    weak_micro_hits = [
+        item for item in detect_isolated_short_fragments(merged_clips)
+        if item["duration"] <= 1.5 + 1e-6 and _is_weak_micro_fragment(item["text"])
+    ]
+    if weak_micro_hits:
+        flaws.append({
+            "type": "fragmented_or_disordered",
+            "affected_ids": [item["clip_id"] for item in weak_micro_hits],
+            "reason": f"残留 {len(weak_micro_hits)} 个 <=1.5s 孤立弱微碎段",
         })
     return flaws
 
@@ -1552,6 +1790,8 @@ def _score_hook_replacement(clause: dict[str, Any]) -> int:
     if find_bad_opening_connector(txt) or is_livestream_transition_opening(txt):
         return -100
     dur = _duration(clause)
+    if is_weak_or_dangling_opening(txt, duration=dur) is not None:
+        return -100
     if dur < 1.5 or dur > MAX_HOOK_SECONDS:
         return -50
     simplified = to_simplified(txt)
@@ -1590,21 +1830,33 @@ def repair_bad_opening_connector(sections: list[dict[str, Any]],
         return working, [int(cid) for s in working for cid in s["ids"]], []
 
     first_id = int(hook_ids[0])
-    first_txt = str(by_id[first_id].get("text") or "").strip()
+    first_clause = by_id[first_id]
+    first_txt = str(first_clause.get("text") or "").strip()
+    first_dur = _duration(first_clause)
+    opening_txt = "".join(str(by_id[cid].get("text") or "").strip() for cid in hook_ids if cid in by_id)
     bad_conn = find_bad_opening_connector(first_txt)
     bad_live = is_livestream_transition_opening(first_txt)
-    if not bad_conn and not bad_live:
+    weak_open = is_weak_or_dangling_opening(first_txt, duration=first_dur)
+    manual_open = is_manual_spec_opening(opening_txt)
+    if not bad_conn and not bad_live and not weak_open and not manual_open:
         return working, [int(cid) for s in working for cid in s["ids"]], []
 
-    reason = f"承接残头「{bad_conn}」" if bad_conn else "直播间串场开场白"
+    reason = (
+        f"承接残头「{bad_conn}」" if bad_conn
+        else ("直播间串场开场白" if bad_live else (weak_open or manual_open or "弱开头"))
+    )
     used_hooks = set(used_hook_ids or [])
 
-    # 策略 1：hook 段内后续子句本身干净，直接剔除残头首句（若非串场且为有效卖点则降级到正文首段）
+    # 策略 1：hook 段内后续子句本身干净，直接剔除残头/弱首句
     clean_pos = next(
         (idx for idx in range(1, len(hook_ids))
          if hook_ids[idx] in by_id
          and not find_bad_opening_connector(str(by_id[hook_ids[idx]].get("text") or ""))
-         and not is_livestream_transition_opening(str(by_id[hook_ids[idx]].get("text") or ""))),
+         and not is_livestream_transition_opening(str(by_id[hook_ids[idx]].get("text") or ""))
+         and is_weak_or_dangling_opening(
+             str(by_id[hook_ids[idx]].get("text") or ""),
+             duration=_duration(by_id[hook_ids[idx]]),
+         ) is None),
         None,
     )
     if clean_pos is not None:
@@ -1715,7 +1967,9 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
         refs = [f"[{cid}|{dur:.1f}s]{snippet}" for _, cid, dur, snippet in scored[:4]]
         return f"；干货池王炸 Hook 候选参考：{' / '.join(refs)}"
 
+    first_hook_dur = _duration(by_id[first_hook_id]) if first_hook_id in by_id else None
     bad_conn = find_bad_opening_connector(first_hook_text)
+    weak_open = is_weak_or_dangling_opening(first_hook_text, duration=first_hook_dur)
     if bad_conn:
         hints.append({
             "severity": "P0",
@@ -1736,16 +1990,26 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 f"必须替换为真王炸 Hook{_top_hook_candidates()}"
             ),
         })
+    elif weak_open:
+        hints.append({
+            "severity": "P0",
+            "type": "bad_opening",
+            "affected_ids": [first_hook_id],
+            "message": (
+                f"首句 [{first_hook_id}] 属于悬空/平淡弱开头（{weak_open}），缺乏品感与停滑张力，"
+                f"必须替换为 3 类真王炸 Hook（强痛点反差 > 情绪画面 > 视觉稀缺实测）{_top_hook_candidates()}"
+            ),
+        })
     else:
         manual_reason = is_manual_spec_opening(opening_text)
         if manual_reason:
             hints.append({
-                "severity": "WARN",
+                "severity": "P0",
                 "type": "bad_opening",
                 "affected_ids": hook_ids,
                 "message": (
                     f"开头「{opening_text[:30]}」属于平铺直叙的材质/版型说明书式伪 Hook（{manual_reason}），"
-                    f"这类句子应放正文卖点区，请替换为 3 类真王炸 Hook（强痛点反差 > 情绪画面 > 视觉稀缺实测）{_top_hook_candidates()}"
+                    f"这类句子应放正文卖点区，必须替换为 3 类真王炸 Hook（强痛点反差 > 情绪画面 > 视觉稀缺实测）{_top_hook_candidates()}"
                 ),
             })
 
@@ -1797,12 +2061,12 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
             for item in isolated_short[:6]
         )
         hints.append({
-            "severity": "WARN",
+            "severity": "P0",
             "type": "fragmented_or_disordered",
             "affected_ids": short_ids,
             "message": (
-                f"全片存在 {len(isolated_short)} 个 <{ISOLATED_SHORT_CLIP_SECONDS:g}s 的孤立极短碎段（{short_desc}），"
-                "容易显得东一句西一句、节奏碎裂，请删掉无实质卖点的孤立碎句或替换为 3–8s 完整连贯金句"
+                f"检测到 {len(isolated_short)} 个孤立极短碎段（命中 <={ISOLATED_TINY_CLIP_SECONDS:g}s 独立碎段或 >=2 个 <{ISOLATED_SHORT_CLIP_SECONDS:g}s 碎段：{short_desc}），"
+                "容易显得东一句西一句、节奏碎裂，必须删掉无实质卖点的孤立碎句或替换为 3.5–8.5s 完整连贯金句"
             ),
         })
     elif stutter_runs:

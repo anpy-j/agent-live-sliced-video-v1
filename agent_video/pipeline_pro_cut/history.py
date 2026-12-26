@@ -136,3 +136,62 @@ def resolve_used_hook_ids(entries: list[dict[str, Any]],
         "used_hook_ids": rotated_exclude,
         "note": "同素材历史开头池已轮换完毕，本轮仅避开上一条开头并自动轮换复用",
     }
+
+
+def resolve_used_clause_ids(entries: list[dict[str, Any]],
+                            pool_clauses: list[dict[str, Any]],
+                            *,
+                            target_min: float = 110.0,
+                            fresh_ratio_threshold: float = 0.65
+                            ) -> tuple[list[int], dict[str, Any]]:
+    """提取同素材历史已完成爆款精剪的正文已用子句集合，供二剪差异化标注 [历史已用] vs [新]。"""
+    if not entries or not pool_clauses:
+        return [], {
+            "used_clause_ids": [],
+            "used_clause_count": 0,
+            "fresh_pool_seconds": round(
+                sum(max(0.0, float(c["end"]) - float(c["start"])) for c in pool_clauses), 2,
+            ),
+            "sufficient_fresh_pool": False,
+        }
+
+    pool_by_id = {int(c["id"]): c for c in pool_clauses}
+    pool_ids = set(pool_by_id.keys())
+    min_fresh_seconds = max(0.0, float(target_min) * float(fresh_ratio_threshold))
+
+    def _fresh_seconds(used_set: set[int]) -> float:
+        return round(
+            sum(
+                max(0.0, float(c["end"]) - float(c["start"]))
+                for cid, c in pool_by_id.items()
+                if cid not in used_set
+            ),
+            2,
+        )
+
+    all_used: set[int] = set()
+    for entry in entries:
+        mids = entry.get("ordered_member_ids") or entry.get("ordered_ids") or []
+        all_used.update(int(x) for x in mids if int(x) in pool_ids)
+
+    fresh_all = _fresh_seconds(all_used)
+    chosen_used = all_used
+    chosen_fresh = fresh_all
+
+    # 若累积多剪已覆盖大半池子，回退为仅对照最近一条成片差异化，避免第 3+ 剪失去 [新] 候选
+    if chosen_fresh < min_fresh_seconds and len(entries) > 1:
+        latest = entries[-1]
+        latest_mids = latest.get("ordered_member_ids") or latest.get("ordered_ids") or []
+        latest_used = {int(x) for x in latest_mids if int(x) in pool_ids}
+        latest_fresh = _fresh_seconds(latest_used)
+        if latest_fresh > chosen_fresh:
+            chosen_used = latest_used
+            chosen_fresh = latest_fresh
+
+    used_sorted = sorted(chosen_used)
+    return used_sorted, {
+        "used_clause_ids": used_sorted,
+        "used_clause_count": len(used_sorted),
+        "fresh_pool_seconds": chosen_fresh,
+        "sufficient_fresh_pool": bool(used_sorted and chosen_fresh >= min_fresh_seconds - 1e-6),
+    }

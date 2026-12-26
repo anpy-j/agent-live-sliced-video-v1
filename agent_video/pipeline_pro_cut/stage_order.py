@@ -29,12 +29,14 @@ from .selection import (
     apply_overlong_slim_response,
     apply_wash3_review,
     build_wash3_precheck_hints,
+    cleanup_isolated_micro_fragments,
     enforce_clip_duration_cap,
     find_bad_opening_connector,
     find_boundary_completions,
     find_overlong_clips,
     is_manual_spec_opening,
     is_redundant_replenish_candidate,
+    is_weak_or_dangling_opening,
     merge_contiguous_clauses,
     repair_bad_opening_connector,
     repair_severe_repetitions,
@@ -102,22 +104,25 @@ def _run_wash2(call_fn: Callable,
                main_product: str,
                core_selling_points: list[str],
                used_hook_ids: list[int],
-               history_exhausted: bool,
-               product_name: str | None,
-               angle: str | None,
-               ai_timeout: int,
-               on_stage: StageCallback | None) -> tuple[dict[str, Any], int]:
-    """执行二洗导演精剪重排；若非耗尽池状态下开头与历史撞车，自动带反馈纠偏 1 次。"""
+               used_clause_ids: list[int] | None = None,
+               history_exhausted: bool = False,
+               product_name: str | None = None,
+               angle: str | None = None,
+               ai_timeout: int = 300,
+               on_stage: StageCallback | None = None) -> tuple[dict[str, Any], int]:
+    """执行二洗导演精剪重排；若非耗尽池状态下开头撞车/弱开头或二剪正文重合度过高，自动带反馈纠偏 1 次。"""
     base_prompt = build_wash2_prompt(
         pool_clauses,
         target_seconds,
         main_product=main_product,
         core_selling_points=core_selling_points,
         used_hook_ids=used_hook_ids,
+        used_clause_ids=used_clause_ids,
         angle=angle,
     )
 
     used_set = set(used_hook_ids)
+    used_clause_set = {int(x) for x in (used_clause_ids or [])}
     calls = 0
     feedback = ""
     last_result: dict[str, Any] | None = None
@@ -136,14 +141,26 @@ def _run_wash2(call_fn: Callable,
         )
         last_result = result
         first_hook_id = result["hook_ids"][0] if result["hook_ids"] else None
-        first_hook_text = str(pool_by_id[first_hook_id].get("text") or "") if first_hook_id in pool_by_id else ""
+        first_hook_clause = pool_by_id.get(first_hook_id) if first_hook_id is not None else None
+        first_hook_text = str(first_hook_clause.get("text") or "") if first_hook_clause else ""
+        first_hook_dur = (
+            max(0.0, float(first_hook_clause["end"]) - float(first_hook_clause["start"]))
+            if first_hook_clause else None
+        )
 
         hook_collision = bool(used_set and not history_exhausted and first_hook_id in used_set)
         bad_live_hook = is_livestream_transition_opening(first_hook_text)
         bad_connector = find_bad_opening_connector(first_hook_text)
+        weak_hook = is_weak_or_dangling_opening(first_hook_text, duration=first_hook_dur)
         hook_text_all = "".join(str(pool_by_id[cid].get("text") or "").strip() for cid in result["hook_ids"] if cid in pool_by_id)
         manual_spec_hook = is_manual_spec_opening(hook_text_all)
-        if not hook_collision and not bad_live_hook and not bad_connector and not manual_spec_hook:
+        body_ids = [cid for cid in result["ordered_ids"] if cid not in set(result["hook_ids"])]
+        body_overlap_ratio = (
+            len(set(body_ids) & used_clause_set) / max(1, len(body_ids))
+            if (used_clause_set and body_ids) else 0.0
+        )
+        high_body_overlap = bool(used_clause_set and len(body_ids) >= 4 and body_overlap_ratio > 0.60)
+        if not hook_collision and not bad_live_hook and not bad_connector and not weak_hook and not manual_spec_hook and not high_body_overlap:
             return result, calls
         if attempt + 1 < max_attempts:
             reasons: list[str] = []
@@ -153,14 +170,20 @@ def _run_wash2(call_fn: Callable,
                 reasons.append(f"开头「{first_hook_text[:20]}」属于直播间串场开场白，抖音路人听不懂")
             if bad_connector:
                 reasons.append(f"开头首句「{first_hook_text[:20]}」以残缺承接词「{bad_connector}」开头（硬禁）")
+            if weak_hook:
+                reasons.append(f"开头属于悬空/平淡弱开头（{weak_hook}）")
             if manual_spec_hook:
                 reasons.append(f"开头属于平铺直叙的材质/版型说明书式伪 Hook（{manual_spec_hook}），应放正文而非开头")
+            if high_body_overlap:
+                reasons.append(
+                    f"与同素材上一剪正文重合率过高（{body_overlap_ratio:.0%} > 50%），请优先改选标注为 [新] 的卖点块并将重合率压到 50% 以下"
+                )
             reason_msg = "；".join(reasons)
-            emit(on_stage, "order", "start", f"二洗开头触发自动纠偏：{reason_msg}")
+            emit(on_stage, "order", "start", f"二洗触发自动纠偏：{reason_msg}")
             feedback = (
-                f"\n【开头纠正】{reason_msg}。"
-                "请从干货池另选 1–2 句 100% 合规、无承接残头、非说明书陈述的真王炸开头"
-                "（强痛点/反差击穿 > 情绪/场景画面冲击 > 震撼视觉/稀缺/硬核实测；无需强凑字面品类词）。"
+                f"\n【二洗纠正】{reason_msg}。"
+                "请从自然语段块另选 1–2 句 100% 合规、无承接残头、非说明书/弱反问的真王炸开头"
+                "（强痛点/反差击穿 > 情绪/场景画面冲击 > 震撼视觉/稀缺/硬核实测），并优先用 [新] 卖点块拉开差异化。"
             )
 
     assert last_result is not None
@@ -211,9 +234,13 @@ def run_s4_order(clauses: list[dict[str, Any]],
         str(x).strip() for x in (resolved_wash1.get("core_selling_points") or []) if str(x).strip()
     ]
 
-    # 同素材多剪防撞车历史（不再首轮硬锁「身材痛点」，按品类选最炸钩子）
+    # 同素材多剪防撞车历史（含开头防撞车 + 正文已用子句差异化标注）
     entries = history.load_edit_history(shared_dir)
     used_hook_ids, history_info = history.resolve_used_hook_ids(entries, pool_clauses)
+    used_clause_ids, clause_history_info = history.resolve_used_clause_ids(
+        entries, pool_clauses, target_min=min(float(target_seconds[0]), float(target_seconds[1])),
+    )
+    active_used_clause_ids = used_clause_ids if clause_history_info.get("sufficient_fresh_pool") else []
     explicit_angle = str(angle).strip() if (angle and str(angle).strip()) else ""
     recorded_angle = explicit_angle or "自动选优"
 
@@ -232,6 +259,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         main_product=wash1_product,
         core_selling_points=core_selling_points,
         used_hook_ids=used_hook_ids,
+        used_clause_ids=active_used_clause_ids,
         history_exhausted=bool(history_info.get("exhausted")),
         product_name=product_name,
         angle=explicit_angle or None,
@@ -356,6 +384,11 @@ def run_s4_order(clauses: list[dict[str, Any]],
     )
     if rep_guard_actions:
         wash3_report.setdefault("p0_guard_actions", []).extend(rep_guard_actions)
+    final_sections, final_ordered_ids, micro_fragment_repairs = cleanup_isolated_micro_fragments(
+        final_sections, clauses, target_seconds=target_seconds, max_gap=contiguous_merge_gap,
+    )
+    if micro_fragment_repairs:
+        wash3_report.setdefault("p0_guard_actions", []).extend(micro_fragment_repairs)
     all_by_id = {int(c["id"]): c for c in clauses}
 
     # 超长段二次聚焦瘦身（仅当三洗后仍残留 >9.5s 超长段时触发，最多 1 次聚焦 LLM 瘦身 + 确定性硬上限兜底）
@@ -512,12 +545,14 @@ def run_s4_order(clauses: list[dict[str, Any]],
         "hard_cap_actions": hard_cap_actions,
         "chronology_fixes": w2_chrono_fixes + final_chrono_fixes,
         "truncated_tail_repairs": tail_repairs,
+        "micro_fragment_repairs": micro_fragment_repairs,
         "order_compliance_blocked": order_compliance_blocked,
         "filler_cleanup": cleanup,
         "edit_history": {
             "entry": history_entry,
             "previous_count": len(entries),
             **history_info,
+            **clause_history_info,
         },
         "final_clips": final_clips,
         **({"breath_detection": breath_report} if breath_report is not None else {}),

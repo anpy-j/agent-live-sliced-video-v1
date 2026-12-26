@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、一洗全文粗捞（pro-cut-wash1-v7 共享缓存）。"""
+"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、一洗全文粗捞（pro-cut-wash1-v8 共享缓存）。"""
 from __future__ import annotations
 
 import copy
@@ -20,13 +20,14 @@ from ..s1_cache import direct_input_key, seal_direct_snapshot
 from . import cache
 from .compliance import filter_compliant_clauses
 from .config import StageCallback, ai_config_snapshot, dump_json, emit
-from .selection import WASH1_REJECT_REASON
+from .selection import WASH1_REJECT_REASON, repair_swiss_cheese_pool
 from .prompts import (
     WASH1_CHUNK_MAX_CHARS,
     WASH1_CHUNK_OVERLAP_CLAUSES,
     WASH1_SCHEMA,
     WASH1_SINGLE_PASS_MAX_CHARS,
     build_wash1_prompt,
+    build_wash1_refill_prompt,
     format_clauses_compact,
     resolve_wash1_pool_target,
     split_clauses_into_chunks,
@@ -234,7 +235,7 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
                  timeline_extra: dict[str, Any] | None = None,
                  on_stage: StageCallback | None = None
                  ) -> tuple[list[dict[str, Any]], dict[str, Any], int, dict[str, Any]]:
-    """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v7）。"""
+    """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v8）。"""
     s2_usable = sorted(
         [c for c in clauses if c.get("usable")],
         key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),
@@ -358,6 +359,69 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
             sum(max(0.0, float(usable_by_id[cid]["end"]) - float(usable_by_id[cid]["start"])) for cid in merged_ids),
             3,
         )
+
+        # 低召回自动补捞：若首轮池子过窄且 S2 仍有充足未选素材，自动触发 1 次补捞 LLM（异常优雅降级）
+        s2_total_dur = round(
+            sum(max(0.0, float(c["end"]) - float(c["start"])) for c in usable), 3,
+        )
+        target_max = max(float(target_seconds[0]), float(target_seconds[1]))
+        refill_threshold = min(target_max * 1.65, s2_total_dur * 0.55)
+        refill_triggered = False
+        refill_added_ids: list[int] = []
+        if pool_seconds < refill_threshold - 1e-6 and s2_total_dur > pool_seconds * 1.35 + 1e-6:
+            remaining_s2 = [c for c in usable if int(c["id"]) not in seen_ids]
+            if remaining_s2:
+                refill_triggered = True
+                refill_chunks = split_clauses_into_chunks(
+                    remaining_s2,
+                    single_pass_max_chars=single_pass_max_chars,
+                    chunk_max_chars=chunk_max_chars,
+                    overlap_clauses=0,
+                )
+                refill_candidates = refill_chunks[0] if refill_chunks else remaining_s2
+                needed_sec = max(40.0, refill_threshold - pool_seconds)
+                emit(
+                    on_stage, "judge", "start",
+                    f"一洗首轮召回偏低（{pool_seconds:.1f}s / S2 {s2_total_dur:.1f}s），触发低召回自动补捞（{len(refill_candidates)} 句未选池）",
+                )
+                refill_prompt = build_wash1_refill_prompt(
+                    refill_candidates,
+                    main_product=final_product,
+                    core_selling_points=merged_points[:5],
+                    current_pool_seconds=pool_seconds,
+                    needed_seconds=needed_sec,
+                )
+                try:
+                    with response_check(
+                        lambda data: validate_wash1_response(data, refill_candidates, product_name=final_product)
+                    ):
+                        raw_refill = call_fn(model, refill_prompt, WASH1_SCHEMA, ai_timeout)
+                    ai_calls += 1
+                    refill_res = validate_wash1_response(
+                        raw_refill, refill_candidates, product_name=final_product,
+                    )
+                    for cid in refill_res.get("selected_ids") or []:
+                        if cid in usable_by_id and cid not in seen_ids:
+                            seen_ids.add(cid)
+                            merged_ids.append(cid)
+                            refill_added_ids.append(cid)
+                    for pt in refill_res.get("core_selling_points") or []:
+                        if pt and pt not in seen_points:
+                            seen_points.add(pt)
+                            merged_points.append(pt)
+                    dropped_invalid.extend(refill_res.get("dropped_invalid_ids") or [])
+                    if refill_res.get("summary"):
+                        summaries.append(f"补捞：{refill_res['summary']}")
+                    merged_ids.sort(key=lambda cid: order_rank[cid])
+                except Exception as exc:
+                    emit(on_stage, "judge", "start", f"一洗低召回补捞异常，已优雅降级保留首轮结果：{exc}")
+
+        # 瑞士奶酪桥接修复：自动补齐 b-a==2 且源间隔 <=2.5s 的中间干净子句，避免 Wash 2 拿到断层残句
+        merged_ids, swiss_bridged_ids = repair_swiss_cheese_pool(merged_ids, usable, max_gap=2.5)
+        pool_seconds = round(
+            sum(max(0.0, float(usable_by_id[cid]["end"]) - float(usable_by_id[cid]["start"])) for cid in merged_ids),
+            3,
+        )
         wash1_result = {
             "main_product": final_product,
             "core_selling_points": merged_points[:5] or ["核心面料与版型卖点"],
@@ -366,6 +430,9 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
             "pool_seconds": pool_seconds,
             "chunk_count": len(chunks),
             "dropped_invalid_ids": dropped_invalid,
+            "refill_triggered": refill_triggered,
+            "refill_added_ids": refill_added_ids,
+            "swiss_bridged_ids": swiss_bridged_ids,
         }
         saved_path = cache.save_wash1_cache(
             shared_dir,
@@ -406,6 +473,9 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
         "chunk_count": int(wash1_result.get("chunk_count") or 1),
         "summary": wash1_result.get("summary") or "",
         "dropped_invalid_ids": list(wash1_result.get("dropped_invalid_ids") or []),
+        "refill_triggered": bool(wash1_result.get("refill_triggered", False)),
+        "refill_added_ids": list(wash1_result.get("refill_added_ids") or []),
+        "swiss_bridged_ids": list(wash1_result.get("swiss_bridged_ids") or []),
     }
 
     timeline = {

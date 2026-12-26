@@ -270,7 +270,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v7")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v8")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -322,14 +322,14 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v7")
-            fp_v6 = pro_cut_cache.wash1_cache_key(
-                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v6",
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v8")
+            fp_v7 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v7",
             )
             fp_custom_pool = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", target_pool_seconds=(288, 396),
             )
-            self.assertNotEqual(fp_v6, fp_new)
+            self.assertNotEqual(fp_v7, fp_new)
             self.assertNotEqual(fp_custom_pool, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
@@ -700,15 +700,17 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertIn("马甲", pro_cut_selection.extract_category_keywords("聚宝盆如意宋锦马甲"))
 
         clauses = [
-            # Intra-section reversal in hook: 553 (1122.2s) placed before 552 (1119.8s)
+            # Intra-section reversal in hook (<= 12s): 553 (1122.2s) placed before 552 (1119.8s) -> fixed!
             {"id": 552, "start": 1119.8, "end": 1122.2, "text": "整个侧腰位是做的一个钉珠刺绣的"},
             {"id": 553, "start": 1122.2, "end": 1124.0, "text": "大身做到的是50精纺羊毛半身裙"},
-            # Cross-section local reversal: [404, 405] -> [25] -> [403] (403 is 3.7s before 404!)
+            # Intra-section > 12s gap: must NOT reorder
+            {"id": 600, "start": 1200.0, "end": 1203.0, "text": "高腰A字版型拉长比例"},
+            {"id": 610, "start": 1220.0, "end": 1223.0, "text": "垂坠感非常强不显胯"},
+            # Cross-section clauses within 12s: MUST NEVER be pulled across sections!
             {"id": 25, "start": 71.5, "end": 74.1, "text": "而且这个细节我们做的是小葫芦"},
             {"id": 403, "start": 955.9, "end": 959.6, "text": "你们看侧腰位这里有两个小葫芦"},
             {"id": 404, "start": 959.6, "end": 962.0, "text": "寓意着葫芦整个大身面料聚宝盆"},
             {"id": 405, "start": 962.0, "end": 964.9, "text": "然后小钱币还有如意对不对"},
-            # Distant Plan-B segment (> 25s away) must stay where placed
             {"id": 10, "start": 10.0, "end": 14.0, "text": "重锦四重纬高支高密织造"},
         ]
         sections = [
@@ -716,12 +718,14 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             {"role": "selling_point", "topic": "聚宝盆", "ids": [404, 405]},
             {"role": "selling_point", "topic": "小葫芦", "ids": [25]},
             {"role": "selling_point", "topic": "侧腰葫芦", "ids": [403]},
-            {"role": "proof", "topic": "工艺", "ids": [10]},
+            {"role": "proof", "topic": "版型工艺", "ids": [610, 600, 10]},
         ]
         fixed_secs, fixed_ids, fixes = pro_cut_selection.restore_local_chronology(sections, clauses)
         self.assertEqual(fixed_secs[0]["ids"], [552, 553])
-        self.assertEqual(fixed_ids, [552, 553, 403, 404, 405, 25, 10])
-        self.assertGreaterEqual(len(fixes), 2)
+        # Cross-section [403] stays in its own section (NOT pulled before [404, 405]); >12s [610, 600] untouched!
+        self.assertEqual(fixed_ids, [552, 553, 404, 405, 25, 403, 610, 600, 10])
+        self.assertEqual(len(fixes), 1)
+        self.assertEqual(fixes[0]["scope"], "intra_section")
 
     def test_wash3_precheck_hints_catch_missing_category_care_stumble_fragmentation_and_redundancy(self):
         clauses = [
@@ -1221,6 +1225,268 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertEqual(g_rep["status"], "p0_guarded")
         self.assertIn("repetition", g_rep["p0_guard_reasons"])
         self.assertEqual(g_ids, [1, 2, 3])  # Dropped severe dup [4], kept [1, 2, 3]!
+
+    def test_r2_wash1_low_recall_refill_and_swiss_cheese_bridge(self):
+        # 1) Swiss-cheese bridge: bridges clean mid clause (id=1) when 0 & 2 selected (gap <=2.5s),
+        #    skips live-staging mid clause (id=4) and far-gap mid clause (id=7)
+        usable = [
+            {"id": 0, "start": 0.0, "end": 3.0, "text": "穿宋锦就怕老但这一件完全不老气", "usable": True},
+            {"id": 1, "start": 3.5, "end": 6.5, "text": "因为整件做了法式蕾丝拼接混搭特别减龄", "usable": True},
+            {"id": 2, "start": 7.0, "end": 10.0, "text": "宽松挺括的版型穿上身特别显气质", "usable": True},
+            {"id": 3, "start": 20.0, "end": 23.0, "text": "大身是70桑蚕丝织造的光泽非常细腻", "usable": True},
+            {"id": 4, "start": 23.5, "end": 25.5, "text": "仿皮草的料子再给你穿一下反面", "usable": True},  # live staging -> DO NOT bridge
+            {"id": 5, "start": 26.0, "end": 29.0, "text": "穿上去轻盈又垂坠完全不压个子", "usable": True},
+            {"id": 6, "start": 40.0, "end": 43.0, "text": "过年走亲戚一定要穿体面贵气的衣服", "usable": True},
+            {"id": 7, "start": 47.0, "end": 50.0, "text": "老祖宗留下的祥瑞纹样寓意非常好", "usable": True},  # gap 4.0s > 2.5s -> DO NOT bridge
+            {"id": 8, "start": 50.5, "end": 53.5, "text": "日常搭阔腿裤也丝毫不突兀", "usable": True},
+        ]
+        merged_ids, bridged = pro_cut_selection.repair_swiss_cheese_pool([0, 2, 3, 5, 6, 8], usable, max_gap=2.5)
+        self.assertEqual(bridged, [1])
+        self.assertEqual(merged_ids, [0, 1, 2, 3, 5, 6, 8])
+
+        # 2) Low-recall auto-refill triggers 1 refill LLM call when Round 1 recalls too little, and bridges cleanly
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ws = root / "edits" / "job_refill"
+            ws.mkdir(parents=True)
+            # 40 clauses * 4.0s = 160s S2 total; Round 1 picks only 10 clauses (40s < min(214.5, 88.0))
+            clauses = [
+                {
+                    "id": i,
+                    "start": i * 5.0,
+                    "end": i * 5.0 + 4.0,
+                    "text": f"这件桑蚕丝宋锦外套第{i}个工艺与文化寓意卖点非常高级",
+                    "usable": True,
+                }
+                for i in range(40)
+            ]
+            call_prompts: list[str] = []
+
+            def fake_refill_ai(model, prompt, schema, timeout):
+                call_prompts.append(prompt)
+                if len(call_prompts) == 1:
+                    # Round 1 overly strict (40s) + Swiss-cheese hole at id=1 (0 & 2 chosen)
+                    return {
+                        "main_product": "国风桑蚕丝宋锦外套",
+                        "core_selling_points": ["70桑蚕丝", "不显老混搭"],
+                        "selected_ids": [0, 2, 4, 6, 8, 10, 12, 14, 16, 18],
+                        "summary": "首轮偏严",
+                    }
+                # Refill prompt must only contain unselected clauses and label 低召回补捞
+                self.assertIn("低召回补捞", prompt)
+                self.assertNotIn("[0|4.0s]", prompt)
+                return {
+                    "main_product": "国风桑蚕丝宋锦外套",
+                    "core_selling_points": ["节日贵气寓意"],
+                    "selected_ids": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+                    "summary": "补捞情绪与面料金句",
+                }
+
+            judged, meta, calls, _ = pro_cut_prepare.run_s3_wash1(
+                clauses, str(ws), root / "shared", "live.mp4", 200.0, {"revision": "r1", "rules": []},
+                call_fn=fake_refill_ai, model="test-model", target_seconds=(110.0, 130.0),
+            )
+            self.assertEqual(calls, 2)
+            self.assertTrue(meta["refill_triggered"])
+            self.assertEqual(len(meta["refill_added_ids"]), 10)
+            self.assertIn(1, meta["swiss_bridged_ids"])
+            self.assertGreater(meta["pool_seconds"], 80.0)
+
+            # Graceful degradation if refill call throws
+            ws_err = root / "edits" / "job_refill_err"
+            ws_err.mkdir(parents=True)
+            err_calls = 0
+
+            def fake_refill_crash(model, prompt, schema, timeout):
+                nonlocal err_calls
+                err_calls += 1
+                if err_calls == 1:
+                    return {
+                        "main_product": "国风桑蚕丝宋锦外套",
+                        "core_selling_points": ["70桑蚕丝"],
+                        "selected_ids": [0, 5, 10, 15, 20],
+                        "summary": "首轮",
+                    }
+                raise RuntimeError("refill network error")
+
+            judged_e, meta_e, calls_e, _ = pro_cut_prepare.run_s3_wash1(
+                [dict(c) for c in clauses], str(ws_err), root / "shared_err", "live.mp4", 200.0,
+                {"revision": "r1", "rules": []}, call_fn=fake_refill_crash, model="test-model",
+                target_seconds=(110.0, 130.0),
+            )
+            self.assertTrue(meta_e["refill_triggered"])
+            self.assertEqual(meta_e["refill_added_ids"], [])
+            self.assertEqual([c["id"] for c in judged_e], [0, 5, 10, 15, 20])
+
+    def test_r2_wash2_time_blocks_breath_compensation_and_multicut_used_clause_diff(self):
+        # Natural time blocks (gap <=3.5s grouped) + breath compensation (116-134s when pool ample)
+        self.assertEqual(pro_cut_prompts.resolve_selection_target((110.0, 130.0), pool_seconds=180.0), (116.0, 134.0, True))
+        self.assertEqual(pro_cut_prompts.resolve_selection_target((110.0, 130.0), pool_seconds=90.0), (110.0, 130.0, False))
+
+        # Build an ample 180s pool (36 distinct 5.0s clauses) grouped into 6 natural time blocks (1.5s intra-block gap <= 3.5s)
+        topics = [
+            "秘鲁安第斯头层绒毛自带水波纹光感", "高支强捻织法抗皱垂坠不显臃肿", "经典直筒落肩剪裁微胖直接藏胯显瘦",
+            "零下三十度大东北单穿都非常保暖", "全手工双面呢拱针走线穿十年不变形", "法式蕾丝拼接混搭减龄又显高级气质",
+            "桑蚕丝提花纹样阳光下细腻流光", "小个子拉高腰线视觉显腿长不压身高", "立领翻领两穿防风护颈通勤气场足",
+            "亲肤透气德绒内里贴身穿柔软不扎人", "立体分割线收腰廓形自然遮住小肚子", "深红压浅红显白提气色黄皮闭眼冲",
+            "重工钉珠刺绣不刮手不勾丝超耐看", "过年聚会重要场合穿出去体面又贵气", "日常配牛仔裤阔腿裤搭大衣都很出彩",
+            "高密织造穿一整季不起球不粘毛好打理", "宽大下摆灵动飘逸走路带风质感拉满", "精细包边锁扣细节经得起近距离放大",
+        ]
+        clauses = []
+        for b in range(6):
+            base = b * 60.0
+            for j in range(6):
+                cid = b * 6 + j
+                clauses.append({
+                    "id": cid,
+                    "start": base + j * 6.5,
+                    "end": base + j * 6.5 + 5.0,  # gap 1.5s <= 3.5s (same natural block, separate 5s clips)
+                    "text": f"{topics[cid % len(topics)]}第{b + 1}组亮点{j + 1}",
+                    "usable": True,
+                })
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shared = root / "shared"
+            ws1 = root / "edits" / "cut1"
+            ws2 = root / "edits" / "cut2"
+            ws1.mkdir(parents=True)
+            ws2.mkdir(parents=True)
+
+            w2_prompts: list[str] = []
+            w3_prompts: list[str] = []
+
+            def fake_cut1(model, prompt, schema, timeout):
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    w2_prompts.append(prompt)
+                    return {
+                        "main_product": "羊毛大衣",
+                        "hook_reason": "王炸",
+                        "sections": [
+                            {"role": "hook", "topic": "开头", "ids": [0]},
+                            {"role": "selling_point", "topic": "块1", "ids": [1, 2, 6, 7, 8, 9]},
+                        ],
+                        "ordered_ids": [0, 1, 2, 6, 7, 8, 9],
+                    }
+                w3_prompts.append(prompt)
+                return {"approved": True, "verdict_summary": "放行", "issues": [],
+                        "revised_sections": [], "revised_ordered_ids": []}
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                pro_cut_order.run_s4_order(
+                    [dict(c) for c in clauses], str(ws1), shared, str(root / "dummy.mp4"), "dummy.mp4", 400.0,
+                    call_fn=fake_cut1, model="test-model", target_seconds=(110.0, 130.0),
+                    plugins={"filler": False, "breath": False},
+                    wash1_meta={"main_product": "羊毛大衣", "core_selling_points": ["面料", "版型"]},
+                    job_id="cut1",
+                )
+            # Cut 1 sees natural time blocks + breath compensation 116-134s in Wash 2 & Wash 3
+            self.assertIn("【自然语段块 @ 00:00-00:38】", w2_prompts[0])
+            self.assertIn("14–22 个扎实连贯段", w2_prompts[0])
+            self.assertIn("116–134 秒", w2_prompts[0])
+            self.assertIn("116–134s", w3_prompts[0])
+
+            # Cut 2: sees [历史已用] vs [新] tags; attempt 1 copies too many used body IDs (>60%) -> auto-retries to fresh IDs!
+            cut2_w2_calls = 0
+
+            def fake_cut2(model, prompt, schema, timeout):
+                nonlocal cut2_w2_calls
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    cut2_w2_calls += 1
+                    self.assertIn("[历史已用]", prompt)
+                    self.assertIn("[新]", prompt)
+                    self.assertIn("50% 以下", prompt)
+                    if cut2_w2_calls == 1:
+                        # Fresh hook [12], but copies 5/6 used body IDs (83% overlap > 60%) -> triggers auto-retry!
+                        return {
+                            "main_product": "羊毛大衣",
+                            "hook_reason": "新开头但照搬正文",
+                            "sections": [
+                                {"role": "hook", "topic": "新开头", "ids": [12]},
+                                {"role": "selling_point", "topic": "旧正文", "ids": [1, 2, 6, 7, 8, 13]},
+                            ],
+                            "ordered_ids": [12, 1, 2, 6, 7, 8, 13],
+                        }
+                    self.assertIn("正文重合率过高", prompt)
+                    return {
+                        "main_product": "羊毛大衣",
+                        "hook_reason": "新开头+全新卖点块",
+                        "sections": [
+                            {"role": "hook", "topic": "新开头", "ids": [12]},
+                            {"role": "selling_point", "topic": "全新块", "ids": [13, 18, 19, 24, 25, 27]},
+                        ],
+                        "ordered_ids": [12, 13, 18, 19, 24, 25, 27],
+                    }
+                return {"approved": True, "verdict_summary": "放行", "issues": [],
+                        "revised_sections": [], "revised_ordered_ids": []}
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res2 = pro_cut_order.run_s4_order(
+                    [dict(c) for c in clauses], str(ws2), shared, str(root / "dummy.mp4"), "dummy.mp4", 400.0,
+                    call_fn=fake_cut2, model="test-model", target_seconds=(110.0, 130.0),
+                    plugins={"filler": False, "breath": False},
+                    wash1_meta={"main_product": "羊毛大衣", "core_selling_points": ["面料", "版型"]},
+                    job_id="cut2",
+                )
+            self.assertEqual(cut2_w2_calls, 2)
+            self.assertTrue(res2["edit_history"]["sufficient_fresh_pool"])
+            self.assertEqual(res2["ordered_ids"], [12, 13, 18, 19, 24, 25, 27])
+
+    def test_r2_weak_hook_live_staging_and_micro_fragment_cleanup(self):
+        # 1) Weak/dangling openings caught as P0
+        self.assertIsNotNone(pro_cut_selection.is_weak_or_dangling_opening("一下子就不老了是不是啊", duration=1.88))
+        self.assertIsNotNone(pro_cut_selection.is_weak_or_dangling_opening("这是你大冬天最冷最冷的时候穿的东西", duration=3.5))
+        self.assertIsNotNone(pro_cut_selection.is_weak_or_dangling_opening("我先说一遍啊这个版型", duration=2.8))
+        self.assertIsNone(pro_cut_selection.is_weak_or_dangling_opening("红色的想买到一件高级且好看的真的很少但这一件完全可以", duration=3.5))
+
+        # 2) Expanded live staging & meta-talk filler detection
+        for live_txt in (
+            "仿皮草的料子再给你穿一下反面",
+            "给我拿一下那件深色的",
+            "这件衣服我先说一遍啊版型偏大",
+            "看到了吗",
+        ):
+            self.assertIsNotNone(pro_cut_selection.is_bloated_or_live_filler(live_txt), live_txt)
+
+        # 3) Single <=1.45s isolated clip triggers P0 fragmented_or_disordered in precheck hints
+        tiny_clauses = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 30.0, "end": 31.16, "text": "它是仿雕荣看到了吗", "usable": True},
+            {"id": 3, "start": 60.0, "end": 64.0, "text": "全手工双面呢缝制穿十年都不变形", "usable": True},
+        ]
+        tiny_w2 = {
+            "main_product": "双面呢大衣",
+            "sections": [{"role": "hook", "topic": "开头", "ids": [1]},
+                         {"role": "selling_point", "topic": "正文", "ids": [2, 3]}],
+            "ordered_ids": [1, 2, 3],
+            "hook_ids": [1],
+            "total_seconds": 8.66,
+            "hook_seconds": 3.5,
+        }
+        t_hints = pro_cut_selection.build_wash3_precheck_hints(tiny_w2, tiny_clauses, tiny_clauses)
+        self.assertTrue(any(h["type"] == "fragmented_or_disordered" and h["severity"] == "P0" for h in t_hints), t_hints)
+
+        # 4) Deterministic micro-fragment cleanup: bridges <=1.5s weak fragment to <=1.2s clean neighbor; drops unbridgeable micro-filler
+        micro_clauses = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            # id=10 (1.3s weak) has clean neighbor id=11 at gap 0.5s -> bridged!
+            {"id": 10, "start": 20.0, "end": 21.3, "text": "正肩必须正肩", "usable": True},
+            {"id": 11, "start": 21.8, "end": 25.0, "text": "把肩线做得特别利落显瘦不显壮", "usable": False,
+             "reason": pro_cut_selection.WASH1_REJECT_REASON},
+            # id=20 (1.16s weak) has NO close neighbor -> dropped!
+            {"id": 20, "start": 60.0, "end": 61.16, "text": "它是仿雕荣看到了吗", "usable": True},
+            {"id": 30, "start": 90.0, "end": 94.0, "text": "穿一整个冬天不起球不粘毛", "usable": True},
+        ]
+        secs = [
+            {"role": "hook", "topic": "开头", "ids": [1]},
+            {"role": "selling_point", "topic": "肩型与细节", "ids": [10, 20, 30]},
+        ]
+        fixed_secs, fixed_ids, acts = pro_cut_selection.cleanup_isolated_micro_fragments(
+            secs, micro_clauses, target_seconds=(110.0, 130.0),
+        )
+        self.assertEqual(fixed_ids, [1, 10, 11, 30])
+        self.assertNotIn(20, fixed_ids)
+        self.assertEqual([a["action"] for a in acts], ["bridged_micro_fragment", "dropped_micro_fragment"])
 
     def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
         clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]
