@@ -13,6 +13,7 @@ from .. import filler_rules
 from ..ai_fallback import response_check
 from ..pipeline.errors import AIReturnError
 from . import history
+from .cache import WASH1_SCHEMA_VERSION
 from .compliance import filter_compliant_clauses, is_livestream_transition_opening
 from .config import StageCallback, dump_json, emit
 from .prompts import (
@@ -234,11 +235,18 @@ def run_s4_order(clauses: list[dict[str, Any]],
         str(x).strip() for x in (resolved_wash1.get("core_selling_points") or []) if str(x).strip()
     ]
 
-    # 同素材多剪防撞车历史（含开头防撞车 + 正文已用子句差异化标注）
+    # 同素材多剪防撞车历史（按当前 Wash1 schema 隔离：used_hook_ids 取最近最多 5 次，used_clause_ids 仅取最近 1 次）
+    active_schema = str(resolved_wash1.get("schema_version") or WASH1_SCHEMA_VERSION).strip() or WASH1_SCHEMA_VERSION
     entries = history.load_edit_history(shared_dir)
-    used_hook_ids, history_info = history.resolve_used_hook_ids(entries, pool_clauses)
+    scoped_entries = history.filter_entries_by_schema(entries, active_schema)
+    used_hook_ids, history_info = history.resolve_used_hook_ids(
+        entries, pool_clauses, schema_version=active_schema, max_recent=5,
+    )
     used_clause_ids, clause_history_info = history.resolve_used_clause_ids(
-        entries, pool_clauses, target_min=min(float(target_seconds[0]), float(target_seconds[1])),
+        entries,
+        pool_clauses,
+        target_min=min(float(target_seconds[0]), float(target_seconds[1])),
+        schema_version=active_schema,
     )
     active_used_clause_ids = used_clause_ids if clause_history_info.get("sufficient_fresh_pool") else []
     explicit_angle = str(angle).strip() if (angle and str(angle).strip()) else ""
@@ -509,7 +517,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         breath_report["total_seconds"] if breath_report is not None else cleanup["total_seconds"], 3,
     )
 
-    # 原子写入同素材防撞车历史 shared/edit_history.json
+    # 原子写入同素材防撞车历史 shared/edit_history.json（带当前 schema_version）
     history_entry = history.record_edit_history(
         shared_dir,
         job_id=job_id or Path(workdir).name,
@@ -518,6 +526,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         ordered_ids=final_ordered_ids,
         hook_member_ids=hook_ids,
         ordered_member_ids=final_ordered_ids,
+        schema_version=active_schema,
     )
 
     result = {
@@ -550,7 +559,8 @@ def run_s4_order(clauses: list[dict[str, Any]],
         "filler_cleanup": cleanup,
         "edit_history": {
             "entry": history_entry,
-            "previous_count": len(entries),
+            "schema_version": active_schema,
+            "previous_count": len(scoped_entries),
             **history_info,
             **clause_history_info,
         },

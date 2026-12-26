@@ -1488,6 +1488,49 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertNotIn(20, fixed_ids)
         self.assertEqual([a["action"] for a in acts], ["bridged_micro_fragment", "dropped_micro_fragment"])
 
+    def test_r2_history_schema_isolation_latest1_clauses_and_recent5_hooks(self):
+        pool = [
+            {"id": i, "start": i * 10.0, "end": i * 10.0 + 4.0, "text": f"核心卖点{i}", "usable": True}
+            for i in range(40)
+        ]
+        # 1) Legacy (no schema_version) & v7 entries must NEVER pollute v8 first cut!
+        legacy_and_v7 = [
+            {"job_id": "old0", "hook_ids": [0], "ordered_ids": [0, 1, 2, 3, 4]},
+            {"job_id": "v7_1", "schema_version": "pro-cut-wash1-v7", "hook_ids": [5], "ordered_ids": [5, 6, 7, 8, 9]},
+        ]
+        hooks_v8, _ = pro_cut_history.resolve_used_hook_ids(
+            legacy_and_v7, pool, schema_version="pro-cut-wash1-v8", max_recent=5,
+        )
+        clauses_v8, cinfo_v8 = pro_cut_history.resolve_used_clause_ids(
+            legacy_and_v7, pool, target_min=110.0, schema_version="pro-cut-wash1-v8",
+        )
+        self.assertEqual(hooks_v8, [])
+        self.assertEqual(clauses_v8, [])
+        self.assertFalse(cinfo_v8["sufficient_fresh_pool"])
+
+        # 2) With 6 v8 entries: used_hook_ids aggregates ONLY latest 5 hooks; used_clause_ids takes ONLY latest 1 body!
+        v8_entries = legacy_and_v7 + [
+            {
+                "job_id": f"v8_{k}",
+                "schema_version": "pro-cut-wash1-v8",
+                "hook_ids": [10 + k],
+                "ordered_ids": [10 + k, 20 + k, 30 + k],
+            }
+            for k in range(6)  # k=0..5 -> hooks 10..15; latest 5 are 11..15; latest 1 body is [15, 25, 35]
+        ]
+        hooks_recent5, _ = pro_cut_history.resolve_used_hook_ids(
+            v8_entries, pool, schema_version="pro-cut-wash1-v8", max_recent=5,
+        )
+        self.assertEqual(hooks_recent5, [11, 12, 13, 14, 15])
+        self.assertNotIn(10, hooks_recent5)
+        self.assertNotIn(5, hooks_recent5)
+
+        clauses_latest1, cinfo_latest1 = pro_cut_history.resolve_used_clause_ids(
+            v8_entries, pool, target_min=110.0, schema_version="pro-cut-wash1-v8",
+        )
+        self.assertEqual(clauses_latest1, [15, 25, 35])
+        self.assertTrue(cinfo_latest1["sufficient_fresh_pool"])
+
     def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
         clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]
         with patch("agent_video.filler_rules.load_words", return_value=[{"s": 0.2, "e": 2.8}]), \

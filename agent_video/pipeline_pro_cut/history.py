@@ -35,14 +35,26 @@ def load_edit_history(shared_dir: Path) -> list[dict[str, Any]]:
     return []
 
 
+def filter_entries_by_schema(entries: list[dict[str, Any]],
+                             schema_version: str | None) -> list[dict[str, Any]]:
+    """仅保留与当前 Wash1 schema_version 一致的历史记录，避免旧版测试记录污染新版首剪。"""
+    if not entries:
+        return []
+    target = str(schema_version or "").strip()
+    if not target:
+        return list(entries)
+    return [e for e in entries if str(e.get("schema_version") or "").strip() == target]
+
+
 def record_edit_history(shared_dir: Path, *,
                         job_id: str,
                         angle: str,
                         hook_ids: list[int],
                         ordered_ids: list[int],
                         hook_member_ids: list[int] | None = None,
-                        ordered_member_ids: list[int] | None = None) -> dict[str, Any]:
-    """原子追加本次爆款精剪成片编排记录到 shared/edit_history.json。"""
+                        ordered_member_ids: list[int] | None = None,
+                        schema_version: str | None = None) -> dict[str, Any]:
+    """原子追加本次爆款精剪成片编排记录到 shared/edit_history.json（带 schema_version 隔离）。"""
     entry = {
         "job_id": str(job_id),
         "created_at": _utc_now(),
@@ -52,6 +64,8 @@ def record_edit_history(shared_dir: Path, *,
         "ordered_ids": [int(x) for x in ordered_ids],
         "ordered_member_ids": [int(x) for x in (ordered_member_ids if ordered_member_ids is not None else ordered_ids)],
     }
+    if schema_version and str(schema_version).strip():
+        entry["schema_version"] = str(schema_version).strip()
     path = history_path(shared_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _LOCK:
@@ -109,17 +123,23 @@ def used_hook_signatures(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def resolve_used_hook_ids(entries: list[dict[str, Any]],
-                          pool_clauses: list[dict[str, Any]]
+                          pool_clauses: list[dict[str, Any]],
+                          *,
+                          schema_version: str | None = None,
+                          max_recent: int = 5
                           ) -> tuple[list[int], dict[str, Any]]:
-    """提取本素材历史上已用于开头的子句 ID（防撞车）；若池子耗尽则优雅轮换不崩溃。"""
-    if not entries or not pool_clauses:
+    """提取本素材同 schema 最近最多 max_recent 次（默认 5 次）成片的开头 ID 防撞车；池子耗尽时优雅轮换。"""
+    scoped = filter_entries_by_schema(entries, schema_version)
+    if max_recent > 0 and len(scoped) > max_recent:
+        scoped = scoped[-max_recent:]
+    if not scoped or not pool_clauses:
         return [], {"exhausted": False, "used_hook_ids": [], "note": ""}
 
     pool_ids = {int(c["id"]) for c in pool_clauses}
-    sigs = used_hook_signatures(entries)
+    sigs = used_hook_signatures(scoped)
     used_in_pool = sorted(sigs["all_hook_ids"].intersection(pool_ids))
 
-    # 只要池中仍有 >= 2 条未作为开头使用过的子句，硬排除全部历史开头 ID
+    # 只要池中仍有 >= 2 条未作为开头使用过的子句，硬排除全部近期同 schema 历史开头 ID
     if len(pool_ids) - len(used_in_pool) >= 2:
         return used_in_pool, {
             "exhausted": False,
@@ -128,7 +148,7 @@ def resolve_used_hook_ids(entries: list[dict[str, Any]],
         }
 
     # 池子耗尽：仅排除最近一轮的开头首句（若池子 >= 2），避免卡死并记录轮换提示
-    latest = entries[-1]
+    latest = scoped[-1]
     latest_members = [int(x) for x in (latest.get("hook_member_ids") or latest.get("hook_ids") or []) if int(x) in pool_ids]
     rotated_exclude = latest_members[:1] if len(pool_ids) >= 2 else []
     return rotated_exclude, {
@@ -142,10 +162,12 @@ def resolve_used_clause_ids(entries: list[dict[str, Any]],
                             pool_clauses: list[dict[str, Any]],
                             *,
                             target_min: float = 110.0,
-                            fresh_ratio_threshold: float = 0.65
+                            fresh_ratio_threshold: float = 0.65,
+                            schema_version: str | None = None
                             ) -> tuple[list[int], dict[str, Any]]:
-    """提取同素材历史已完成爆款精剪的正文已用子句集合，供二剪差异化标注 [历史已用] vs [新]。"""
-    if not entries or not pool_clauses:
+    """提取同素材同 schema 最近 1 次已完成爆款精剪的正文已用子句集合（不取历史全量并集），供二剪标注 [历史已用] vs [新]。"""
+    scoped = filter_entries_by_schema(entries, schema_version)
+    if not scoped or not pool_clauses:
         return [], {
             "used_clause_ids": [],
             "used_clause_count": 0,
@@ -159,34 +181,18 @@ def resolve_used_clause_ids(entries: list[dict[str, Any]],
     pool_ids = set(pool_by_id.keys())
     min_fresh_seconds = max(0.0, float(target_min) * float(fresh_ratio_threshold))
 
-    def _fresh_seconds(used_set: set[int]) -> float:
-        return round(
-            sum(
-                max(0.0, float(c["end"]) - float(c["start"]))
-                for cid, c in pool_by_id.items()
-                if cid not in used_set
-            ),
-            2,
-        )
-
-    all_used: set[int] = set()
-    for entry in entries:
-        mids = entry.get("ordered_member_ids") or entry.get("ordered_ids") or []
-        all_used.update(int(x) for x in mids if int(x) in pool_ids)
-
-    fresh_all = _fresh_seconds(all_used)
-    chosen_used = all_used
-    chosen_fresh = fresh_all
-
-    # 若累积多剪已覆盖大半池子，回退为仅对照最近一条成片差异化，避免第 3+ 剪失去 [新] 候选
-    if chosen_fresh < min_fresh_seconds and len(entries) > 1:
-        latest = entries[-1]
-        latest_mids = latest.get("ordered_member_ids") or latest.get("ordered_ids") or []
-        latest_used = {int(x) for x in latest_mids if int(x) in pool_ids}
-        latest_fresh = _fresh_seconds(latest_used)
-        if latest_fresh > chosen_fresh:
-            chosen_used = latest_used
-            chosen_fresh = latest_fresh
+    # 仅对照最近 1 次同 schema 成片正文去重合，避免第 3/4 剪被迫捡边角料
+    latest = scoped[-1]
+    latest_mids = latest.get("ordered_member_ids") or latest.get("ordered_ids") or []
+    chosen_used = {int(x) for x in latest_mids if int(x) in pool_ids}
+    chosen_fresh = round(
+        sum(
+            max(0.0, float(c["end"]) - float(c["start"]))
+            for cid, c in pool_by_id.items()
+            if cid not in chosen_used
+        ),
+        2,
+    )
 
     used_sorted = sorted(chosen_used)
     return used_sorted, {
