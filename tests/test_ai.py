@@ -245,6 +245,48 @@ class WorkBuddyCliTest(unittest.TestCase):
         self.assertNotIn("test", cmd)
         self.assertEqual(complete.call_args.kwargs["stdin_text"], "test")
 
+    def test_workbuddy_generate_json_uses_single_turn_no_tools_and_parses_plain_or_fenced_json(self):
+        provider = WorkBuddyCli(Path("/tmp/workbuddy"))
+        schema = {
+            "type": "object",
+            "properties": {"main_product": {"type": "string"}, "selected_ids": {"type": "array"}},
+            "required": ["main_product", "selected_ids"],
+        }
+        plain_envelope = [
+            {"type": "message", "role": "user", "content": '{"main_product":"wrong","selected_ids":[999]}'},
+            {"type": "reasoning", "content": '{"main_product":"thinking","selected_ids":[888]}'},
+            {"type": "message", "role": "assistant", "content": [{"type": "text", "text": '{"main_product":"红色卫衣","selected_ids":[1,2]}'}]},
+            {"type": "result", "subtype": "success", "num_turns": 3,
+             "result": '{"main_product":"红色卫衣","selected_ids":[1,2]}',
+             "usage": {"input_tokens": 2100, "output_tokens": 80}},
+        ]
+        fenced_envelope = [
+            {"type": "message", "role": "user", "content": "prompt"},
+            {"type": "message", "role": "assistant", "content": [{"type": "text", "text": '```json\n{"main_product":"蕾丝衬衫","selected_ids":[3,4]}\n```'}]},
+            {"type": "result", "subtype": "success", "num_turns": 2,
+             "result": '结果如下：\n```json\n{"main_product":"蕾丝衬衫","selected_ids":[3,4]}\n```',
+             "usage": {"input_tokens": 1800, "output_tokens": 65}},
+        ]
+        with patch.object(provider, "_ensure_available"), \
+                patch.object(provider, "validate_model"), \
+                patch.object(provider, "_complete", return_value=(json.dumps(plain_envelope, ensure_ascii=False), "", 1.2)) as complete:
+            res_plain = provider.generate_json(model="deepseek-v4.1-flash", prompt="请分析", schema=schema, cwd=Path("/tmp"))
+        cmd = complete.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--max-turns") + 1], "1")
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        self.assertNotIn("--json-schema", cmd)
+        self.assertNotIn("StructuredOutput", cmd)
+        self.assertEqual(res_plain["data"], {"main_product": "红色卫衣", "selected_ids": [1, 2]})
+        self.assertEqual(res_plain["usage"], {"input_tokens": 2100, "output_tokens": 80})
+        self.assertIn('"selected_ids"', complete.call_args.kwargs["stdin_text"])
+
+        with patch.object(provider, "_ensure_available"), \
+                patch.object(provider, "validate_model"), \
+                patch.object(provider, "_complete", return_value=(json.dumps(fenced_envelope, ensure_ascii=False), "", 0.9)):
+            res_fenced = provider.generate_json(model="deepseek-v4.1-flash", prompt="请分析", schema=schema, cwd=Path("/tmp"))
+        self.assertEqual(res_fenced["data"], {"main_product": "蕾丝衬衫", "selected_ids": [3, 4]})
+        self.assertEqual(res_fenced["usage"], {"input_tokens": 1800, "output_tokens": 65})
+
     def test_all_providers_share_structured_plan_parser(self):
         envelope = {"output_text": '{"main_product":"风衣","picks":[]}'}
         self.assertEqual(AntigravityCli._find_plan(envelope)["main_product"], "风衣")

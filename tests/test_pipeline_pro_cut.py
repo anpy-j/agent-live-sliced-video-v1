@@ -258,7 +258,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v4")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v5")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -310,11 +310,11 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v4")
-            fp_v3 = pro_cut_cache.wash1_cache_key(
-                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v3",
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v5")
+            fp_v4 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v4",
             )
-            self.assertNotEqual(fp_v3, fp_new)
+            self.assertNotEqual(fp_v4, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
                 shared, fp_new, clauses, pro_cut_prompts.validate_wash1_response,
@@ -720,15 +720,17 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         }
         hints = pro_cut_selection.build_wash3_precheck_hints(wash2, clauses, clauses)
         hint_types = {h["type"] for h in hints}
-        self.assertIn("missing_product_in_opening", hint_types)
+        # Literal category lock removed; flat manual spec opening triggers bad_opening instead!
+        self.assertNotIn("missing_product_in_opening", hint_types)
+        self.assertIn("bad_opening", hint_types)
         self.assertIn("fragmented_or_disordered", hint_types)  # 3 consecutive <1.6s clips: 5, 6, 7
         self.assertIn("bloated_or_live_filler", hint_types)    # id=8 assistant direction
         self.assertIn("fluff_or_qa", hint_types)
         self.assertIn("repetition", hint_types)
-        cat_hint = next(h for h in hints if h["type"] == "missing_product_in_opening")
-        self.assertIn("[9|", cat_hint["message"])
+        open_hint = next(h for h in hints if h["type"] == "bad_opening")
+        self.assertIn("[9|", open_hint["message"])
 
-        # Clean opening with category + coherent body -> 0 hints!
+        # Clean opening with punch + coherent body -> 0 hints!
         clean_w2 = {
             "main_product": "羊毛刺绣半身裙",
             "sections": [{"role": "hook", "topic": "开头", "ids": [9]}],
@@ -738,6 +740,177 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             "hook_seconds": 3.5,
         }
         self.assertEqual(pro_cut_selection.build_wash3_precheck_hints(clean_w2, clauses, clauses), [])
+
+    def test_killer_hook_unbound_from_literal_category_and_blocks_connectors_and_manual_specs(self):
+        clauses = [
+            {"id": 1, "start": 0.0, "end": 3.6, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 10.0, "end": 13.5, "text": "这件红衣服我怕你买回去你女儿给你抢着穿", "usable": True},
+            {"id": 3, "start": 20.0, "end": 23.2, "text": "这款似红色位移里面真算天花板了没有太好看的", "usable": True},
+            {"id": 4, "start": 30.0, "end": 32.5, "text": "而且这件衣服它是偏瘦型的里面做了得容的", "usable": True},
+            {"id": 5, "start": 40.0, "end": 42.8, "text": "我卫衣的料子里面做了德荣的腐了一层德荣", "usable": True},
+            {"id": 6, "start": 50.0, "end": 51.4, "text": "裤子是中低腰的", "usable": True},
+        ]
+        # True killer hooks without literal "卫衣" MUST pass with 0 opening hints!
+        for hid in (1, 2, 3):
+            w2 = {
+                "main_product": "红色拼色德绒正肩卫衣",
+                "sections": [{"role": "hook", "topic": "真王炸", "ids": [hid]}],
+                "ordered_ids": [hid],
+                "hook_ids": [hid],
+                "total_seconds": 3.5,
+                "hook_seconds": 3.5,
+            }
+            hints = pro_cut_selection.build_wash3_precheck_hints(w2, clauses, clauses)
+            self.assertEqual(hints, [], f"Killer hook id={hid} should not trigger hints: {hints}")
+
+        # Bad opening connector ("而且...") triggers P0 bad_opening_connector
+        conn_w2 = {
+            "main_product": "红色拼色德绒正肩卫衣",
+            "sections": [{"role": "hook", "topic": "残头", "ids": [4]}],
+            "ordered_ids": [4],
+            "hook_ids": [4],
+            "total_seconds": 2.5,
+            "hook_seconds": 2.5,
+        }
+        conn_hints = pro_cut_selection.build_wash3_precheck_hints(conn_w2, clauses, clauses)
+        self.assertTrue(any(h["type"] == "bad_opening_connector" and h["severity"] == "P0" for h in conn_hints))
+
+        # Manual spec pseudo-hooks ("我卫衣的料子里面做了德荣...", "裤子是中低腰的") trigger bad_opening
+        self.assertIsNotNone(pro_cut_selection.is_manual_spec_opening(clauses[4]["text"]))
+        self.assertIsNotNone(pro_cut_selection.is_manual_spec_opening(clauses[5]["text"]))
+
+        # Wash 2 auto-retries when attempt 1 picks a bad connector opening
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ws = root / "edits" / "job_conn"
+            ws.mkdir(parents=True)
+            w2_attempts = 0
+
+            def fake_ai_conn(model, prompt, schema, timeout):
+                nonlocal w2_attempts
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    w2_attempts += 1
+                    if w2_attempts == 1:
+                        return {
+                            "main_product": "红色拼色德绒正肩卫衣",
+                            "hook_reason": "误选残头",
+                            "sections": [{"role": "hook", "topic": "残头", "ids": [4]},
+                                         {"role": "selling_point", "topic": "色感", "ids": [1]}],
+                            "ordered_ids": [4, 1],
+                        }
+                    return {
+                        "main_product": "红色拼色德绒正肩卫衣",
+                        "hook_reason": "痛点反差王炸开头",
+                        "sections": [{"role": "hook", "topic": "反差王炸", "ids": [1]},
+                                     {"role": "selling_point", "topic": "德绒", "ids": [4]}],
+                        "ordered_ids": [1, 4],
+                    }
+                return {"approved": True, "verdict_summary": "放行", "issues": [],
+                        "revised_sections": [], "revised_ordered_ids": []}
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res = pro_cut_order.run_s4_order(
+                    [dict(c) for c in clauses[:5]], str(ws), root / "shared",
+                    str(root / "dummy.mp4"), "dummy.mp4", 60.0,
+                    call_fn=fake_ai_conn, model="test-model", target_seconds=(80.0, 100.0),
+                    plugins={"filler": False, "breath": False},
+                    wash1_meta={"main_product": "红色拼色德绒正肩卫衣", "core_selling_points": ["拼色红", "德绒"]},
+                )
+            self.assertEqual(w2_attempts, 2)
+            self.assertEqual(res["sections"][0]["ids"], [1])
+
+    def test_subject_word_exemption_and_pinyin_selling_point_dispersion(self):
+        # 1) Two clips both mentioning "红色卫衣" / "红色位移" on different dimensions -> ZERO repetition alerts!
+        subject_clips = [
+            {"id": 1, "start": 0.0, "end": 4.0, "text": "这件红色卫衣深红压浅红一点都不俗气非常显白", "members": [1]},
+            {"id": 2, "start": 10.0, "end": 14.0, "text": "这件红色位移把肩线改成正肩落肩完全不显壮", "members": [2]},
+            {"id": 3, "start": 20.0, "end": 24.0, "text": "这件红色卫衣全手工切割分割线工艺超重工", "members": [3]},
+            {"id": 4, "start": 30.0, "end": 34.0, "text": "这件红色卫衣底摆是直的遮小肚子不挑身材", "members": [4]},
+        ]
+        self.assertEqual(
+            pro_cut_selection.detect_cross_segment_repetitions(subject_clips, main_product="红色拼色德绒正肩卫衣"),
+            [],
+        )
+        self.assertEqual(
+            pro_cut_selection.detect_selling_point_dispersion(subject_clips, main_product="红色拼色德绒正肩卫衣"),
+            [],
+        )
+
+        # 2) Non-subject selling point normalized via pinyin (得容/德荣/德绒/短容) scattered across >=3 non-adjacent runs
+        scattered_clips = [
+            {"id": 10, "start": 0.0, "end": 3.0, "text": "里面做了得容的保暖又亲肤", "members": [10]},
+            {"id": 20, "start": 10.0, "end": 13.0, "text": "深红压浅红显白又高级", "members": [20]},
+            {"id": 30, "start": 20.0, "end": 23.0, "text": "我们给到的是德荣面料更板正", "members": [30]},
+            {"id": 40, "start": 30.0, "end": 33.0, "text": "全手工切割分割线非常费事", "members": [40]},
+            {"id": 50, "start": 40.0, "end": 43.0, "text": "短容底容紧密实一点都不显胖", "members": [50]},
+        ]
+        disp = pro_cut_selection.detect_selling_point_dispersion(scattered_clips, main_product="红色拼色德绒正肩卫衣")
+        self.assertTrue(any(d["topic"] == "德绒" and d["non_adjacent_runs"] >= 3 for d in disp), disp)
+
+        # 3) Jeans main_product exempts "牛仔", while non-jeans main_product tracks scattered 牛仔/蓝牛/白牛
+        jeans_clips = [
+            {"id": 1, "start": 0.0, "end": 3.0, "text": "这条牛仔裤修饰假胯宽", "members": [1]},
+            {"id": 2, "start": 10.0, "end": 13.0, "text": "经典版型穿十年不过时", "members": [2]},
+            {"id": 3, "start": 20.0, "end": 23.0, "text": "牛仔裤一年四季都能穿", "members": [3]},
+            {"id": 4, "start": 30.0, "end": 33.0, "text": "大脚口设计拉长腿部线条", "members": [4]},
+            {"id": 5, "start": 40.0, "end": 43.0, "text": "这条牛仔裤颜色越洗越高级", "members": [5]},
+        ]
+        self.assertEqual(
+            [d for d in pro_cut_selection.detect_selling_point_dispersion(jeans_clips, main_product="微弹中低腰大脚口牛仔裤")
+             if "牛仔" in d["topic"]],
+            [],
+        )
+
+    def test_wash3_p0_anti_lie_guard_and_overlong_slim_dedup_placement(self):
+        clauses = [
+            {"id": 1, "start": 0.0, "end": 2.5, "text": "而且这件衣服它是偏瘦型的里面做了得容的", "usable": True},
+            {"id": 2, "start": 10.0, "end": 13.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 3, "start": 20.0, "end": 24.0, "text": "它是深红压浅红所以一点都不俗气", "usable": True},
+            {"id": 4, "start": 30.0, "end": 34.0, "text": "全手工切割分割线非常费事", "usable": True},
+            {"id": 5, "start": 40.0, "end": 44.0, "text": "你冬天过年能穿平时日常也能穿", "usable": True},
+            {"id": 6, "start": 50.0, "end": 54.0, "text": "新年能穿平时能穿自己能穿孩子能穿", "usable": True},
+            {"id": 7, "start": 60.0, "end": 63.5, "text": "买一件过年穿的红色平时日常穿也很自然", "usable": True},   # Duplicate of 5 & 6!
+            {"id": 8, "start": 70.0, "end": 73.5, "text": "整件衣服洗完不变形也不起球", "usable": True},          # Fresh proof!
+        ]
+        by_id = {c["id"]: c for c in clauses}
+        # 1) Wash 3 lies and returns approved=True despite bad opening connector [1] -> P0 guard overrides & repairs!
+        wash2_bad = {
+            "main_product": "红色拼色德绒正肩卫衣",
+            "sections": [
+                {"role": "hook", "topic": "残头", "ids": [1]},
+                {"role": "selling_point", "topic": "色感", "ids": [2, 3]},
+            ],
+            "ordered_ids": [1, 2, 3],
+            "total_seconds": 10.0,
+            "hook_seconds": 2.5,
+        }
+        g_secs, g_ids, g_rep = pro_cut_selection.apply_wash3_review(
+            {"approved": True, "verdict_summary": "放行", "issues": [], "revised_sections": [], "revised_ordered_ids": []},
+            wash2_bad, by_id, all_clauses=clauses, pool_clauses=clauses,
+        )
+        self.assertTrue(g_rep["p0_guard_triggered"])
+        self.assertFalse(g_rep["approved"])
+        self.assertEqual(g_rep["status"], "p0_guarded")
+        self.assertEqual(g_ids[0], 2)  # Promoted killer hook [2], no longer starts with "而且"!
+
+        # 2) overlong_slim filters duplicate replenish [7] and places fresh [8] in core body (NOT blindly before CTA!)
+        sections_before = [
+            {"role": "hook", "topic": "反差王炸", "ids": [2]},
+            {"role": "selling_point", "topic": "色感与工艺", "ids": [3, 4]},
+            {"role": "styling", "topic": "日常搭配", "ids": [5]},
+            {"role": "cta", "topic": "新年收口", "ids": [6]},
+        ]
+        overlong = [{"clip_index": 2, "members": [3, 4], "duration": 11.0}]
+        slim_secs, slim_ids, slim_rep = pro_cut_selection.apply_overlong_slim_response(
+            {"replacements": [{"clip_index": 2, "keep_ids": [3], "reason": "压时长"}], "replenish_ids": [7, 8]},
+            sections_before, overlong, by_id, clauses, main_product="红色拼色德绒正肩卫衣",
+        )
+        self.assertIn(7, slim_rep["skipped_duplicate_replenish_ids"])
+        self.assertEqual(slim_rep["added_ids"], [8])
+        # Fresh [8] must be placed in core body zone (after selling_point, BEFORE styling & cta!)
+        roles = [s["role"] for s in slim_secs]
+        self.assertEqual(roles, ["hook", "selling_point", "proof", "styling", "cta"])
+        self.assertEqual(slim_ids, [2, 3, 8, 5, 6])
 
     def test_punchy_pacing_overlong_detection_bloated_filler_and_slim_cap(self):
         # 1) 20 punchy 4.2s segments (84s total) MUST NOT trigger fragmentation false positive!

@@ -30,9 +30,13 @@ from .selection import (
     apply_wash3_review,
     build_wash3_precheck_hints,
     enforce_clip_duration_cap,
+    find_bad_opening_connector,
     find_boundary_completions,
     find_overlong_clips,
+    is_manual_spec_opening,
+    is_redundant_replenish_candidate,
     merge_contiguous_clauses,
+    repair_bad_opening_connector,
     repair_truncated_run_tails,
     restore_local_chronology,
     validate_wash2_response,
@@ -135,7 +139,10 @@ def _run_wash2(call_fn: Callable,
 
         hook_collision = bool(used_set and not history_exhausted and first_hook_id in used_set)
         bad_live_hook = is_livestream_transition_opening(first_hook_text)
-        if not hook_collision and not bad_live_hook:
+        bad_connector = find_bad_opening_connector(first_hook_text)
+        hook_text_all = "".join(str(pool_by_id[cid].get("text") or "").strip() for cid in result["hook_ids"] if cid in pool_by_id)
+        manual_spec_hook = is_manual_spec_opening(hook_text_all)
+        if not hook_collision and not bad_live_hook and not bad_connector and not manual_spec_hook:
             return result, calls
         if attempt + 1 < max_attempts:
             reasons: list[str] = []
@@ -143,11 +150,16 @@ def _run_wash2(call_fn: Callable,
                 reasons.append(f"开头 ID {first_hook_id} 已在同素材历史成片使用过，请严格避开 {sorted(used_set)}")
             if bad_live_hook:
                 reasons.append(f"开头「{first_hook_text[:20]}」属于直播间串场开场白，抖音路人听不懂")
+            if bad_connector:
+                reasons.append(f"开头首句「{first_hook_text[:20]}」以残缺承接词「{bad_connector}」开头（硬禁）")
+            if manual_spec_hook:
+                reasons.append(f"开头属于平铺直叙的材质/版型说明书式伪 Hook（{manual_spec_hook}），应放正文而非开头")
             reason_msg = "；".join(reasons)
             emit(on_stage, "order", "start", f"二洗开头触发自动纠偏：{reason_msg}")
             feedback = (
                 f"\n【开头纠正】{reason_msg}。"
-                "请从干货池另选 1–2 句 100% 合规、一眼亮品且靠视觉/体感/稀缺原料/痛点抓人的王炸开头。"
+                "请从干货池另选 1–2 句 100% 合规、无承接残头、非说明书陈述的真王炸开头"
+                "（强痛点/反差击穿 > 情绪/场景画面冲击 > 震撼视觉/稀缺/硬核实测；无需强凑字面品类词）。"
             )
 
     assert last_result is not None
@@ -279,12 +291,24 @@ def run_s4_order(clauses: list[dict[str, Any]],
 
     try:
         with response_check(
-            lambda data: apply_wash3_review(data, wash2_result, wash3_legal_by_id, target_seconds=target_seconds)
+            lambda data: apply_wash3_review(
+                data, wash2_result, wash3_legal_by_id,
+                target_seconds=target_seconds,
+                all_clauses=clauses,
+                pool_clauses=pool_clauses,
+                used_hook_ids=used_hook_ids,
+                max_gap=contiguous_merge_gap,
+            )
         ):
             raw_wash3 = call_fn(model, wash3_prompt, WASH3_SCHEMA, ai_timeout)
         ai_calls += 1
         final_sections, final_ordered_ids, wash3_report = apply_wash3_review(
-            raw_wash3, wash2_result, wash3_legal_by_id, target_seconds=target_seconds,
+            raw_wash3, wash2_result, wash3_legal_by_id,
+            target_seconds=target_seconds,
+            all_clauses=clauses,
+            pool_clauses=pool_clauses,
+            used_hook_ids=used_hook_ids,
+            max_gap=contiguous_merge_gap,
         )
     except Exception as exc:
         final_sections = copy.deepcopy(wash2_result["sections"])
@@ -294,6 +318,9 @@ def run_s4_order(clauses: list[dict[str, Any]],
             "approved": True,
             "changed": False,
             "fallback": True,
+            "p0_guard_triggered": False,
+            "p0_guard_reasons": [],
+            "p0_guard_actions": [],
             "error": str(exc),
             "verdict_summary": f"三洗终审异常，已优雅回退使用二洗结果：{exc}",
             "issues": [],
@@ -308,13 +335,18 @@ def run_s4_order(clauses: list[dict[str, Any]],
         }
         emit(on_stage, "order", "start", f"三洗观众终审异常，已回退二洗结果：{exc}")
 
-    # 终版确定性后护栏：局部顺排 + 半截残句修补兜底
+    # 终版确定性后护栏：局部顺排 + 半截残句修补兜底 + 首句承接残头硬禁兜底
     final_sections, final_ordered_ids, final_chrono_fixes = restore_local_chronology(
         final_sections, clauses,
     )
     final_sections, final_ordered_ids, tail_repairs = repair_truncated_run_tails(
         final_sections, clauses, max_gap=contiguous_merge_gap,
     )
+    final_sections, final_ordered_ids, opening_guard_actions = repair_bad_opening_connector(
+        final_sections, clauses, pool_clauses=pool_clauses, used_hook_ids=used_hook_ids,
+    )
+    if opening_guard_actions:
+        wash3_report.setdefault("p0_guard_actions", []).extend(opening_guard_actions)
     all_by_id = {int(c["id"]): c for c in clauses}
 
     # 超长段二次聚焦瘦身（仅当三洗后仍残留 >10.0s 超长段时触发，最多 1 次聚焦 LLM 瘦身 + 确定性硬上限兜底）
@@ -337,7 +369,13 @@ def run_s4_order(clauses: list[dict[str, Any]],
             f"检测到 {len(residual_overlong)} 个超过 {OVERLONG_HARD_CAP_SECONDS:g}s 的超长段，触发聚焦段内削废瘦身",
         )
         used_after_w3 = set(final_ordered_ids)
-        rem_for_slim = [c for c in pool_clauses if int(c["id"]) not in used_after_w3]
+        rem_for_slim = [
+            c for c in pool_clauses
+            if int(c["id"]) not in used_after_w3
+            and not is_redundant_replenish_candidate(
+                str(c.get("text") or ""), preview_clips, main_product=main_product,
+            )
+        ]
         cur_sec = sum(max(0.0, float(all_by_id[cid]["end"]) - float(all_by_id[cid]["start"])) for cid in final_ordered_ids)
         slim_prompt = build_overlong_slim_prompt(
             residual_overlong,
@@ -351,12 +389,14 @@ def run_s4_order(clauses: list[dict[str, Any]],
             with response_check(
                 lambda data: apply_overlong_slim_response(
                     data, final_sections, residual_overlong, pool_by_id, clauses,
+                    main_product=main_product, max_gap=contiguous_merge_gap,
                 )
             ):
                 raw_slim = call_fn(model, slim_prompt, OVERLONG_SLIM_SCHEMA, ai_timeout)
             ai_calls += 1
             final_sections, final_ordered_ids, overlong_slim_report = apply_overlong_slim_response(
                 raw_slim, final_sections, residual_overlong, pool_by_id, clauses,
+                main_product=main_product, max_gap=contiguous_merge_gap,
             )
             final_sections, final_ordered_ids, slim_chrono = restore_local_chronology(final_sections, clauses)
             final_chrono_fixes.extend(slim_chrono)
@@ -476,7 +516,8 @@ def run_s4_order(clauses: list[dict[str, Any]],
     dump_json(os.path.join(workdir, "order.json"), result)
     wash3_label = (
         "原样放行" if wash3_report["status"] == "approved"
-        else ("回退二洗" if wash3_report["status"] == "fallback" else f"精修 {len(wash3_report['issues'])} 处")
+        else ("P0门禁兜底" if wash3_report["status"] == "p0_guarded"
+              else ("回退二洗" if wash3_report["status"] == "fallback" else f"精修 {len(wash3_report['issues'])} 处"))
     )
     emit(
         on_stage, "order", "done",

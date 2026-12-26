@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from .. import s1_cache
 
-WASH1_SCHEMA_VERSION = "pro-cut-wash1-v4"
+WASH1_SCHEMA_VERSION = "pro-cut-wash1-v5"
 S3_SCHEMA_VERSION = WASH1_SCHEMA_VERSION
 
 

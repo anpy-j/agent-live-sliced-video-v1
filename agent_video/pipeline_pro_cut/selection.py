@@ -6,11 +6,18 @@ import copy
 import re
 from typing import Any
 
-from ..engine.scripts.textnorm import incomplete_ending
+from ..engine.scripts.textnorm import incomplete_ending, to_simplified
 from ..pipeline.ai import ORDER_SECTION_ROLES
 from ..pipeline.errors import AIReturnError
 from .compliance import check_pro_cut_compliance
 from .prompts import MAX_HOOK_SECONDS
+
+try:
+    from pypinyin import Style as _PinyinStyle
+    from pypinyin import lazy_pinyin as _lazy_pinyin
+except ImportError:  # pragma: no cover
+    _PinyinStyle = None
+    _lazy_pinyin = None
 
 DEFAULT_CONTIGUOUS_MERGE_GAP = 1.0
 WASH1_REJECT_REASON = "一洗剔除（非核心卖点/答疑/场控/水话）"
@@ -228,9 +235,13 @@ def apply_wash3_review(data: dict[str, Any],
                        wash2_result: dict[str, Any],
                        legal_by_id: dict[int, dict[str, Any]],
                        *,
-                       target_seconds: tuple[float, float] = (80.0, 100.0)
+                       target_seconds: tuple[float, float] = (80.0, 100.0),
+                       all_clauses: list[dict[str, Any]] | None = None,
+                       pool_clauses: list[dict[str, Any]] | None = None,
+                       used_hook_ids: list[int] | None = None,
+                       max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
                        ) -> tuple[list[dict[str, Any]], list[int], dict[str, Any]]:
-    """应用三洗观众终审结果：approved=True 原样放行；approved=False 校验并应用精准替换/补全。"""
+    """应用三洗观众终审结果：approved=True 时叠加 P0 防撒谎门禁；approved=False 校验并应用精准替换/补全。"""
     if not isinstance(data, dict) or not isinstance(data.get("approved"), bool):
         raise AIReturnError("三洗终审返回缺少合法的 approved 布尔字段")
 
@@ -252,24 +263,85 @@ def apply_wash3_review(data: dict[str, Any],
     before_seconds = float(wash2_result["total_seconds"])
 
     if approved:
+        check_clauses = all_clauses if all_clauses is not None else list(legal_by_id.values())
+        unresolved_p0 = check_unresolved_p0_flaws(
+            wash2_result["sections"], check_clauses, max_gap=max_gap,
+        )
+        if not unresolved_p0:
+            return (
+                copy.deepcopy(wash2_result["sections"]),
+                before_ids,
+                {
+                    "status": "approved",
+                    "approved": True,
+                    "changed": False,
+                    "fallback": False,
+                    "p0_guard_triggered": False,
+                    "p0_guard_reasons": [],
+                    "p0_guard_actions": [],
+                    "verdict_summary": verdict_summary or "无明确硬伤，原样放行二洗成片",
+                    "issues": issues,
+                    "added_ids": [],
+                    "removed_ids": [],
+                    "dropped_invalid_ids": [],
+                    "dropped_compliance_ids": [],
+                    "before_count": len(before_ids),
+                    "after_count": len(before_ids),
+                    "before_seconds": round(before_seconds, 3),
+                    "after_seconds": round(before_seconds, 3),
+                },
+            )
+
+        # P0 防撒谎门禁：三洗返回 approved=True，但仍存在未解决硬伤（承接残头 / >10s 超长段等），不盲信放行
+        guarded_sections = copy.deepcopy(wash2_result["sections"])
+        guarded_ids = list(before_ids)
+        p0_actions: list[dict[str, Any]] = []
+        p0_types = [u["type"] for u in unresolved_p0]
+        if any(t in {"bad_opening_connector", "bad_opening"} for t in p0_types):
+            guarded_sections, guarded_ids, open_actions = repair_bad_opening_connector(
+                guarded_sections,
+                check_clauses,
+                pool_clauses=pool_clauses,
+                used_hook_ids=used_hook_ids,
+            )
+            p0_actions.extend(open_actions)
+
+        before_set = set(before_ids)
+        after_set = set(guarded_ids)
+        added_ids = [cid for cid in guarded_ids if cid not in before_set]
+        removed_ids = [cid for cid in before_ids if cid not in after_set]
+        after_seconds = round(
+            sum(_duration(legal_by_id[cid]) for cid in guarded_ids if cid in legal_by_id), 3,
+        )
+        reason_text = "、".join(u["reason"] for u in unresolved_p0)
         return (
-            copy.deepcopy(wash2_result["sections"]),
-            before_ids,
+            guarded_sections,
+            guarded_ids,
             {
-                "status": "approved",
-                "approved": True,
-                "changed": False,
+                "status": "p0_guarded",
+                "approved": False,
+                "changed": guarded_ids != before_ids,
                 "fallback": False,
-                "verdict_summary": verdict_summary or "无明确硬伤，原样放行二洗成片",
-                "issues": issues,
-                "added_ids": [],
-                "removed_ids": [],
+                "p0_guard_triggered": True,
+                "p0_guard_reasons": p0_types,
+                "p0_guard_actions": p0_actions,
+                "verdict_summary": f"三洗返回 approved=True 但触发 P0 防撒谎门禁（{reason_text}），已转入受控兜底修正",
+                "issues": issues + [
+                    {
+                        "type": u["type"],
+                        "affected_ids": u["affected_ids"],
+                        "reason": u["reason"],
+                    }
+                    for u in unresolved_p0
+                ],
+                "added_ids": added_ids,
+                "removed_ids": removed_ids,
                 "dropped_invalid_ids": [],
                 "dropped_compliance_ids": [],
                 "before_count": len(before_ids),
-                "after_count": len(before_ids),
+                "after_count": len(guarded_ids),
                 "before_seconds": round(before_seconds, 3),
-                "after_seconds": round(before_seconds, 3),
+                "after_seconds": after_seconds,
             },
         )
 
@@ -560,20 +632,65 @@ def merge_contiguous_clauses(ordered_ids: list[int],
     return merged
 
 
-# ------------------------------------------------------ 品类词提取、局部顺排与三洗客观预检
+# ------------------------------------------------------ 品类词/主语词提取、Hook 预检、局部顺排与三洗客观预检
 
 _CATEGORY_FAMILIES: tuple[tuple[str, ...], ...] = (
     ("大衣", "风衣", "外套", "呢大衣", "双面尼"),
     ("半身裙", "连衣裙", "长裙", "短裙", "半裙", "裙子", "裙"),
     ("马甲", "背心", "坎肩", "马夹", "满假", "骂甲"),
-    ("阔腿裤", "直筒裤", "西装裤", "牛仔裤", "休闲裤", "裤子", "长裤", "短裤", "裤"),
+    ("阔腿裤", "直筒裤", "西装裤", "牛仔裤", "休闲裤", "神裤", "裤裙", "裤子", "长裤", "短裤", "裤"),
     ("羽绒服", "羽绒", "棉服", "棉衣"),
     ("西装", "西服", "小西装"),
-    ("毛衣", "针织衫", "针织", "羊绒衫", "打底衫", "开衫", "卫衣"),
+    ("卫衣", "连帽卫衣", "圆领卫衣", "小卫衣", "位移", "唯一"),
+    ("毛衣", "针织衫", "针织", "羊绒衫", "打底衫", "开衫"),
     ("衬衫", "衬衣", "白衬衫", "上衣", "T恤", "小衫"),
     ("套装", "两件套", "三件套"),
     ("皮衣", "皮草", "皮毛一体"),
     ("旗袍", "唐装"),
+)
+
+_COLOR_FAMILIES: tuple[tuple[str, ...], ...] = (
+    ("红色", "红衣", "红衣服", "红卫衣", "大红", "正红", "亮红", "深红", "酒红", "砖红", "中国红", "红"),
+    ("黑色", "炭黑", "深黑", "纯黑", "黑"),
+    ("白色", "米白", "奶白", "象牙白", "本白", "纯白", "白"),
+    ("灰色", "深灰", "浅灰", "麻灰", "高级灰", "灰"),
+    ("驼色", "燕麦色", "燕麦", "卡其", "棕色", "咖色", "焦糖", "驼", "棕", "咖"),
+    ("蓝色", "深蓝", "浅蓝", "藏蓝", "雾霾蓝", "复古蓝", "牛仔蓝", "蓝"),
+    ("绿色", "墨绿", "军绿", "浅绿", "牛油果绿", "绿"),
+    ("粉色", "浅粉", "裸粉", "橡皮粉", "粉"),
+    ("紫色", "香芋紫", "浅紫", "深紫", "紫"),
+    ("黄色", "姜黄", "鹅黄", "奶黄", "杏色", "杏", "黄"),
+)
+
+_GENERIC_SUBJECT_TERMS: frozenset[str] = frozenset({
+    "这件", "这条", "这款", "那件", "那条", "那款",
+    "衣服", "款式", "单品", "衣裳", "衣身", "大身",
+    "颜色", "色彩", "质感", "手感", "感觉", "版型", "板型",
+    "设计", "细节", "面料", "料子", "灭料", "鱼料", "女装",
+    "大货", "整件", "整个", "上身", "穿上", "穿上去", "穿着", "穿搭",
+})
+
+# 硬禁承接残头句：首句开头严禁出现残缺承接连词/悬空指示词
+_BAD_OPENING_CONNECTOR_RE = re.compile(
+    r"^(?:而且|但是|所以|因为|然后|这种|这个|那个|其实|就是|还有|包括|并且|不过|另外|那么)"
+)
+
+# 真王炸 Hook 爆发力信号（痛点/反差/情绪画面/视觉稀缺/硬核实测）
+_HOOK_PUNCH_RE = re.compile(
+    r"(?:很少|完全可以|天花板|抢着|女儿|没有肚子|遮小腹|显瘦|显高|显腿长|腿粗|屁股|假[胯跨]|"
+    r"不挑人|发光|零下|穿\s*(?:10|20|十|二十)\s*年|清冷|给到夯|千万不要|巨高级|洋气|"
+    r"不起球|不[黏粘]毛|不冷|显白|不俗气|抗皱|耐穿|绝了|王炸|买回去|后悔|不带退)"
+)
+
+# 说明书式伪 Hook（平铺直叙的材质/版型工艺陈述，且无任何痛点/情绪/稀缺爆发力）
+_MANUAL_SPEC_OPENING_RE = re.compile(
+    r"(?:"
+    r"^(?:我?[\u4e00-\u9fff]{0,4}(?:卫衣|位移|唯一|裤子|衣服|裙子|大衣|马甲|衬衫|料子|面料|大身|版型|板型|领子|袖子|门幅|它|这件|这条))"
+    r"(?:的?(?:料子|面料|里面|大身|版型|板型|领子|袖子|门幅))?"
+    r"(?:里面|大身|前后|这里)?"
+    r"(?:就是|是|做的?是?|做到的是|做了|加了|用了|只有|有)"
+    r".{0,16}(?:德[绒荣容]|得[绒荣容]|短[绒荣容]|中低腰|高腰|低腰|直筒|精纺|羊毛|两粒扣|门[幅服]|微弹|加[绒荣容]|家容|切割|分割线|中长款|定制|出口|双面|偏瘦)"
+    r")"
 )
 
 _STUMBLE_SELF_CORRECT_RE = re.compile(r"不是[\u4e00-\u9fff]{1,4}不是[\u4e00-\u9fff]{1,4}是[\u4e00-\u9fff]{1,4}")
@@ -593,6 +710,81 @@ OVERLONG_PRECHECK_SECONDS = 9.5
 OVERLONG_SOFT_CLAUSE_COUNT = 5
 OVERLONG_SOFT_SECONDS = 8.5
 OVERLONG_HARD_CAP_SECONDS = 10.0
+
+
+def find_bad_opening_connector(text: str) -> str | None:
+    """检查开头首句是否以残缺承接词（而且/但是/所以/因为/然后/这种/这个/那个/其实/就是/还有/包括等）开头。"""
+    cleaned = re.sub(r"^[\s，,。！？!?、：:；;\"'“”‘’]+", "", to_simplified(str(text or "")).strip())
+    if not cleaned:
+        return None
+    m = _BAD_OPENING_CONNECTOR_RE.match(cleaned)
+    return m.group(0) if m else None
+
+
+def is_manual_spec_opening(text: str) -> str | None:
+    """检查开头是否属于平铺直叙的材质/版型说明书式伪 Hook（无任何停滑痛点/情绪/稀缺反差）。"""
+    cleaned = re.sub(r"[\s，,。！？!?、：:；;\"'“”‘’]+", "", to_simplified(str(text or "")).strip())
+    if not cleaned:
+        return None
+    if _HOOK_PUNCH_RE.search(cleaned):
+        return None
+    if _MANUAL_SPEC_OPENING_RE.search(cleaned):
+        return f"说明书式伪Hook「{cleaned[:20]}」"
+    return None
+
+
+def _to_pinyin_key(text: str) -> str:
+    """将简体汉字转为无声调空格分隔拼音（用于同音卖点归一与主语词豁免）。"""
+    cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", to_simplified(str(text or ""))))
+    if not cjk:
+        return ""
+    if _lazy_pinyin is not None and _PinyinStyle is not None:
+        return " ".join(s.replace("ü", "v") for s in _lazy_pinyin(cjk, style=_PinyinStyle.NORMAL, strict=False))
+    return cjk
+
+
+def extract_subject_exempt_terms(main_product: str) -> set[str]:
+    """从主商品名拆出品类词、颜色词及通用主语词（绝不把面料/工艺卖点词豁免）。"""
+    product = to_simplified(str(main_product or "").strip())
+    exempt: set[str] = set(_GENERIC_SUBJECT_TERMS)
+    if not product:
+        return exempt
+
+    # 1) 品类主语词（含同音辅助词，如 卫衣 -> 位移/唯一）
+    for family in _CATEGORY_FAMILIES:
+        if any(term in product for term in family):
+            exempt.update(family)
+    if "牛仔" in product:
+        exempt.update({"牛仔", "牛仔裤", "蓝牛", "白牛"})
+
+    # 2) 颜色主语词（如 红色/红/红衣服/红卫衣）
+    for family in _COLOR_FAMILIES:
+        if any(term in product for term in family):
+            exempt.update(family)
+
+    return exempt
+
+
+def extract_subject_exempt_pinyins(main_product: str) -> set[str]:
+    """将主语词白名单转为无声调拼音集合，确保同音主语词（如 位移=卫衣）同样豁免。"""
+    pinyins: set[str] = set()
+    for term in extract_subject_exempt_terms(main_product):
+        if len(term) >= 2:
+            py = _to_pinyin_key(term)
+            if py:
+                pinyins.add(py)
+    return pinyins
+
+
+def _strip_subject_terms(text: str, exempt_terms: set[str]) -> str:
+    """去除长度 >=2 的主语白名单词（品类/颜色/通用主语），保留实质卖点词。"""
+    cleaned = to_simplified(str(text or ""))
+    if not cleaned or not exempt_terms:
+        return cleaned
+    for term in sorted((t for t in exempt_terms if len(t) >= 2), key=len, reverse=True):
+        if term in cleaned:
+            cleaned = cleaned.replace(term, " ")
+    return cleaned
 
 
 def find_overlong_clips(merged_clips: list[dict[str, Any]],
@@ -811,6 +1003,40 @@ _CONTENT_STOP_CHARS = frozenset(
     "的了啊呀呢吧嘛就是这个那个我们你们大家姐妹宝贝宝宝衣服件条非常特别真的其实因为所以然后如果可以这种那种一个一下这里那里它她他我你都也就会还有跟和很太更最"
 )
 
+_DISPERSION_STOP_WORDS: frozenset[str] = frozenset({
+    "没有", "不是", "都是", "可以", "不会", "一样", "这么", "那么", "什么", "怎么",
+    "如果", "只要", "一定", "还是", "只是", "也是", "这是", "那是", "它是", "他是",
+    "她是", "就是", "其实", "但是", "而且", "因为", "所以", "然后", "还有", "包括",
+    "或者", "非常", "特别", "真的", "完全", "比较", "一点", "一下", "一个", "一件",
+    "一条", "这种", "那种", "这个", "那个", "这里", "那里", "里面", "外面", "前面",
+    "后面", "时候", "东西", "位置", "上去", "出来", "起来", "下来", "的话", "对不",
+    "不对", "姐妹", "宝贝", "宝宝", "自己", "我们", "你们", "大家", "给你", "给到",
+    "做到", "做的", "穿的", "穿起", "穿上", "觉得", "感觉", "看到", "知道", "告诉",
+    "发现", "好看", "高级", "漂亮", "舒服", "洋气", "显瘦", "显高", "自然", "完全",
+    "特别", "整个", "整件", "整条", "这种", "这样", "那样", "所以", "而且", "但是",
+    "因为", "然后", "还有", "其他", "所有", "全部", "一般", "正常", "普通", "基本",
+    "已经", "一直", "直接", "肯定", "绝对", "应该", "需要", "不能", "不要", "不用",
+    "个人", "整个人", "大家", "平时", "时间", "效果", "问题", "回事", "地方",
+})
+
+# 高频女装非主语卖点词归一映射（含 Whisper 同音/近音错字；若某词属于当前主商品品类则自动豁免）
+_CANONICAL_SELLING_CONCEPTS: tuple[tuple[str, re.Pattern[str], frozenset[str], str], ...] = (
+    ("德绒", re.compile(r"(?:德[绒荣容]|得[绒荣容]|短[绒荣容]|底[绒荣容])"), frozenset({"de rong", "duan rong", "di rong"}), "德绒"),
+    ("蕾丝", re.compile(r"(?:[蕾雷][丝斯])"), frozenset({"lei si"}), "蕾丝"),
+    ("微弹/弹力", re.compile(r"(?:微弹|弹力|弹性|有弹|无弹)"), frozenset({"wei tan", "dan li", "tan li", "tan xing", "wu tan", "you tan"}), "微弹"),
+    ("加绒", re.compile(r"(?:[加家][绒荣容])"), frozenset({"jia rong"}), "加绒"),
+    ("牛仔搭配", re.compile(r"(?:牛仔裤|牛仔|蓝牛|白牛)"), frozenset({"niu zai", "lan niu", "bai niu"}), "牛仔"),
+    ("过年/日常场景", re.compile(r"(?:过年|新年|日常)"), frozenset({"guo nian", "xin nian", "ri chang"}), "过年"),
+    ("中低腰", re.compile(r"(?:中低腰|低腰)"), frozenset({"zhong di yao", "di yao"}), "低腰"),
+    ("领型/领子", re.compile(r"(?:小立领|堆堆领|压领边|领子|领边|领口)"), frozenset({"li ling", "dui ling", "ling zi", "ling bian", "ling kou"}), "领子"),
+    ("切割/分割线", re.compile(r"(?:切割缝|分割线|切割片|切割|切缝)"), frozenset({"qie ge", "fen ge", "qie feng"}), "切割"),
+    ("穿十年/二十年", re.compile(r"(?:穿\s*(?:10|20|十|二十)\s*年|十年二十年|10年20年)"), frozenset(), "穿十年"),
+    ("正肩/落肩", re.compile(r"(?:正肩|落肩)"), frozenset({"zheng jian", "luo jian"}), "正肩"),
+    ("门幅/费料", re.compile(r"(?:门[幅服]|费料)"), frozenset({"men fu", "fei liao"}), "门幅"),
+    ("起球/粘毛", re.compile(r"(?:不起球|起球|不[黏粘]毛|粘毛)"), frozenset({"qi qiu", "zhan mao", "nian mao"}), "起球"),
+    ("保暖/零下", re.compile(r"(?:零下\s*\d+|保暖|自发热|控温|暖和)"), frozenset({"bao nuan", "nuan huo", "kong wen"}), "保暖"),
+)
+
 # 通用技术/量化参数特征提取（绝不写死任何具体商品名）
 _UNIT_SPEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("细度参数对比", re.compile(r"(?:\d+(?:\.\d+)?\s*(?:微米|毂米|维米)|细度|直径|\d+\s*米(?:左右|区间|到\d+米))")),
@@ -826,15 +1052,17 @@ _UNIT_SPEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _GENERIC_NUM_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(微米|毂米|维米|厘米|公分|片|工序|重[纬位]|年|度)")
 
 
-def _char_bigrams(text: str) -> set[str]:
-    cleaned = _PUNCT_STRIP_RE.sub("", str(text or ""))
+def _char_bigrams(text: str, *, exempt_terms: set[str] | None = None) -> set[str]:
+    base = _strip_subject_terms(text, exempt_terms) if exempt_terms else to_simplified(str(text or ""))
+    cleaned = _PUNCT_STRIP_RE.sub("", base)
     if len(cleaned) < 2:
         return set()
     return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)}
 
 
-def _content_bigrams(text: str) -> set[str]:
-    cleaned = "".join(ch for ch in _PUNCT_STRIP_RE.sub("", str(text or "")) if ch not in _CONTENT_STOP_CHARS)
+def _content_bigrams(text: str, *, exempt_terms: set[str] | None = None) -> set[str]:
+    base = _strip_subject_terms(text, exempt_terms) if exempt_terms else to_simplified(str(text or ""))
+    cleaned = "".join(ch for ch in _PUNCT_STRIP_RE.sub("", base) if ch not in _CONTENT_STOP_CHARS)
     if len(cleaned) < 2:
         return set()
     return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)}
@@ -852,23 +1080,141 @@ def _extract_spec_topics(text: str) -> set[str]:
     return topics
 
 
+def _extract_canonical_concepts(text: str, exempt_terms: set[str]) -> set[str]:
+    """提取单段命中的非主语规范卖点概念标签。"""
+    simplified = to_simplified(str(text or ""))
+    hits: set[str] = set()
+    for label, pattern, _, guard_token in _CANONICAL_SELLING_CONCEPTS:
+        if guard_token in exempt_terms:
+            continue
+        if pattern.search(simplified):
+            hits.add(label)
+    return hits
+
+
+def _count_non_adjacent_runs(sorted_indices: list[int]) -> int:
+    if not sorted_indices:
+        return 0
+    runs = 1
+    for k in range(1, len(sorted_indices)):
+        if sorted_indices[k] - sorted_indices[k - 1] > 1:
+            runs += 1
+    return runs
+
+
+def detect_selling_point_dispersion(merged_clips: list[dict[str, Any]],
+                                    *,
+                                    main_product: str = "",
+                                    min_clips: int = 4,
+                                    min_non_adjacent_runs: int = 3) -> list[dict[str, Any]]:
+    """主语词豁免 + 拼音归一化非主语卖点词跨段频次检测（仅生成核查/归拢提醒，绝不机械硬删）。
+
+    触发条件（满足任一）：
+    1) 同一非主语卖点词散落在 >= min_clips (默认 4) 个独立段；
+    2) 横跨 >= min_non_adjacent_runs (默认 3) 个不相邻段落区间。
+    """
+    n = len(merged_clips)
+    if n < 3:
+        return []
+
+    exempt_terms = extract_subject_exempt_terms(main_product)
+    exempt_pinyins = extract_subject_exempt_pinyins(main_product)
+    stop_pinyins = {_to_pinyin_key(w) for w in _DISPERSION_STOP_WORDS} - {""}
+
+    # 1) 规范卖点概念（含高频女装 Whisper 同音/近音归一）
+    concept_hits: dict[str, list[int]] = {}
+    covered_pinyins: set[str] = set()
+    for label, pattern, pys, guard_token in _CANONICAL_SELLING_CONCEPTS:
+        if guard_token in exempt_terms:
+            continue
+        matched_idx: list[int] = []
+        for i, clip in enumerate(merged_clips):
+            txt = to_simplified(str(clip.get("text") or ""))
+            if pattern.search(txt):
+                matched_idx.append(i)
+        if matched_idx:
+            concept_hits[label] = matched_idx
+            covered_pinyins.update(pys)
+
+    # 2) 通用 2 字非主语实词拼音归一扫描（覆盖未内置的其他品类卖点词，如羊驼/强捻/宋锦/水洗等）
+    py_to_indices: dict[str, set[int]] = {}
+    py_surface_counts: dict[str, dict[str, int]] = {}
+    for i, clip in enumerate(merged_clips):
+        stripped = _strip_subject_terms(str(clip.get("text") or ""), exempt_terms)
+        cjk_chunks = re.findall(r"[\u4e00-\u9fff]+", stripped)
+        seen_py_in_clip: set[str] = set()
+        for chunk in cjk_chunks:
+            if len(chunk) < 2:
+                continue
+            for pos in range(len(chunk) - 1):
+                tok = chunk[pos:pos + 2]
+                if tok in exempt_terms or tok in _DISPERSION_STOP_WORDS:
+                    continue
+                if any(ch in _CONTENT_STOP_CHARS for ch in tok):
+                    continue
+                py = _to_pinyin_key(tok)
+                if not py or py in exempt_pinyins or py in stop_pinyins or py in covered_pinyins:
+                    continue
+                if py not in seen_py_in_clip:
+                    seen_py_in_clip.add(py)
+                    py_to_indices.setdefault(py, set()).add(i)
+                surf = py_surface_counts.setdefault(py, {})
+                surf[tok] = surf.get(tok, 0) + 1
+
+    alerts: list[dict[str, Any]] = []
+    emitted_index_sets: list[set[int]] = []
+
+    def _maybe_append(label: str, indices: list[int], *, source: str) -> None:
+        runs = _count_non_adjacent_runs(indices)
+        if len(indices) < min_clips and runs < min_non_adjacent_runs:
+            return
+        idx_set = set(indices)
+        if source == "pinyin_auto" and any(idx_set.issubset(prev) for prev in emitted_index_sets):
+            return
+        emitted_index_sets.append(idx_set)
+        alerts.append({
+            "kind": "dispersion",
+            "source": source,
+            "topic": label,
+            "clip_ids": [int(merged_clips[k]["id"]) for k in indices],
+            "seg_nums": [k + 1 for k in indices],
+            "count": len(indices),
+            "non_adjacent_runs": runs,
+            "total_seconds": round(sum(_duration(merged_clips[k]) for k in indices), 1),
+        })
+
+    for label, indices in sorted(concept_hits.items(), key=lambda kv: (-_count_non_adjacent_runs(kv[1]), -len(kv[1]), kv[0])):
+        _maybe_append(label, indices, source="canonical")
+
+    for py, idx_set in sorted(py_to_indices.items(), key=lambda kv: (-_count_non_adjacent_runs(sorted(kv[1])), -len(kv[1]), kv[0])):
+        indices = sorted(idx_set)
+        surfaces = py_surface_counts.get(py, {})
+        top_surface = max(surfaces.items(), key=lambda kv: (kv[1], kv[0]))[0] if surfaces else py
+        _maybe_append(top_surface, indices, source="pinyin_auto")
+
+    alerts.sort(key=lambda a: (-a["non_adjacent_runs"], -a["count"], -a["total_seconds"]))
+    return alerts[:4]
+
+
 def detect_cross_segment_repetitions(merged_clips: list[dict[str, Any]],
                                      *,
                                      min_cluster_clips: int = 3,
-                                     max_topic_seconds: float = 28.0) -> list[dict[str, Any]]:
-    """通用全片跨段同卖点复读检测（支持非相邻段落聚类，不写死任何商品名）。
+                                     max_topic_seconds: float = 28.0,
+                                     main_product: str = "") -> list[dict[str, Any]]:
+    """通用全片跨段同卖点复读检测（主语词自动豁免，支持非相邻段落聚类，不写死任何商品名）。
 
     触发条件（满足任一即告警）：
     1) 全片 >= min_cluster_clips (默认 3) 个合并段落落入同一细分卖点聚类；
     2) 同一细分卖点聚类跨段累计总时长 > max_topic_seconds (默认 28.0s)；
-    3) 相邻两段词面 2-gram Jaccard >= 0.35（相邻复读）。
+    3) 相邻两段去主语后词面 2-gram Jaccard >= 0.35（相邻复读）。
     """
     n = len(merged_clips)
     if n < 2:
         return []
 
-    raw_bgs = [_char_bigrams(c.get("text") or "") for c in merged_clips]
-    content_bgs = [_content_bigrams(c.get("text") or "") for c in merged_clips]
+    exempt_terms = extract_subject_exempt_terms(main_product) if main_product else set()
+    raw_bgs = [_char_bigrams(c.get("text") or "", exempt_terms=exempt_terms) for c in merged_clips]
+    content_bgs = [_content_bigrams(c.get("text") or "", exempt_terms=exempt_terms) for c in merged_clips]
     spec_sets = [_extract_spec_topics(c.get("text") or "") for c in merged_clips]
 
     # 构建相似边（支持全片任意两段非相邻连边）
@@ -890,7 +1236,7 @@ def detect_cross_segment_repetitions(merged_clips: list[dict[str, Any]],
 
             # 判定是否属于同一细分卖点：
             # - 共享明确技术/参数维度（如“细度参数对比”）且具备语义关联，或共享 >=2 个量化规格特征
-            # - 或去停用词后 2-gram 高度重合（Jaccard >= 0.25 或 overlap >= 0.45 且共享 >= 4 个词元）
+            # - 或去主语与停用词后 2-gram 高度重合（Jaccard >= 0.25 或 overlap >= 0.45 且共享 >= 4 个词元）
             named_specs = {s for s in shared_specs if not s[0].isdigit()}
             same_subtopic = (
                 bool(named_specs and (c_inter >= 2 or len(shared_specs) >= 2))
@@ -958,6 +1304,196 @@ def detect_cross_segment_repetitions(merged_clips: list[dict[str, Any]],
     return alerts
 
 
+def check_unresolved_p0_flaws(sections: list[dict[str, Any]],
+                              all_clauses: list[dict[str, Any]],
+                              *,
+                              max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP,
+                              hard_max_seconds: float = OVERLONG_HARD_CAP_SECONDS
+                              ) -> list[dict[str, Any]]:
+    """三洗 P0 防撒谎门禁检查：检测仍未解决的首句承接残头、直播串场开头或 >10s 多子句超长段。"""
+    from .compliance import is_livestream_transition_opening
+
+    if not sections or not all_clauses:
+        return []
+    by_id = {int(c["id"]): c for c in all_clauses}
+    ordered_ids = [int(cid) for sec in sections for cid in sec["ids"] if int(cid) in by_id]
+    if not ordered_ids:
+        return []
+
+    flaws: list[dict[str, Any]] = []
+    first_id = ordered_ids[0]
+    first_text = str(by_id[first_id].get("text") or "").strip()
+    bad_conn = find_bad_opening_connector(first_text)
+    if bad_conn:
+        flaws.append({
+            "type": "bad_opening_connector",
+            "affected_ids": [first_id],
+            "reason": f"首句以残缺承接词「{bad_conn}」开头：{first_text[:20]}",
+        })
+    elif is_livestream_transition_opening(first_text):
+        flaws.append({
+            "type": "bad_opening",
+            "affected_ids": [first_id],
+            "reason": f"首句为直播间串场开场白：{first_text[:20]}",
+        })
+
+    merged_clips = merge_contiguous_clauses(ordered_ids, all_clauses, max_gap=max_gap)
+    for item in find_overlong_clips(
+        merged_clips,
+        max_seconds=hard_max_seconds,
+        max_clauses_at_soft_cap=999,
+        soft_cap_seconds=hard_max_seconds,
+    ):
+        if len(item["members"]) >= 2:
+            flaws.append({
+                "type": "overlong_segment",
+                "affected_ids": item["members"],
+                "reason": f"段{item['clip_index']}（{item['duration']:.1f}s）仍超过 {hard_max_seconds:g}s 硬红线",
+            })
+    return flaws
+
+
+_HOOK_TIER1_RE = re.compile(
+    r"(?:很少|完全可以|没有肚子|遮小腹|显瘦|显高|显腿长|腿粗|屁股|假[胯跨]|不挑人|千万不要|巨高级|洋气|显白|不俗气)"
+)
+_HOOK_TIER2_RE = re.compile(
+    r"(?:抢着|女儿|穿\s*(?:10|20|十|二十)\s*年|清冷|买回去|后悔|不带退)"
+)
+_HOOK_TIER3_RE = re.compile(
+    r"(?:天花板|发光|给到夯|零下|不起球|不[黏粘]毛|不冷|抗皱|耐穿|绝了|王炸)"
+)
+
+
+def _score_hook_replacement(clause: dict[str, Any]) -> int:
+    """为受控兜底开头候选打分：严格按 3 类真王炸 Hook 优先级排序，排除承接残头与说明书式伪 Hook。"""
+    from .compliance import is_livestream_transition_opening
+
+    txt = str(clause.get("text") or "").strip()
+    if not txt or check_pro_cut_compliance(txt) is not None:
+        return -100
+    if find_bad_opening_connector(txt) or is_livestream_transition_opening(txt):
+        return -100
+    dur = _duration(clause)
+    if dur < 1.5 or dur > MAX_HOOK_SECONDS:
+        return -50
+    simplified = to_simplified(txt)
+    score = 10
+    if _HOOK_TIER1_RE.search(simplified):
+        score += 60
+    elif _HOOK_TIER2_RE.search(simplified):
+        score += 50
+    elif _HOOK_TIER3_RE.search(simplified):
+        score += 40
+    if is_manual_spec_opening(txt) is not None:
+        score -= 25
+    if _DANGLING_LEAD_RE.match(txt) or is_bloated_or_live_filler(txt) is not None:
+        score -= 30
+    if 2.2 <= dur <= 5.2:
+        score += 10
+    return score
+
+
+def repair_bad_opening_connector(sections: list[dict[str, Any]],
+                                 all_clauses: list[dict[str, Any]],
+                                 *,
+                                 pool_clauses: list[dict[str, Any]] | None = None,
+                                 used_hook_ids: list[int] | None = None
+                                 ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
+    """受控兜底修正：若首句仍命中承接残头或直播串场，优先用干净王炸句替换首句并将原句安全降级或剔除。"""
+    from .compliance import is_livestream_transition_opening
+
+    if not sections or not all_clauses:
+        return copy.deepcopy(sections), [int(cid) for s in sections for cid in s["ids"]], []
+
+    by_id = {int(c["id"]): c for c in all_clauses}
+    working = copy.deepcopy(sections)
+    hook_ids = list(working[0]["ids"])
+    if not hook_ids or hook_ids[0] not in by_id:
+        return working, [int(cid) for s in working for cid in s["ids"]], []
+
+    first_id = int(hook_ids[0])
+    first_txt = str(by_id[first_id].get("text") or "").strip()
+    bad_conn = find_bad_opening_connector(first_txt)
+    bad_live = is_livestream_transition_opening(first_txt)
+    if not bad_conn and not bad_live:
+        return working, [int(cid) for s in working for cid in s["ids"]], []
+
+    reason = f"承接残头「{bad_conn}」" if bad_conn else "直播间串场开场白"
+    used_hooks = set(used_hook_ids or [])
+
+    # 策略 1：hook 段内后续子句本身干净，直接剔除残头首句（若非串场且为有效卖点则降级到正文首段）
+    clean_pos = next(
+        (idx for idx in range(1, len(hook_ids))
+         if hook_ids[idx] in by_id
+         and not find_bad_opening_connector(str(by_id[hook_ids[idx]].get("text") or ""))
+         and not is_livestream_transition_opening(str(by_id[hook_ids[idx]].get("text") or ""))),
+        None,
+    )
+    if clean_pos is not None:
+        dropped_head = hook_ids[:clean_pos]
+        working[0]["ids"] = hook_ids[clean_pos:]
+        action = {
+            "action": "trimmed_bad_hook_head",
+            "removed_ids": dropped_head,
+            "new_hook_id": working[0]["ids"][0],
+            "reason": reason,
+        }
+        return working, [int(cid) for s in working for cid in s["ids"]], [action]
+
+    # 策略 2：从干货池未用王炸句或现有正文段中挑选最高分干净真王炸 Hook 提拔到开头
+    all_selected = {int(cid) for s in working for cid in s["ids"]}
+    best_pool: tuple[int, int] | None = None
+    for c in (pool_clauses or []):
+        cid = int(c["id"])
+        if cid in all_selected or cid in used_hooks:
+            continue
+        sc = _score_hook_replacement(c)
+        if sc >= 40 and (best_pool is None or sc > best_pool[0]):
+            best_pool = (sc, cid)
+
+    best_body: tuple[int, int, int] | None = None
+    for sec_idx in range(1, len(working)):
+        for cid in working[sec_idx]["ids"]:
+            if cid in used_hooks or cid not in by_id:
+                continue
+            sc = _score_hook_replacement(by_id[cid])
+            if sc > 0 and (best_body is None or sc > best_body[0]):
+                best_body = (sc, sec_idx, int(cid))
+
+    if best_pool is not None and (best_body is None or best_pool[0] >= best_body[0]):
+        new_hid = best_pool[1]
+        working[0]["ids"] = [new_hid]
+        if not bad_live and _duration(by_id[first_id]) >= 1.8:
+            if len(working) > 1:
+                working[1]["ids"].append(first_id)
+            else:
+                working.append({"role": "selling_point", "topic": "核心卖点", "ids": [first_id]})
+        action = {
+            "action": "replaced_bad_hook_from_pool",
+            "old_hook_id": first_id,
+            "new_hook_id": new_hid,
+            "reason": reason,
+        }
+        return working, [int(cid) for s in working for cid in s["ids"]], [action]
+
+    if best_body is not None:
+        _, sec_idx, new_hid = best_body
+        working[sec_idx]["ids"] = [cid for cid in working[sec_idx]["ids"] if int(cid) != new_hid]
+        working[0]["ids"] = [new_hid]
+        if not bad_live and _duration(by_id[first_id]) >= 1.8:
+            working[sec_idx]["ids"].append(first_id)
+        working = [sec for sec in working if sec["ids"]]
+        action = {
+            "action": "promoted_body_hook",
+            "old_hook_id": first_id,
+            "new_hook_id": new_hid,
+            "reason": reason,
+        }
+        return working, [int(cid) for s in working for cid in s["ids"]], [action]
+
+    return working, [int(cid) for s in working for cid in s["ids"]], []
+
+
 def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                                all_clauses: list[dict[str, Any]],
                                pool_clauses: list[dict[str, Any]],
@@ -978,29 +1514,60 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
     hook_ids = list(wash2_result.get("hook_ids") or (wash2_result["sections"][0]["ids"] if wash2_result.get("sections") else []))
     used_hooks = set(used_hook_ids or [])
 
-    # 1) P0 预检：前 5 秒是否明确包含主商品品类词
-    has_cat, keywords, opening_text = opening_mentions_category(
-        ordered_ids, by_id, main_product, hook_ids=hook_ids, window_seconds=5.5,
-    )
-    if not has_cat and keywords:
-        cand_refs: list[str] = []
+    # 1) P0 爆款 Hook 预检（已解绑字面品类词硬锁；硬禁承接残头、直播串场与说明书式伪 Hook）
+    first_hook_id = hook_ids[0] if hook_ids else ordered_ids[0]
+    first_hook_text = str(by_id[first_hook_id].get("text") or "").strip() if first_hook_id in by_id else ""
+    opening_text = "".join(str(by_id[cid].get("text") or "").strip() for cid in hook_ids if cid in by_id)
+
+    def _top_hook_candidates() -> str:
+        scored: list[tuple[int, int, float, str]] = []
         for clause in pool_clauses:
             cid = int(clause["id"])
-            if cid in used_hooks:
+            if cid in used_hooks or cid in set(hook_ids):
                 continue
-            txt = str(clause.get("text") or "").strip()
-            dur = _duration(clause)
-            if 1.5 <= dur <= 5.5 and any(kw in txt for kw in keywords) and not is_livestream_transition_opening(txt):
-                cand_refs.append(f"[{cid}|{dur:.1f}s]{txt[:22]}")
-                if len(cand_refs) >= 5:
-                    break
-        cand_tip = f"；干货池中含品类词候选参考：{' / '.join(cand_refs)}" if cand_refs else ""
+            sc = _score_hook_replacement(clause)
+            if sc >= 40:
+                txt = str(clause.get("text") or "").strip()
+                scored.append((sc, cid, _duration(clause), txt[:24]))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        if not scored:
+            return ""
+        refs = [f"[{cid}|{dur:.1f}s]{snippet}" for _, cid, dur, snippet in scored[:4]]
+        return f"；干货池王炸 Hook 候选参考：{' / '.join(refs)}"
+
+    bad_conn = find_bad_opening_connector(first_hook_text)
+    if bad_conn:
         hints.append({
             "severity": "P0",
-            "type": "missing_product_in_opening",
-            "affected_ids": hook_ids,
-            "message": f"前 5 秒开头「{opening_text[:30]}」未出现主商品品类词（{keywords[:4]}），请替换为含品类词且自带王炸钩子的开头{cand_tip}",
+            "type": "bad_opening_connector",
+            "affected_ids": [first_hook_id],
+            "message": (
+                f"首句 [{first_hook_id}]「{first_hook_text[:28]}」以残缺承接词「{bad_conn}」开头（硬禁！），"
+                f"必须替换为无承接残头、直接抓人的真王炸 Hook{_top_hook_candidates()}"
+            ),
         })
+    elif is_livestream_transition_opening(first_hook_text):
+        hints.append({
+            "severity": "P0",
+            "type": "bad_opening",
+            "affected_ids": [first_hook_id],
+            "message": (
+                f"首句 [{first_hook_id}]「{first_hook_text[:28]}」属于直播间串场开场白，抖音路人听不懂，"
+                f"必须替换为真王炸 Hook{_top_hook_candidates()}"
+            ),
+        })
+    else:
+        manual_reason = is_manual_spec_opening(opening_text)
+        if manual_reason:
+            hints.append({
+                "severity": "WARN",
+                "type": "bad_opening",
+                "affected_ids": hook_ids,
+                "message": (
+                    f"开头「{opening_text[:30]}」属于平铺直叙的材质/版型说明书式伪 Hook（{manual_reason}），"
+                    f"这类句子应放正文卖点区，请替换为 3 类真王炸 Hook（强痛点反差 > 情绪画面 > 视觉稀缺实测）{_top_hook_candidates()}"
+                ),
+            })
 
     # 2) 模拟合并后检查 P0 超长啰嗦段（>9.5s 或 >=5 句且 >8.5s）
     merged_clips = merge_contiguous_clauses(ordered_ids, all_clauses, max_gap=max_gap)
@@ -1021,8 +1588,9 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
             "type": "overlong_segment",
             "affected_ids": members,
             "message": (
-                f"段{item['clip_index']}（{item['duration']:.1f}s，含 {len(members)} 句）超过 9.5s 短平快红线，"
-                f"必须削掉段内铺垫/绕弯/复述子句压至 ≤8.5s，并从剩余干货池补入 2–7s 硬核实测/卖点金句：{breakdown}"
+                f"段{item['clip_index']}（{item['duration']:.1f}s，含 {len(members)} 句）超过 9.5s 短平快红线。"
+                "注意：源时间轴紧邻的子句即使拆分到两个 section 仍会合并为同一超长段，必须实际删除冗余子句才能压到 ≤8.5s，"
+                f"并从剩余干货池补入不重复的 2–7s 硬核实测/卖点金句：{breakdown}"
             ),
         })
 
@@ -1091,8 +1659,8 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
             "message": f"疑似准废话/洗护/悬空子句：{'、'.join(fluff_hits[:6])}，请核查删除或替换",
         })
 
-    # 4) 全片跨段同卖点复读检测（覆盖非相邻多段聚类与超长单卖点，以及相邻高重合）
-    rep_alerts = detect_cross_segment_repetitions(merged_clips)
+    # 4) 全片跨段同卖点复读检测（主语词自动豁免 + 覆盖非相邻多段聚类与相邻高重合）
+    rep_alerts = detect_cross_segment_repetitions(merged_clips, main_product=main_product)
     for alert in rep_alerts:
         if alert["kind"] == "cross_segment":
             seg_label = "/".join(f"段{s}(ID {cid})" for s, cid in zip(alert["seg_nums"], alert["clip_ids"]))
@@ -1102,8 +1670,7 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 "affected_ids": alert["clip_ids"],
                 "message": (
                     f"检测到全片多个段落跨段重复同一细分卖点「{alert['topic']}」（{seg_label}，共 {alert['total_seconds']:.1f}s），"
-                    "建议只保留讲得最透的 1 段（单卖点 ≤ 25s），删掉其余重复段并从一洗剩余干货池补入尚未覆盖的核心卖点"
-                    "（如保暖/抗起球/不粘毛/工艺/版型实测维度），保持 80–100s"
+                    "请核查：① 若讲不同维度/互补新信息则归拢到相邻区块一次讲透；② 若属车轱辘复读则只留讲得最透的 1 段，并补入未覆盖的核心卖点保住 80–100s"
                 ),
             })
         else:
@@ -1114,16 +1681,67 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 "message": f"相邻段 [{alert['clip_ids'][0]}]↔[{alert['clip_ids'][1]}] 卖点重合度较高，请核查是否留最强一段即可",
             })
 
+    # 5) 拼音归一化非主语卖点词跨段频次/分散核查提醒（主语词白名单豁免，绝不机械硬删；与跨段聚类高度重合时不重复刷屏）
+    cross_rep_sets = [set(a["clip_ids"]) for a in rep_alerts if a["kind"] == "cross_segment"]
+    disp_alerts = detect_selling_point_dispersion(merged_clips, main_product=main_product)
+    for d in disp_alerts:
+        d_set = set(d["clip_ids"])
+        if any(d_set.issubset(cs) or (d["source"] == "pinyin_auto" and len(d_set & cs) / max(1, len(d_set)) >= 0.75) for cs in cross_rep_sets):
+            continue
+        seg_label = "/".join(f"段{s}(ID {cid})" for s, cid in zip(d["seg_nums"], d["clip_ids"]))
+        hints.append({
+            "severity": "WARN",
+            "type": "repetition",
+            "affected_ids": d["clip_ids"],
+            "message": (
+                f"非主语卖点词「{d['topic']}」散落在 {d['count']} 个独立段（横跨 {d['non_adjacent_runs']} 个不相邻区间：{seg_label}，共 {d['total_seconds']:.1f}s）。"
+                "核查提醒（绝不机械硬删！）：① 若这几句讲的是不同维度/互补新信息，全部保留并归拢到相邻区块一次讲透（不要散落全片多处）；"
+                "② 只有反复报词无新信息的车轱辘才删到只留最强 1 句"
+            ),
+        })
+
     return hints
+
+
+def is_redundant_replenish_candidate(cand_text: str,
+                                     kept_clips: list[dict[str, Any]],
+                                     *,
+                                     main_product: str = "") -> bool:
+    """判断补句候选是否与已选段高度重合（主语词豁免，避免 overlong_slim 补入车轱辘重复句）。"""
+    exempt_terms = extract_subject_exempt_terms(main_product) if main_product else set()
+    cand_bgs = _content_bigrams(cand_text, exempt_terms=exempt_terms)
+    cand_concepts = _extract_canonical_concepts(cand_text, exempt_terms)
+
+    concept_counts: dict[str, int] = {}
+    for clip in kept_clips:
+        clip_txt = str(clip.get("text") or "")
+        clip_bgs = _content_bigrams(clip_txt, exempt_terms=exempt_terms)
+        if cand_bgs and clip_bgs:
+            inter = len(cand_bgs.intersection(clip_bgs))
+            union = len(cand_bgs.union(clip_bgs))
+            jaccard = inter / max(1, union)
+            overlap = inter / max(1, min(len(cand_bgs), len(clip_bgs)))
+            if jaccard >= 0.25 or (overlap >= 0.45 and inter >= 3) or (overlap >= 0.60 and inter >= 2):
+                return True
+        for concept in _extract_canonical_concepts(clip_txt, exempt_terms):
+            concept_counts[concept] = concept_counts.get(concept, 0) + 1
+
+    # 若候选句命中的核心卖点概念在成片里已出现 >= 2 次，且该句本身无明显新维度内容，判定为重复候选
+    if cand_concepts and all(concept_counts.get(c, 0) >= 2 for c in cand_concepts):
+        return True
+    return False
 
 
 def apply_overlong_slim_response(slim_data: dict[str, Any],
                                  sections: list[dict[str, Any]],
                                  overlong_clips: list[dict[str, Any]],
                                  pool_by_id: dict[int, dict[str, Any]],
-                                 all_clauses: list[dict[str, Any]]
+                                 all_clauses: list[dict[str, Any]],
+                                 *,
+                                 main_product: str = "",
+                                 max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
                                  ) -> tuple[list[dict[str, Any]], list[int], dict[str, Any]]:
-    """应用聚焦超长段瘦身修订：仅原地替换指定超长段的子句，并可追加合规短金句补时长。"""
+    """应用聚焦超长段瘦身修订：原地替换超长段子句，去重过滤补句并优先落位到对应正文区（绝不盲插 CTA 前）。"""
     if not isinstance(slim_data, dict):
         raise AIReturnError("超长段瘦身返回不是 JSON 对象")
     raw_replacements = slim_data.get("replacements")
@@ -1179,29 +1797,101 @@ def apply_overlong_slim_response(slim_data: dict[str, Any],
         updated_sections = copy.deepcopy(sections)
         used_ids = {int(cid) for sec in updated_sections for cid in sec["ids"]}
 
-    # 校验并补入短金句（仅接收剩余干货池中合规且未使用的 ID）
+    # 校验并去重过滤补入短金句（先剔除与已选段高度重合的重复候选）
+    kept_ordered = [int(cid) for sec in updated_sections for cid in sec["ids"]]
+    kept_clips = merge_contiguous_clauses(kept_ordered, all_clauses, max_gap=max_gap)
     added_ids: list[int] = []
+    skipped_duplicate_ids: list[int] = []
     raw_replenish = slim_data.get("replenish_ids")
     if isinstance(raw_replenish, list):
         for cid in raw_replenish:
             if (isinstance(cid, int) and not isinstance(cid, bool)
                     and cid in pool_by_id and cid not in used_ids):
-                if check_pro_cut_compliance(str(pool_by_id[cid].get("text") or "")) is None:
-                    used_ids.add(cid)
-                    added_ids.append(cid)
+                cand = pool_by_id[cid]
+                cand_txt = str(cand.get("text") or "")
+                if check_pro_cut_compliance(cand_txt) is not None:
+                    continue
+                if is_redundant_replenish_candidate(cand_txt, kept_clips, main_product=main_product):
+                    skipped_duplicate_ids.append(cid)
+                    continue
+                used_ids.add(cid)
+                added_ids.append(cid)
+                kept_clips.append({
+                    "id": cid,
+                    "start": float(cand["start"]),
+                    "end": float(cand["end"]),
+                    "text": cand_txt,
+                    "members": [cid],
+                })
 
+    # 优先将补句落位到对应的正文区（同主题/相近源时间正文段），禁止盲插在 CTA 之前
     if added_ids:
-        add_sec = {"role": "proof", "topic": "硬核卖点补充", "ids": added_ids}
-        if updated_sections and updated_sections[-1]["role"] == "cta":
-            updated_sections.insert(len(updated_sections) - 1, add_sec)
-        else:
-            updated_sections.append(add_sec)
+        exempt_terms = extract_subject_exempt_terms(main_product) if main_product else set()
+        unmatched_ids: list[int] = []
+        for cid in added_ids:
+            cand = pool_by_id[cid]
+            cand_txt = str(cand.get("text") or "")
+            cand_bgs = _content_bigrams(cand_txt, exempt_terms=exempt_terms)
+            cand_concepts = _extract_canonical_concepts(cand_txt, exempt_terms)
+            cand_start = float(cand["start"])
+
+            best_sec_idx: int | None = None
+            best_score = 0.0
+            for sec_idx in range(1, len(updated_sections)):
+                sec = updated_sections[sec_idx]
+                if sec["role"] in {"hook", "cta"}:
+                    continue
+                sec_ids = sec["ids"]
+                # 确认合入该段不会制造新的 >9.5s 超长合并段
+                trial_ids = sec_ids + [cid]
+                trial_merged = merge_contiguous_clauses(trial_ids, all_clauses, max_gap=max_gap)
+                if any(_duration(c) > OVERLONG_PRECHECK_SECONDS for c in trial_merged):
+                    continue
+                sec_text = str(sec.get("topic") or "") + " " + " ".join(
+                    str(by_id[m].get("text") or "") for m in sec_ids if m in by_id
+                )
+                sec_bgs = _content_bigrams(sec_text, exempt_terms=exempt_terms)
+                sec_concepts = _extract_canonical_concepts(sec_text, exempt_terms)
+                topic_score = 0.0
+                if cand_concepts.intersection(sec_concepts):
+                    topic_score += 4.0
+                topic_score += float(len(cand_bgs.intersection(sec_bgs)))
+                min_dt = min(
+                    (abs(cand_start - float(by_id[m]["start"])) for m in sec_ids if m in by_id),
+                    default=9999.0,
+                )
+                time_bonus = 2.0 if (min_dt <= 30.0 and sec["role"] in {"selling_point", "proof"}) else 0.0
+                score = topic_score + time_bonus
+                if score > best_score:
+                    best_score = score
+                    best_sec_idx = sec_idx
+
+            if best_sec_idx is not None and best_score >= 2.0:
+                updated_sections[best_sec_idx]["ids"].append(cid)
+            else:
+                unmatched_ids.append(cid)
+
+        if unmatched_ids:
+            add_sec = {"role": "proof", "topic": "硬核卖点补充", "ids": unmatched_ids}
+            # 优先落位在最后一个 selling_point / proof 正文区之后（不盲插在 styling/close 与 cta 之间）
+            last_core_body = None
+            for idx in range(1, len(updated_sections)):
+                if updated_sections[idx]["role"] in {"selling_point", "proof", "scene"}:
+                    last_core_body = idx
+            if last_core_body is not None:
+                updated_sections.insert(last_core_body + 1, add_sec)
+            elif len(updated_sections) > 1 and updated_sections[-1]["role"] == "cta":
+                # 仅有 hook + styling/cta 或 hook + cta 时，放在正文起始位置（hook 之后）
+                updated_sections.insert(1, add_sec)
+            else:
+                updated_sections.append(add_sec)
 
     ordered_ids = [int(cid) for sec in updated_sections for cid in sec["ids"]]
     return updated_sections, ordered_ids, {
         "slimmed_clips": slimmed_records,
         "dropped_ids": sorted(drop_ids),
         "added_ids": added_ids,
+        "skipped_duplicate_replenish_ids": skipped_duplicate_ids,
     }
 
 

@@ -964,8 +964,17 @@ class WorkBuddyCli(CliProvider):
     def _find_object(cls, value: Any, required_keys: tuple[str, ...]) -> dict[str, Any] | None:
         # Headless JSON includes conversation history. Requests and reasoning
         # are not submitted answers, even when they contain schema-shaped JSON.
-        if isinstance(value, dict) and (value.get("role") == "user" or value.get("type") == "reasoning"):
+        if isinstance(value, dict) and (
+            value.get("role") == "user"
+            or value.get("type") in ("reasoning", "thinking")
+        ):
             return None
+        if isinstance(value, list):
+            for item in reversed(value):
+                if isinstance(item, dict) and item.get("type") == "result":
+                    found = cls._find_object(item, required_keys)
+                    if found:
+                        return found
         if isinstance(value, str):
             # Some DeepSeek responses expose the serialized tool call as text
             # instead of a native function_call / structured_output envelope.
@@ -1172,23 +1181,44 @@ class WorkBuddyCli(CliProvider):
         return {"plan": plan, "raw": envelope, "stderr": stderr.strip(), "seconds": seconds,
                 "usage": self._find_usage(envelope)}
 
+    @staticmethod
+    def _build_json_prompt(prompt: str, schema: dict[str, Any], required: tuple[str, ...]) -> str:
+        """为单轮纯 JSON 模式补充明确 Schema 与禁工具契约，避免触发 CLI 多轮工具追问。"""
+        schema_json = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+        if schema_json in prompt:
+            return (
+                f"{prompt}\n\n"
+                "【单轮纯 JSON 输出约束】当前已禁用所有工具（含 StructuredOutput），请直接一次性输出单个严格符合上述 "
+                "JSON Schema 的合法 JSON 对象（以 { 开头、以 } 结尾），不要输出工具调用标记或多余解释。"
+            )
+        required_text = ", ".join(required) if required else "Schema 定义的全部必填字段"
+        return (
+            "你是严格 JSON 输出接口，当前已禁用所有工具。\n"
+            f"请一次性直接输出单个符合以下 JSON Schema 的合法 JSON 对象（必填字段：{required_text}），"
+            "以 { 开头、以 } 结尾，不要调用工具，不要输出分析或多余文字：\n"
+            f"{schema_json}\n\n{prompt}"
+        )
+
     def generate_json(self, *, model: str, prompt: str, schema: dict[str, Any], cwd: Path,
                       on_process: Callable[[subprocess.Popen[str]], None] | None = None,
                       timeout: int = DEFAULT_AI_TIMEOUT_SECONDS) -> dict[str, Any]:
         self._ensure_available()
         self.validate_model(model)
         required = tuple(schema.get("required") or ())
+        # 根因修复：WorkBuddy/CodeBuddy CLI 在传入 --json-schema / --tools StructuredOutput 时，
+        # 对直接输出纯文本 JSON（不走 tool_use）的模型（如 deepseek-v4.1-flash）会强制触发 3 轮空转追问，
+        # 白烧数倍 Token 与耗时。改为单轮无工具直出（--max-turns 1 --tools ""），由现有解析器与 Schema 严格校验。
         command = [
             *self._command_prefix(), "--host", "127.0.0.1", "--port", "0",
             "-p", "--output-format", "json",
-            "--json-schema", json.dumps(schema, ensure_ascii=False, separators=(",", ":")),
-            "--model", model, "--max-turns", "4", "--tools", "StructuredOutput",
+            "--model", model, "--max-turns", "1", "--tools", "",
             "--permission-mode", "dontAsk", "--no-session-persistence",
         ]
+        stdin_text = self._build_json_prompt(prompt, schema, required)
         started = time.monotonic()
         stdout, stderr, seconds = self._complete(
             command, cwd=cwd, on_process=on_process, timeout=timeout, started=started,
-            stdin_text=prompt, env_overrides=self.runtime_environment())
+            stdin_text=stdin_text, env_overrides=self.runtime_environment())
         envelope = self._parse_response(stdout, stderr)
         data = self._find_object(envelope, required)
         if not data:
