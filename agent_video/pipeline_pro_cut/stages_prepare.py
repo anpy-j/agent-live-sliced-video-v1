@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、一洗全文粗捞（pro-cut-wash1-v8 共享缓存）。"""
+"""爆款精剪（pro_cut）上游阶段：S1 共享缓存转写、S2 规则粗筛、一洗全文粗捞（pro-cut-wash1-v9 共享缓存）。"""
 from __future__ import annotations
 
 import copy
@@ -235,7 +235,7 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
                  timeline_extra: dict[str, Any] | None = None,
                  on_stage: StageCallback | None = None
                  ) -> tuple[list[dict[str, Any]], dict[str, Any], int, dict[str, Any]]:
-    """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v8）。"""
+    """执行爆款精剪 一洗｜全文粗捞（对应 judge 阶段，缓存 schema 为 pro-cut-wash1-v9）。"""
     s2_usable = sorted(
         [c for c in clauses if c.get("usable")],
         key=lambda c: (float(c["start"]), float(c["end"]), int(c["id"])),

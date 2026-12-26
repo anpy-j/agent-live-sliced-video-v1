@@ -270,7 +270,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v8")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v9")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -322,14 +322,14 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v8")
-            fp_v7 = pro_cut_cache.wash1_cache_key(
-                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v7",
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v9")
+            fp_v8 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v8",
             )
             fp_custom_pool = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", target_pool_seconds=(288, 396),
             )
-            self.assertNotEqual(fp_v7, fp_new)
+            self.assertNotEqual(fp_v8, fp_new)
             self.assertNotEqual(fp_custom_pool, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
@@ -1133,7 +1133,8 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertIn("【播放段 #1 | 合并 9.8s ⚠超9.5s硬红线 | 源 00:00–00:10", w3_prompt)
         self.assertIn("【播放段 #2 | 合并 9.2s ⚠超9.0s预警 | 源 00:30–00:39", w3_prompt)
         self.assertNotIn("01. [1|", w3_prompt)
-        self.assertIn("前 10 秒吸引力与承接", w3_prompt)
+        self.assertIn("前 10 秒吸引力、承接", w3_prompt)
+        self.assertIn("`hook` 与 `cta` 边界铁律", w3_prompt)
         self.assertIn("结构顺滑度", w3_prompt)
 
         # Deterministic 9.5s hard cap trims even an overlong multi-clause hook while strictly protecting hook first clause [1]
@@ -1382,7 +1383,7 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
                 )
             # Cut 1 sees natural time blocks + breath compensation 116-134s in Wash 2 & Wash 3
             self.assertIn("【自然语段块 @ 00:00-00:38】", w2_prompts[0])
-            self.assertIn("14–22 个扎实连贯段", w2_prompts[0])
+            self.assertIn("16–22 个扎实连贯播放段", w2_prompts[0])
             self.assertIn("116–134 秒", w2_prompts[0])
             self.assertIn("116–134s", w3_prompts[0])
 
@@ -1466,13 +1467,12 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         t_hints = pro_cut_selection.build_wash3_precheck_hints(tiny_w2, tiny_clauses, tiny_clauses)
         self.assertTrue(any(h["type"] == "fragmented_or_disordered" and h["severity"] == "P0" for h in t_hints), t_hints)
 
-        # 4) Deterministic micro-fragment cleanup: bridges <=1.5s weak fragment to <=1.2s clean neighbor; drops unbridgeable micro-filler
+        # 4) Deterministic micro-fragment cleanup: bridges <=1.55s fragment ONLY to Wash1-pool clean neighbor (<=1.2s); drops unbridgeable micro-filler
         micro_clauses = [
             {"id": 1, "start": 0.0, "end": 3.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
-            # id=10 (1.3s weak) has clean neighbor id=11 at gap 0.5s -> bridged!
+            # id=10 (1.3s weak) has clean IN-POOL Wash1 neighbor id=11 at gap 0.5s -> bridged!
             {"id": 10, "start": 20.0, "end": 21.3, "text": "正肩必须正肩", "usable": True},
-            {"id": 11, "start": 21.8, "end": 25.0, "text": "把肩线做得特别利落显瘦不显壮", "usable": False,
-             "reason": pro_cut_selection.WASH1_REJECT_REASON},
+            {"id": 11, "start": 21.8, "end": 25.0, "text": "把肩线做得特别利落显瘦不显壮", "usable": True},
             # id=20 (1.16s weak) has NO close neighbor -> dropped!
             {"id": 20, "start": 60.0, "end": 61.16, "text": "它是仿雕荣看到了吗", "usable": True},
             {"id": 30, "start": 90.0, "end": 94.0, "text": "穿一整个冬天不起球不粘毛", "usable": True},
@@ -1482,7 +1482,7 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             {"role": "selling_point", "topic": "肩型与细节", "ids": [10, 20, 30]},
         ]
         fixed_secs, fixed_ids, acts = pro_cut_selection.cleanup_isolated_micro_fragments(
-            secs, micro_clauses, target_seconds=(110.0, 130.0),
+            secs, micro_clauses, target_seconds=(110.0, 130.0), pool_ids={1, 10, 11, 20, 30},
         )
         self.assertEqual(fixed_ids, [1, 10, 11, 30])
         self.assertNotIn(20, fixed_ids)
@@ -1530,6 +1530,142 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         )
         self.assertEqual(clauses_latest1, [15, 25, 35])
         self.assertTrue(cinfo_latest1["sufficient_fresh_pool"])
+
+    def test_r3_micro_fragment_safety_boundary_and_size_stock_filter(self):
+        # 1) Compliance filter blocks live size self-report & stock/sold-out chatter without false-blocking real specs
+        blocked_live = [
+            "实话再给大家推荐一下我穿的是S的",
+            "我身上穿的是XL码姐妹们参考一下",
+            "小个子直接拍M码就可以",
+            "小的在哪里小的都卖网子是吧",
+            "这个色号已经卖完了没货了",
+            "最后3件抓紧拍余量不多了",
+        ]
+        for txt in blocked_live:
+            self.assertIsNotNone(pro_cut_compliance.check_pro_cut_compliance(txt), f"Must block: {txt}")
+
+        safe_specs = [
+            "1米5几小个子穿上去照样显高不压个子",
+            "衣长90几不超100厘米非常利落",
+            "零下30度去哈尔滨穿都完全不冷",
+            "大身用到的是70桑蚕丝三菱金线提花",
+            "穿进专柜毫无压力的万元级别质感",
+        ]
+        for txt in safe_specs:
+            self.assertIsNone(pro_cut_compliance.check_pro_cut_compliance(txt), f"Must allow: {txt}")
+
+        # 2) micro_fragment_repairs MUST NEVER resurrect Wash3-removed or non-Wash1 neighbors,
+        #    and deterministically drops unbridgeable <1.55s fragments when remaining total >= target_min - 4!
+        all_clauses = [
+            # Filler bulk segments to keep total around ~112s (target_min=110, safe drop threshold=106s)
+            {"id": 1, "start": 0.0, "end": 6.0, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 20.0, "end": 55.0, "text": "大身用到70桑蚕丝提花光泽非常细腻高级", "usable": True},
+            {"id": 3, "start": 70.0, "end": 105.0, "text": "宽松挺括版型微胖梨形穿上直接藏胯显瘦", "usable": True},
+            {"id": 4, "start": 120.0, "end": 155.0, "text": "法式蕾丝拼接混搭减龄又体面贵气", "usable": True},
+            # Case A: id=147 was explicitly deleted by Wash 3 -> MUST NEVER be resurrected to bridge id=148 (1.06s)!
+            {"id": 147, "start": 200.0, "end": 203.0, "text": "整件走线非常工整顺滑", "usable": True},
+            {"id": 148, "start": 203.2, "end": 204.26, "text": "穿上去很舒服", "usable": True},  # 1.06s < 1.55s -> dropped!
+            # Case B: id=47 is NOT in Wash 1 pool (usable=False / outside pool_ids) -> MUST NEVER bridge id=48 (0.82s)!
+            {"id": 47, "start": 250.0, "end": 252.5, "text": "小的在哪里小的都卖网子是吧", "usable": False,
+             "reason": pro_cut_selection.WASH1_REJECT_REASON},
+            {"id": 48, "start": 252.7, "end": 253.52, "text": "真好看啊", "usable": True},  # 0.82s < 1.55s -> dropped!
+            # Case C: id=60 (1.32s) has clean IN-POOL non-removed neighbor id=61 (gap 0.3s) -> safely bridged!
+            {"id": 60, "start": 300.0, "end": 301.32, "text": "细节非常考究", "usable": True},
+            {"id": 61, "start": 301.62, "end": 305.5, "text": "全手工拱针包边穿十年都不会变形", "usable": True},
+        ]
+        secs = [
+            {"role": "hook", "topic": "开头", "ids": [1]},
+            {"role": "selling_point", "topic": "核心卖点", "ids": [2, 3, 4, 148, 48, 60]},
+        ]
+        wash1_pool_ids = {1, 2, 3, 4, 147, 148, 48, 60, 61}
+        fixed_secs, fixed_ids, acts = pro_cut_selection.cleanup_isolated_micro_fragments(
+            secs, all_clauses,
+            target_seconds=(110.0, 130.0),
+            pool_ids=wash1_pool_ids,
+            removed_ids={147},
+        )
+        self.assertNotIn(147, fixed_ids)
+        self.assertNotIn(47, fixed_ids)
+        self.assertNotIn(148, fixed_ids)
+        self.assertNotIn(48, fixed_ids)
+        self.assertIn(60, fixed_ids)
+        self.assertIn(61, fixed_ids)
+        self.assertEqual(
+            [a["action"] for a in acts],
+            ["dropped_micro_fragment", "dropped_micro_fragment", "bridged_micro_fragment"],
+        )
+
+    def test_r3_too_many_segments_p0_dispersion_p0_and_hook_cta_boundaries(self):
+        # 1) >24 segments for 110-130s target triggers P0 too_many_segments
+        many_clauses = [
+            {"id": i, "start": i * 20.0, "end": i * 20.0 + 4.3,
+             "text": f"这件外套第{i}个核心工艺与面料亮点编号{i:02d}质感极佳", "usable": True}
+            for i in range(26)
+        ]
+        many_w2 = {
+            "main_product": "国风宋锦外套",
+            "sections": [
+                {"role": "hook", "topic": "超长开头", "ids": [0, 1, 2, 3]},  # 17.2s > 12s -> bad_section_structure!
+                {"role": "cta", "topic": "错放中间收口", "ids": [4, 5]},        # cta NOT last -> bad_section_structure!
+                {"role": "selling_point", "topic": "正文", "ids": list(range(6, 26))},
+            ],
+            "ordered_ids": list(range(26)),
+            "hook_ids": [0, 1, 2, 3],
+            "total_seconds": 111.8,
+            "hook_seconds": 17.2,
+        }
+        hints = pro_cut_selection.build_wash3_precheck_hints(
+            many_w2, many_clauses, many_clauses, target_seconds=(110.0, 130.0),
+        )
+        self.assertTrue(any(h["type"] == "too_many_segments" and h["severity"] == "P0" for h in hints), hints)
+        struct_hints = [h for h in hints if h["type"] == "bad_section_structure"]
+        self.assertEqual(len(struct_hints), 2, struct_hints)
+
+        # 2) Protective normalize_section_boundaries splits bloated hook (>12s), moves mid cta to end, and splits bloated cta (>15s)
+        norm_secs, norm_ids, norm_acts = pro_cut_selection.normalize_section_boundaries(
+            many_w2["sections"], many_clauses,
+        )
+        self.assertEqual(norm_secs[0]["role"], "hook")
+        self.assertEqual(norm_secs[0]["ids"], [0, 1])  # 8.6s <= 10s
+        self.assertEqual(norm_secs[-1]["role"], "cta")
+        self.assertEqual(norm_secs[-1]["ids"], [4, 5])  # mid cta moved to end!
+        self.assertTrue(any(a["action"] == "split_bloated_hook_section" for a in norm_acts))
+        self.assertTrue(any(a["action"] == "moved_mid_cta_to_end" for a in norm_acts))
+
+        # Bloated final CTA (21.5s across 5 clips) splits into styling + 2-clip cta (<=12s)
+        bloated_cta_secs = [
+            {"role": "hook", "topic": "开头", "ids": [0]},
+            {"role": "cta", "topic": "超长收口", "ids": [1, 2, 3, 4, 5]},
+        ]
+        b_secs, b_ids, b_acts = pro_cut_selection.normalize_section_boundaries(bloated_cta_secs, many_clauses)
+        self.assertEqual([s["role"] for s in b_secs], ["hook", "styling", "cta"])
+        self.assertEqual(b_secs[-1]["ids"], [4, 5])  # 8.6s <= 12s
+        self.assertEqual(b_ids, [0, 1, 2, 3, 4, 5])
+        self.assertTrue(any(a["action"] == "split_bloated_cta_section" for a in b_acts))
+
+        # 3) Dispersion across >=3 non-adjacent runs and adjacent/near-adjacent high overlap both upgrade to P0!
+        disp_clauses = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 20.0, "end": 24.0, "text": "里面做了得容的保暖又亲肤", "usable": True},
+            {"id": 3, "start": 40.0, "end": 44.0, "text": "全手工切割分割线做工非常重工", "usable": True},
+            {"id": 4, "start": 60.0, "end": 64.0, "text": "我们给到的是德荣面料更板正", "usable": True},
+            {"id": 5, "start": 80.0, "end": 84.0, "text": "经典直筒廓形藏胯遮小腹超显瘦", "usable": True},
+            {"id": 6, "start": 100.0, "end": 104.0, "text": "短容底容紧密实一点都不显胖", "usable": True},
+        ]
+        disp_w2 = {
+            "main_product": "红色拼色德绒正肩卫衣",
+            "sections": [{"role": "hook", "topic": "开头", "ids": [1]},
+                         {"role": "selling_point", "topic": "正文", "ids": [2, 3, 4, 5, 6]}],
+            "ordered_ids": [1, 2, 3, 4, 5, 6],
+            "hook_ids": [1],
+            "total_seconds": 23.5,
+            "hook_seconds": 3.5,
+        }
+        disp_hints = pro_cut_selection.build_wash3_precheck_hints(disp_w2, disp_clauses, disp_clauses)
+        self.assertTrue(
+            any(h["type"] == "repetition" and h["severity"] == "P0" and "德绒" in h["message"] for h in disp_hints),
+            disp_hints,
+        )
 
     def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
         clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]

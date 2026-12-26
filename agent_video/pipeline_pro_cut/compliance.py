@@ -53,11 +53,23 @@ _SUPERLATIVE_RE = re.compile(
     r")"
 )
 
-# 4) 明显直播间加库存/报销量话术
+# 4) 明显直播间加库存/售罄/报销量与尺码自报话术（绝不误杀 1米5几小个子 / 90几不超100厘米 / 零下30度 / 70桑蚕丝 / 万元级别）
 _LIVE_STOCK_RE = re.compile(
     r"(?:"
-    r"再帮我加\s*\d+\s*[条件双]|最多给到\s*\d+\s*件|马上\s*\d+\s*件了|都\s*\d+\s*多件了"
+    r"再帮我加\s*\d+\s*[条件双]|最多给到\s*\d+\s*件|马上\s*\d+\s*件了|都\s*\d+\s*多件了|"
+    r"(?:都)?卖完了|卖完啦|卖网子|没货了|断货了|断码了|已售罄|售罄|"
+    r"最后\s*[一二两三四五六七八九十\d]+\s*[条件双单波]|"
+    r"(?:还有|只剩|剩余)\s*(?:最后)?\s*[一二两三四五六七八九十\d]+\s*[条件双单]|"
+    r"余量(?:不多|很少|有限|告急|只剩)?"
     r")"
+)
+
+_LIVE_SIZE_SELF_REPORT_RE = re.compile(
+    r"(?:"
+    r"我(?:身上|今天|现在|目前)?穿的是\s*(?:(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)(?:码|的|呀|啊|$|[^A-Za-z0-9])|[一二三四五六七八九十\d]+\s*码|均码|大码|小码|中码)|"
+    r"(?:^|[^A-Za-z0-9])(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)\s*码"
+    r")",
+    re.IGNORECASE,
 )
 
 # 5) 直播间串场开场白（禁止做 Hook）
@@ -79,7 +91,9 @@ def check_pro_cut_compliance(text: str) -> str | None:
     if _SUPERLATIVE_RE.search(masked):
         return "命中广告法极限词"
     if _LIVE_STOCK_RE.search(masked):
-        return "命中直播间库存/销量场控"
+        return "命中直播间库存/售罄/销量场控"
+    if _LIVE_SIZE_SELF_REPORT_RE.search(masked):
+        return "命中直播间尺码自报/尺码答疑"
     return None
 
 

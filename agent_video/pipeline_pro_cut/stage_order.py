@@ -39,6 +39,7 @@ from .selection import (
     is_redundant_replenish_candidate,
     is_weak_or_dangling_opening,
     merge_contiguous_clauses,
+    normalize_section_boundaries,
     repair_bad_opening_connector,
     repair_severe_repetitions,
     repair_truncated_run_tails,
@@ -392,8 +393,15 @@ def run_s4_order(clauses: list[dict[str, Any]],
     )
     if rep_guard_actions:
         wash3_report.setdefault("p0_guard_actions", []).extend(rep_guard_actions)
+    wash1_pool_ids = set(pool_by_id.keys())
+    explicitly_removed_ids: set[int] = {int(x) for x in (wash3_report.get("removed_ids") or [])}
     final_sections, final_ordered_ids, micro_fragment_repairs = cleanup_isolated_micro_fragments(
-        final_sections, clauses, target_seconds=target_seconds, max_gap=contiguous_merge_gap,
+        final_sections,
+        clauses,
+        target_seconds=target_seconds,
+        max_gap=contiguous_merge_gap,
+        pool_ids=wash1_pool_ids,
+        removed_ids=explicitly_removed_ids,
     )
     if micro_fragment_repairs:
         wash3_report.setdefault("p0_guard_actions", []).extend(micro_fragment_repairs)
@@ -464,6 +472,27 @@ def run_s4_order(clauses: list[dict[str, Any]],
         hard_max_seconds=OVERLONG_HARD_CAP_SECONDS,
         target_cap_seconds=8.5,
         max_gap=contiguous_merge_gap,
+    )
+
+    # 终审后二次微碎段收口（严禁拉回三洗/瘦身/硬上限已删句或非 Wash1 句）+ hook/cta 区块边界保护性归一化
+    if isinstance(overlong_slim_report, dict):
+        explicitly_removed_ids.update(int(x) for x in (overlong_slim_report.get("dropped_ids") or []))
+    for act in hard_cap_actions:
+        explicitly_removed_ids.update(int(x) for x in (act.get("removed_ids") or []))
+    final_sections, final_ordered_ids, post_cap_micro = cleanup_isolated_micro_fragments(
+        final_sections,
+        clauses,
+        target_seconds=target_seconds,
+        max_gap=contiguous_merge_gap,
+        pool_ids=wash1_pool_ids,
+        removed_ids=explicitly_removed_ids,
+    )
+    if post_cap_micro:
+        micro_fragment_repairs.extend(post_cap_micro)
+        wash3_report.setdefault("p0_guard_actions", []).extend(post_cap_micro)
+
+    final_sections, final_ordered_ids, section_boundary_repairs = normalize_section_boundaries(
+        final_sections, clauses, max_gap=contiguous_merge_gap,
     )
 
     hook_ids = list(final_sections[0]["ids"]) if final_sections else []
@@ -555,6 +584,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         "chronology_fixes": w2_chrono_fixes + final_chrono_fixes,
         "truncated_tail_repairs": tail_repairs,
         "micro_fragment_repairs": micro_fragment_repairs,
+        "section_boundary_repairs": section_boundary_repairs,
         "order_compliance_blocked": order_compliance_blocked,
         "filler_cleanup": cleanup,
         "edit_history": {

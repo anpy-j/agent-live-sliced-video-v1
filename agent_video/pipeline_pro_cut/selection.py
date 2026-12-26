@@ -179,10 +179,11 @@ def _normalize_sections(raw_sections: Any,
             sections[0]["ids"] = first_ids[1:]
             sections.insert(0, {"role": "hook", "topic": "亮品开头", "ids": [first_ids[0]]})
 
+    has_final_cta = bool(sections and sections[-1]["role"] == "cta")
     for idx in range(1, len(sections)):
         if sections[idx]["role"] == "hook":
             sections[idx]["role"] = "selling_point"
-        if sections[idx]["role"] == "cta" and idx < len(sections) - 1:
+        if sections[idx]["role"] == "cta" and idx < len(sections) - 1 and has_final_cta:
             sections[idx]["role"] = "styling"
 
     ordered_ids = [cid for sec in sections for cid in sec["ids"]]
@@ -317,11 +318,13 @@ def apply_wash3_review(data: dict[str, Any],
             )
             p0_actions.extend(rep_actions)
         if "fragmented_or_disordered" in p0_types:
+            pool_id_set = {int(c["id"]) for c in pool_clauses} if pool_clauses is not None else None
             guarded_sections, guarded_ids, micro_actions = cleanup_isolated_micro_fragments(
                 guarded_sections,
                 check_clauses,
                 target_seconds=target_seconds,
                 max_gap=max_gap,
+                pool_ids=pool_id_set,
             )
             p0_actions.extend(micro_actions)
 
@@ -1297,6 +1300,8 @@ def detect_cross_segment_repetitions(merged_clips: list[dict[str, Any]],
                 pair_labels[(i, j)] = named_specs or shared_specs
             if j == i + 1 and (r_jaccard >= 0.35 or same_subtopic):
                 adjacent_pairs.append((i, j))
+            elif j == i + 2 and (c_jaccard >= 0.35 or (c_overlap >= 0.55 and c_inter >= 4)):
+                adjacent_pairs.append((i, j))
 
     # 连通分量聚类
     visited: set[int] = set()
@@ -1402,12 +1407,14 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
                                      all_clauses: list[dict[str, Any]],
                                      *,
                                      target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
-                                     max_micro_seconds: float = 1.5,
+                                     max_micro_seconds: float = 1.55,
                                      bridge_max_gap: float = 1.2,
                                      max_merged_seconds: float = 9.0,
-                                     max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                                     max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP,
+                                     pool_ids: set[int] | None = None,
+                                     removed_ids: set[int] | None = None
                                      ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
-    """三洗后确定性孤立微碎段清理兜底：对 <=1.5s 弱口水/悬空孤立段优先 1.2s 内自然桥接（<=9.0s），否则在时长安全时剔除。"""
+    """三洗后确定性孤立微碎段清理兜底：仅允许桥接 Wash 1 干货池内、未被三洗/瘦身删除且安全合规的紧邻句；否则在总时长安全时直接剔除 <1.55s 孤立碎段。"""
     if not sections or not all_clauses:
         return copy.deepcopy(sections), [int(cid) for s in sections for cid in s["ids"]], []
 
@@ -1428,13 +1435,21 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
     target_min = min(float(target_seconds[0]), float(target_seconds[1]))
     running_total = sum(_duration(by_id[cid]) for cid in ordered)
     used_ids = set(ordered)
+    allowed_pool = {int(x) for x in pool_ids} if pool_ids is not None else None
+    blocked_removed = {int(x) for x in removed_ids} if removed_ids is not None else set()
 
     def _neighbor_ok(cand: dict[str, Any]) -> bool:
         cid = int(cand["id"])
-        if cid in used_ids or not _is_s2_usable_and_compliant(cand):
+        if cid in used_ids or cid in blocked_removed:
+            return False
+        # 严格禁止从 S2 坟墓拉回不在 Wash 1 干货池的句子！
+        if allowed_pool is not None:
+            if cid not in allowed_pool:
+                return False
+        elif not cand.get("usable"):
             return False
         txt = str(cand.get("text") or "").strip()
-        if not txt:
+        if not txt or check_pro_cut_compliance(txt) is not None:
             return False
         if (is_bloated_or_live_filler(txt) is not None
                 or _LIVE_ORDER_PUSH_RE.search(txt)
@@ -1448,10 +1463,8 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
     micro_ids: list[int] = []
     for clip in merged_clips:
         members = [int(m) for m in (clip.get("members") or [clip["id"]])]
-        if len(members) == 1 and _duration(clip) <= max_micro_seconds + 1e-6:
-            cid = members[0]
-            if _is_weak_micro_fragment(str(clip.get("text") or "")):
-                micro_ids.append(cid)
+        if len(members) == 1 and _duration(clip) < max_micro_seconds - 1e-6:
+            micro_ids.append(members[0])
 
     if not micro_ids:
         return working, ordered, []
@@ -1472,9 +1485,8 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
             rank = rank_by_id.get(cid)
             bridged = False
 
-            # 优先尝试与紧邻后句或前句（间隔 <= bridge_max_gap）自然桥接且合并后 <= max_merged_seconds
+            # 优先尝试与 Wash 1 池内未被删且安全合规的紧邻后句/前句（间隔 <= bridge_max_gap）自然桥接且合并后 <= max_merged_seconds
             if rank is not None:
-                # 1) 优先向后桥接
                 if rank + 1 < len(sorted_all):
                     nxt = sorted_all[rank + 1]
                     gap_after = float(nxt["start"]) - float(clause["end"])
@@ -1495,7 +1507,6 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
                             "merged_seconds": round(merged_span, 2),
                         })
                         bridged = True
-                # 2) 次选向前桥接
                 if not bridged and rank - 1 >= 0:
                     prv = sorted_all[rank - 1]
                     gap_before = float(clause["start"]) - float(prv["end"])
@@ -1520,11 +1531,16 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
             if bridged:
                 continue
 
-            # 无法自然桥接：在总时长安全时剔除孤立微碎废句（绝不清空整片）
+            # 无法安全桥接：总时长剔除后仍 >= target_min - 4 时确定性直接剔除 <1.55s 孤立微碎段；
+            # 短素材时仅对弱口水微碎段且非唯一段执行安全剔除
             remaining_count = len(used_ids) - 1
             safe_to_drop = remaining_count >= 1 and (
-                (running_total >= target_min and running_total - dur >= target_min - 1.0)
-                or (running_total < target_min and remaining_count >= 2 and dur <= max_micro_seconds + 1e-6)
+                (running_total - dur >= target_min - 4.0 - 1e-6)
+                or (
+                    running_total < target_min - 4.0
+                    and remaining_count >= 2
+                    and _is_weak_micro_fragment(str(clause.get("text") or ""))
+                )
             )
             if safe_to_drop:
                 used_ids.discard(cid)
@@ -1544,6 +1560,101 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
     if not new_sections:
         return working, ordered, []
     return new_sections, [int(cid) for s in new_sections for cid in s["ids"]], actions
+
+
+def normalize_section_boundaries(sections: list[dict[str, Any]],
+                                 all_clauses: list[dict[str, Any]],
+                                 *,
+                                 max_hook_section_seconds: float = 12.0,
+                                 target_hook_section_seconds: float = 10.0,
+                                 max_cta_section_seconds: float = 15.0,
+                                 target_cta_section_seconds: float = 12.0,
+                                 max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP
+                                 ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
+    """最终保护性区块边界归一化：拆分过长 hook(>12s)/cta(>15s)，并将错放中间的 cta 纠正至片尾。"""
+    if not sections or not all_clauses:
+        return copy.deepcopy(sections), [int(cid) for s in sections for cid in s["ids"]], []
+
+    by_id = {int(c["id"]): c for c in all_clauses}
+    working = copy.deepcopy(sections)
+    actions: list[dict[str, Any]] = []
+
+    def _sec_duration(sec: dict[str, Any]) -> float:
+        return round(sum(_duration(by_id[cid]) for cid in sec["ids"] if cid in by_id), 2)
+
+    # 1) 拆分过长 hook 区块（> 12s 且包含 >=2 个合并播放段）：前 1-2 个播放段（<=10s）留作 hook，其余转正文承接
+    if working and working[0]["role"] == "hook":
+        hook_dur = _sec_duration(working[0])
+        if hook_dur > max_hook_section_seconds + 1e-6:
+            hook_clips = merge_contiguous_clauses(working[0]["ids"], all_clauses, max_gap=max_gap)
+            if len(hook_clips) >= 2:
+                kept_hook_ids: list[int] = list(hook_clips[0]["members"])
+                acc = _duration(hook_clips[0])
+                split_idx = 1
+                if (split_idx < len(hook_clips)
+                        and acc + _duration(hook_clips[split_idx]) <= target_hook_section_seconds + 1e-6):
+                    kept_hook_ids.extend(hook_clips[split_idx]["members"])
+                    split_idx += 1
+                overflow_ids = [cid for clip in hook_clips[split_idx:] for cid in clip["members"]]
+                if overflow_ids:
+                    working[0]["ids"] = kept_hook_ids
+                    working.insert(1, {"role": "selling_point", "topic": "核心卖点承接", "ids": overflow_ids})
+                    actions.append({
+                        "action": "split_bloated_hook_section",
+                        "orig_seconds": hook_dur,
+                        "new_hook_ids": kept_hook_ids,
+                        "moved_to_body_ids": overflow_ids,
+                    })
+
+    # 2) 错放中间的 cta 保护性纠正：若片尾尚无 cta 且该 cta <= 15s，整体移至全片最后；否则仅降级为 styling
+    has_final_cta = bool(working and working[-1]["role"] == "cta")
+    mid_cta_indices = [idx for idx in range(1, len(working) - 1) if working[idx]["role"] == "cta"]
+    if mid_cta_indices:
+        if not has_final_cta and len(mid_cta_indices) == 1 and _sec_duration(working[mid_cta_indices[0]]) <= max_cta_section_seconds + 1e-6:
+            mid_idx = mid_cta_indices[0]
+            cta_sec = working.pop(mid_idx)
+            working.append(cta_sec)
+            actions.append({
+                "action": "moved_mid_cta_to_end",
+                "from_index": mid_idx,
+                "cta_ids": list(cta_sec["ids"]),
+            })
+        else:
+            for mid_idx in mid_cta_indices:
+                working[mid_idx]["role"] = "styling"
+                actions.append({
+                    "action": "relabeled_mid_cta_to_styling",
+                    "index": mid_idx,
+                    "ids": list(working[mid_idx]["ids"]),
+                })
+
+    # 3) 拆分过长 cta 区块（> 15s 且包含 >=2 个合并播放段）：保留最后 1-2 个播放段（<=12s）为 cta，前段转穿搭/场景
+    if len(working) >= 2 and working[-1]["role"] == "cta":
+        cta_dur = _sec_duration(working[-1])
+        if cta_dur > max_cta_section_seconds + 1e-6:
+            cta_clips = merge_contiguous_clauses(working[-1]["ids"], all_clauses, max_gap=max_gap)
+            if len(cta_clips) >= 2:
+                kept_tail_clips = [cta_clips[-1]]
+                acc = _duration(cta_clips[-1])
+                split_pos = len(cta_clips) - 1
+                if (split_pos - 1 >= 1
+                        and acc + _duration(cta_clips[split_pos - 1]) <= target_cta_section_seconds + 1e-6):
+                    kept_tail_clips.insert(0, cta_clips[split_pos - 1])
+                    split_pos -= 1
+                leading_ids = [cid for clip in cta_clips[:split_pos] for cid in clip["members"]]
+                tail_ids = [cid for clip in kept_tail_clips for cid in clip["members"]]
+                if leading_ids and tail_ids:
+                    working[-1]["ids"] = tail_ids
+                    working.insert(len(working) - 1, {"role": "styling", "topic": "穿搭场景", "ids": leading_ids})
+                    actions.append({
+                        "action": "split_bloated_cta_section",
+                        "orig_seconds": cta_dur,
+                        "moved_to_styling_ids": leading_ids,
+                        "new_cta_ids": tail_ids,
+                    })
+
+    ordered = [int(cid) for s in working for cid in s["ids"]]
+    return working, ordered, actions
 
 
 def detect_structural_jump_cuts(merged_clips: list[dict[str, Any]],
@@ -2013,8 +2124,65 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 ),
             })
 
+    # 1b) hook / cta 区块边界结构预警（hook >12s、cta 不在最后、cta >15s）
+    w2_sections = wash2_result.get("sections") or []
+    if w2_sections:
+        if w2_sections[0].get("role") == "hook":
+            hook_sec_dur = round(sum(_duration(by_id[cid]) for cid in w2_sections[0].get("ids") or [] if cid in by_id), 1)
+            if hook_sec_dur > 12.0 + 1e-6:
+                hints.append({
+                    "severity": "WARN",
+                    "type": "bad_section_structure",
+                    "affected_ids": list(w2_sections[0].get("ids") or []),
+                    "message": (
+                        f"hook 区块总时长 {hook_sec_dur:.1f}s > 12s（严禁把 20–30s 正文全塞进 hook），"
+                        "请只留开篇 1–2 个王炸抓手播放段（3–10s），其余卖点展开归入 selling_point/scene/proof"
+                    ),
+                })
+        for s_idx, sec in enumerate(w2_sections):
+            if sec.get("role") != "cta":
+                continue
+            cta_ids = list(sec.get("ids") or [])
+            cta_dur = round(sum(_duration(by_id[cid]) for cid in cta_ids if cid in by_id), 1)
+            if s_idx < len(w2_sections) - 1:
+                hints.append({
+                    "severity": "WARN",
+                    "type": "bad_section_structure",
+                    "affected_ids": cta_ids,
+                    "message": (
+                        f"cta 区块位于第 {s_idx + 1}/{len(w2_sections)} 块（不在全片最后），后面又挂了正文段，"
+                        "请将收口金句移至全片最后一个 section 并只留 1–2 个收口播放段（3–12s）"
+                    ),
+                })
+            elif cta_dur > 15.0 + 1e-6:
+                hints.append({
+                    "severity": "WARN",
+                    "type": "bad_section_structure",
+                    "affected_ids": cta_ids,
+                    "message": (
+                        f"cta 区块总时长 {cta_dur:.1f}s > 15s，请只保留最后 1–2 个收口金句播放段（3–12s），"
+                        "其余正文归入 selling_point/styling 区块"
+                    ),
+                })
+
     # 2) 模拟合并后检查超长段（>9.5s 标 P0 硬上限；>9.0s 或 >=5 句且 >8.5s 标 WARN 预警）
     merged_clips = merge_contiguous_clauses(ordered_ids, all_clauses, max_gap=max_gap)
+
+    # 2a) 长素材过碎/段数过多 P0 门禁（目标 >=90s 且 >24 段，或 >22 段且均长 <4.2s）
+    target_mid = (low_target + high_target) / 2.0
+    if target_mid >= 90.0 - 1e-6 and merged_clips:
+        avg_seg_dur = sum(_duration(c) for c in merged_clips) / len(merged_clips)
+        if len(merged_clips) > 24 or (len(merged_clips) > 22 and avg_seg_dur < 4.2 - 1e-6):
+            short_seg_ids = [int(c["id"]) for c in merged_clips if _duration(c) < 2.8][:8]
+            hints.append({
+                "severity": "P0",
+                "type": "too_many_segments",
+                "affected_ids": short_seg_ids or [int(c["id"]) for c in merged_clips[:6]],
+                "message": (
+                    f"全片合并播放段多达 {len(merged_clips)} 段（均长 {avg_seg_dur:.1f}s），明显偏碎！"
+                    "请把零碎 1–2s 孤句替换/合并为干货池里更完整的 4–8.5s 连贯语段，压回 16–22 个扎实连贯段"
+                ),
+            })
     overlong_items = find_overlong_clips(
         merged_clips,
         max_seconds=OVERLONG_PRECHECK_SECONDS,
@@ -2156,14 +2324,18 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 ),
             })
         else:
+            pos_label = "相邻" if abs(alert["seg_nums"][1] - alert["seg_nums"][0]) == 1 else "近邻"
             hints.append({
-                "severity": "INFO",
+                "severity": "P0",
                 "type": "repetition",
                 "affected_ids": alert["clip_ids"],
-                "message": f"相邻段 [{alert['clip_ids'][0]}]↔[{alert['clip_ids'][1]}] 卖点重合度较高，请核查是否留最强一段即可",
+                "message": (
+                    f"{pos_label}播放段 段{alert['seg_nums'][0]}([{alert['clip_ids'][0]}])↔段{alert['seg_nums'][1]}([{alert['clip_ids'][1]}]) 语义高度重合，"
+                    "请核查：① 若讲不同维度则归拢衔接；② 若几乎复述同一卖点则只留最强 1 段"
+                ),
             })
 
-    # 5) 拼音归一化非主语卖点词跨段频次/分散核查提醒（主语词白名单豁免，绝不机械硬删；与跨段聚类高度重合时不重复刷屏）
+    # 5) 拼音归一化非主语卖点词跨段频次/分散核查提醒（主语词白名单豁免，绝不机械硬删；分散 >=3 个不相邻区间升为 P0）
     cross_rep_sets = [set(a["clip_ids"]) for a in rep_alerts if a["kind"] == "cross_segment"]
     disp_alerts = detect_selling_point_dispersion(merged_clips, main_product=main_product)
     for d in disp_alerts:
@@ -2171,8 +2343,9 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
         if any(d_set.issubset(cs) or (d["source"] == "pinyin_auto" and len(d_set & cs) / max(1, len(d_set)) >= 0.75) for cs in cross_rep_sets):
             continue
         seg_label = "/".join(f"段{s}(ID {cid})" for s, cid in zip(d["seg_nums"], d["clip_ids"]))
+        disp_severity = "P0" if int(d.get("non_adjacent_runs") or 0) >= 3 else "WARN"
         hints.append({
-            "severity": "WARN",
+            "severity": disp_severity,
             "type": "repetition",
             "affected_ids": d["clip_ids"],
             "message": (
