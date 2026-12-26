@@ -270,7 +270,7 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
                 self.assertEqual(len(wash1_calls), 1)
                 self.assertFalse(m1["cache"]["s1"]["hit"])
                 self.assertFalse(m1["cache"]["s3"]["hit"])
-                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v6")
+                self.assertEqual(m1["cache"]["s3"]["schema_version"], "pro-cut-wash1-v7")
 
                 # Job 2: same source + product + model -> S1 & Wash 1 BOTH HIT!
                 m2 = pro_cut_run.run_pipeline(
@@ -322,14 +322,14 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
             fp_new = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v",
             )
-            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v6")
-            fp_v5 = pro_cut_cache.wash1_cache_key(
-                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v5",
+            self.assertEqual(pro_cut_cache.WASH1_SCHEMA_VERSION, "pro-cut-wash1-v7")
+            fp_v6 = pro_cut_cache.wash1_cache_key(
+                clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", schema_version="pro-cut-wash1-v6",
             )
             fp_custom_pool = pro_cut_cache.wash1_cache_key(
                 clauses, pinyin, None, ai_cfg, vocab_fingerprint="v", target_pool_seconds=(288, 396),
             )
-            self.assertNotEqual(fp_v5, fp_new)
+            self.assertNotEqual(fp_v6, fp_new)
             self.assertNotEqual(fp_custom_pool, fp_new)
             self.assertNotEqual(fp_old, fp_new)
             loaded, hit_path = pro_cut_cache.load_wash1_cache(
@@ -416,14 +416,19 @@ class Module2Wash2Wash3AndAntiCollisionTest(unittest.TestCase):
                     call_fn=fake_ai_round1, model="test-model", target_seconds=(110.0, 130.0),
                     plugins={"filler": False, "breath": False}, wash1_meta=wash1_meta, job_id="job1",
                 )
-            # Round 1 must NOT lock "身材痛点" and must inject dynamic 110-130s target + short-pool notice + 20-35 pacing
+            # Round 1 must NOT lock "身材痛点" or push mechanical 20-35 clip KPI; must enforce story-flow + 110-130s + merged Wash 3 playback view
             self.assertEqual(res1["angle"], "自动选优")
             self.assertIn("110–130 秒", prompts_seen[0])
-            self.assertIn("20–35", prompts_seen[0])
+            self.assertIn("起 → 承 → 转 → 合", prompts_seen[0])
+            self.assertIn("第 2 段必须直接紧扣 Hook", prompts_seen[0])
+            self.assertIn("≤ 9.5 秒", prompts_seen[0])
+            self.assertNotIn("20–35", prompts_seen[0])
             self.assertIn("宁缺毋滥", prompts_seen[0])
             self.assertNotIn("80–100", prompts_seen[0])
             self.assertIn("110–130s", prompts_seen[1])
-            self.assertIn("20–35 个 2–8s", prompts_seen[1])
+            self.assertIn("【播放段 #1 | 合并 8.5s | 源 00:00–00:08", prompts_seen[1])
+            self.assertIn("播放段 #2 有没有顺着 #1 往下接", prompts_seen[1])
+            self.assertNotIn("20–35", prompts_seen[1])
             self.assertNotIn("80–100", prompts_seen[1])
             self.assertIn("不硬锁“身材痛点”", prompts_seen[0])
             self.assertEqual(res1["ordered_ids"], [0, 1, 2, 5, 6])
@@ -442,6 +447,7 @@ class Module2Wash2Wash3AndAntiCollisionTest(unittest.TestCase):
                 if schema is pro_cut_prompts.WASH2_SCHEMA:
                     w2_calls += 1
                     self.assertIn("[0]", prompt)
+                    self.assertIn("全新的高吸引力种草切入角度", prompt)
                     if w2_calls == 1:
                         return {
                             "main_product": "皇室婴驼毛大衣",
@@ -1026,16 +1032,16 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             self.assertEqual(res["ordered_ids"], [1, 13, 20])
             self.assertTrue(all(c["end"] - c["start"] <= 10.0 for c in res["selected_candidates"]))
 
-        # 5) Deterministic hard cap trims bloated sub-clauses first when LLM slimming fails
+        # 5) Deterministic hard cap trims bloated sub-clauses first when LLM slimming fails (strict <= 9.5s)
         capped_secs, capped_ids, cap_acts = pro_cut_selection.enforce_clip_duration_cap(
             [{"role": "hook", "topic": "开头", "ids": [1]},
              {"role": "selling_point", "topic": "原色", "ids": [10, 11, 12, 13]}],
-            bloated_clauses, hard_max_seconds=10.0, target_cap_seconds=9.0,
+            bloated_clauses, hard_max_seconds=9.5, target_cap_seconds=8.5,
         )
         self.assertTrue(cap_acts)
         self.assertIn(13, capped_ids)
         capped_clips = pro_cut_selection.merge_contiguous_clauses(capped_ids, bloated_clauses)
-        self.assertTrue(all(c["end"] - c["start"] <= 10.0 for c in capped_clips))
+        self.assertTrue(all(c["end"] - c["start"] <= 9.5 for c in capped_clips))
 
     def test_cross_segment_non_adjacent_repetition_detection_and_multi_dimension_clean(self):
         # 3 non-adjacent segments (ids 20, 40, 60) all repeating micron fineness comparison (>28s total)
@@ -1089,6 +1095,132 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         }
         diverse_hints = pro_cut_selection.build_wash3_precheck_hints(diverse_w2, diverse, diverse)
         self.assertEqual([h for h in diverse_hints if h["type"] == "repetition"], [])
+
+    def test_story_flow_prompts_short_fragments_jump_cuts_9_5s_cap_and_severe_rep_guard(self):
+        # 1) Overlong 9.2s triggers WARN precheck; 9.8s triggers P0 + Wash 3 inline badge + hard cap <= 9.5s (even in Hook!)
+        clauses_cap = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 3.7, "end": 6.8, "text": "深红压浅红所以上身特别显白不俗气", "usable": True},
+            {"id": 3, "start": 7.0, "end": 9.8, "text": "整件衣服走线和领口都做得非常板正", "usable": True},  # 1+2+3 = 9.8s > 9.5s!
+            {"id": 10, "start": 30.0, "end": 34.5, "text": "里面做了德绒穿上去贴肤暖和又不显壮", "usable": True},
+            {"id": 11, "start": 34.7, "end": 39.2, "text": "冬天控温自发热一件就能顶两件穿", "usable": True},  # 10+11 = 9.2s (WARN >9.0s, <=9.5s)
+        ]
+        w2_cap = {
+            "main_product": "红色拼色德绒正肩卫衣",
+            "sections": [
+                {"role": "hook", "topic": "超长王炸钩子", "ids": [1, 2, 3]},
+                {"role": "selling_point", "topic": "德绒保暖", "ids": [10, 11]},
+            ],
+            "ordered_ids": [1, 2, 3, 10, 11],
+            "hook_ids": [1, 2, 3],
+            "total_seconds": 19.0,
+            "hook_seconds": 9.8,
+        }
+        hints_cap = pro_cut_selection.build_wash3_precheck_hints(w2_cap, clauses_cap, clauses_cap)
+        overlong_hints = [h for h in hints_cap if h["type"] == "overlong_segment"]
+        self.assertEqual(len(overlong_hints), 2)
+        self.assertEqual(overlong_hints[0]["severity"], "P0")
+        self.assertEqual(overlong_hints[1]["severity"], "WARN")
+
+        # Wash 3 prompt renders actual merged playback segments with timestamps & warning flags (no "01. [id|" prefix)
+        w3_prompt = pro_cut_prompts.build_wash3_prompt(
+            w2_cap, {c["id"]: c for c in clauses_cap}, [], (110.0, 130.0), all_clauses=clauses_cap,
+        )
+        self.assertIn("【播放段 #1 | 合并 9.8s ⚠超9.5s硬红线 | 源 00:00–00:10", w3_prompt)
+        self.assertIn("【播放段 #2 | 合并 9.2s ⚠超9.0s预警 | 源 00:30–00:39", w3_prompt)
+        self.assertNotIn("01. [1|", w3_prompt)
+        self.assertIn("前 10 秒吸引力与承接", w3_prompt)
+        self.assertIn("结构顺滑度", w3_prompt)
+
+        # Deterministic 9.5s hard cap trims even an overlong multi-clause hook while strictly protecting hook first clause [1]
+        capped_secs, capped_ids, cap_acts = pro_cut_selection.enforce_clip_duration_cap(
+            w2_cap["sections"], clauses_cap,
+        )
+        self.assertTrue(cap_acts)
+        self.assertEqual(capped_ids[0], 1)
+        capped_merged = pro_cut_selection.merge_contiguous_clauses(capped_ids, clauses_cap)
+        self.assertTrue(all(c["end"] - c["start"] <= 9.5 + 1e-6 for c in capped_merged), capped_merged)
+
+        # 2) Isolated <1.8s short fragments (>=4 across video) & structural back-and-forth jump cuts trigger hints
+        jumpy_clauses = [
+            {"id": 1, "start": 5.0, "end": 8.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 600.0, "end": 601.3, "text": "正肩必须正肩", "usable": True},
+            {"id": 3, "start": 100.0, "end": 101.4, "text": "你们看一下里面的德绒", "usable": True},
+            {"id": 4, "start": 900.0, "end": 903.5, "text": "全手工切割分割线做工极其考究", "usable": True},
+            {"id": 5, "start": 200.0, "end": 201.5, "text": "领子不勒脖子", "usable": True},
+            {"id": 6, "start": 1100.0, "end": 1103.5, "text": "底摆直筒设计遮住小肚子完全不显胖", "usable": True},
+            {"id": 7, "start": 300.0, "end": 301.2, "text": "特别显白耐看", "usable": True},
+            {"id": 8, "start": 1300.0, "end": 1303.8, "text": "过年走亲戚日常搭大衣都巨高级", "usable": True},
+        ]
+        jumpy_w2 = {
+            "main_product": "红色拼色德绒正肩卫衣",
+            "sections": [
+                {"role": "hook", "topic": "王炸开头", "ids": [1]},
+                {"role": "selling_point", "topic": "零碎拼凑", "ids": [2, 3, 4, 5, 6, 7, 8]},
+            ],
+            "ordered_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "hook_ids": [1],
+            "total_seconds": 19.7,
+            "hook_seconds": 3.5,
+        }
+        jumpy_hints = pro_cut_selection.build_wash3_precheck_hints(jumpy_w2, jumpy_clauses, jumpy_clauses)
+        frag_msgs = [h["message"] for h in jumpy_hints if h["type"] == "fragmented_or_disordered"]
+        self.assertTrue(any("<1.8s" in m for m in frag_msgs), frag_msgs)
+        self.assertTrue(any("频繁跨大时间轴来回跳切" in m for m in frag_msgs), frag_msgs)
+
+        # Clean 4-block story-flow script (coherent source intervals per block, 3-7s clips) triggers ZERO jump-cut / short-frag hints
+        smooth_clauses = [
+            {"id": 1, "start": 400.0, "end": 404.0, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 405.5, "end": 409.5, "text": "它是深红压浅红的调色所以黄皮穿也巨显白不俗气", "usable": True},
+            {"id": 3, "start": 100.0, "end": 104.0, "text": "里面贴肤德绒暖和轻薄冬天单穿也不显臃肿", "usable": True},
+            {"id": 4, "start": 106.0, "end": 110.0, "text": "高支紧实织法穿一整个冬天都不起球不变形", "usable": True},
+            {"id": 5, "start": 250.0, "end": 254.0, "text": "正肩剪裁加立体分割线肩膀宽也能穿出利落感", "usable": True},
+            {"id": 6, "start": 256.0, "end": 260.0, "text": "直筒下摆自然遮住小肚子梨形身材穿超友好", "usable": True},
+            {"id": 7, "start": 600.0, "end": 604.5, "text": "过年外穿喜庆高级日常内搭大衣也非常出彩", "usable": True},
+        ]
+        smooth_w2 = {
+            "main_product": "红色拼色德绒正肩卫衣",
+            "sections": [
+                {"role": "hook", "topic": "反差王炸", "ids": [1]},
+                {"role": "selling_point", "topic": "承接色感", "ids": [2]},
+                {"role": "selling_point", "topic": "面料保暖", "ids": [3, 4]},
+                {"role": "selling_point", "topic": "版型显瘦", "ids": [5, 6]},
+                {"role": "cta", "topic": "场景收口", "ids": [7]},
+            ],
+            "ordered_ids": [1, 2, 3, 4, 5, 6, 7],
+            "hook_ids": [1],
+            "total_seconds": 28.5,
+            "hook_seconds": 4.0,
+        }
+        smooth_hints = pro_cut_selection.build_wash3_precheck_hints(smooth_w2, smooth_clauses, smooth_clauses)
+        self.assertEqual([h for h in smooth_hints if h["type"] == "fragmented_or_disordered"], [])
+
+        # 3) Weak-model Wash 3 anti-lie P0 guard catches severe synonymous repetition (while exempting complementary subject-word sentences)
+        rep_clauses = [
+            {"id": 1, "start": 0.0, "end": 3.5, "text": "红色的想买到一件高级且好看的真的很少但这一件完全可以", "usable": True},
+            {"id": 2, "start": 20.0, "end": 24.0, "text": "国产羊驼毛20微米我们这件10微米细度特别亮", "usable": True},
+            {"id": 3, "start": 50.0, "end": 54.0, "text": "全手工双面呢缝制穿十年都不变形", "usable": True},
+            {"id": 4, "start": 90.0, "end": 94.0, "text": "国产羊驼毛都是20微米我们这件10微米细度特别亮", "usable": True},  # Severe synonymous dup of [2]!
+        ]
+        rep_w2 = {
+            "main_product": "皇室婴驼毛大衣",
+            "sections": [
+                {"role": "hook", "topic": "反差王炸", "ids": [1]},
+                {"role": "selling_point", "topic": "细度与工艺", "ids": [2, 3, 4]},
+            ],
+            "ordered_ids": [1, 2, 3, 4],
+            "total_seconds": 15.5,
+            "hook_seconds": 3.5,
+        }
+        g_secs, g_ids, g_rep = pro_cut_selection.apply_wash3_review(
+            {"approved": True, "verdict_summary": "放行", "issues": [], "revised_sections": [], "revised_ordered_ids": []},
+            rep_w2, {c["id"]: c for c in rep_clauses}, all_clauses=rep_clauses, pool_clauses=rep_clauses,
+        )
+        self.assertTrue(g_rep["p0_guard_triggered"])
+        self.assertFalse(g_rep["approved"])
+        self.assertEqual(g_rep["status"], "p0_guarded")
+        self.assertIn("repetition", g_rep["p0_guard_reasons"])
+        self.assertEqual(g_ids, [1, 2, 3])  # Dropped severe dup [4], kept [1, 2, 3]!
 
     def test_pro_cut_breath_wrapper_enables_adaptive_noise(self):
         clips = [{"id": 1, "text": "高腰显瘦", "start": 0.0, "end": 3.0}]

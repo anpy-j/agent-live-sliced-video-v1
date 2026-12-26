@@ -37,6 +37,7 @@ from .selection import (
     is_redundant_replenish_candidate,
     merge_contiguous_clauses,
     repair_bad_opening_connector,
+    repair_severe_repetitions,
     repair_truncated_run_tails,
     restore_local_chronology,
     validate_wash2_response,
@@ -147,7 +148,7 @@ def _run_wash2(call_fn: Callable,
         if attempt + 1 < max_attempts:
             reasons: list[str] = []
             if hook_collision:
-                reasons.append(f"开头 ID {first_hook_id} 已在同素材历史成片使用过，请严格避开 {sorted(used_set)}")
+                reasons.append(f"开头 ID {first_hook_id} 已在同素材历史成片使用过，请严格避开 {sorted(used_set)} 并换一条全新种草切入角度")
             if bad_live_hook:
                 reasons.append(f"开头「{first_hook_text[:20]}」属于直播间串场开场白，抖音路人听不懂")
             if bad_connector:
@@ -288,6 +289,8 @@ def run_s4_order(clauses: list[dict[str, Any]],
         used_hook_ids=used_hook_ids,
         boundary_completions=boundary_completions,
         precheck_hints=precheck_hints,
+        all_clauses=clauses,
+        max_gap=contiguous_merge_gap,
     )
 
     try:
@@ -336,7 +339,7 @@ def run_s4_order(clauses: list[dict[str, Any]],
         }
         emit(on_stage, "order", "start", f"三洗观众终审异常，已回退二洗结果：{exc}")
 
-    # 终版确定性后护栏：局部顺排 + 半截残句修补兜底 + 首句承接残头硬禁兜底
+    # 终版确定性后护栏：局部顺排 + 半截残句修补兜底 + 首句承接残头硬禁兜底 + 严重同义复读兜底
     final_sections, final_ordered_ids, final_chrono_fixes = restore_local_chronology(
         final_sections, clauses,
     )
@@ -348,9 +351,14 @@ def run_s4_order(clauses: list[dict[str, Any]],
     )
     if opening_guard_actions:
         wash3_report.setdefault("p0_guard_actions", []).extend(opening_guard_actions)
+    final_sections, final_ordered_ids, rep_guard_actions = repair_severe_repetitions(
+        final_sections, clauses, main_product=main_product, max_gap=contiguous_merge_gap,
+    )
+    if rep_guard_actions:
+        wash3_report.setdefault("p0_guard_actions", []).extend(rep_guard_actions)
     all_by_id = {int(c["id"]): c for c in clauses}
 
-    # 超长段二次聚焦瘦身（仅当三洗后仍残留 >10.0s 超长段时触发，最多 1 次聚焦 LLM 瘦身 + 确定性硬上限兜底）
+    # 超长段二次聚焦瘦身（仅当三洗后仍残留 >9.5s 超长段时触发，最多 1 次聚焦 LLM 瘦身 + 确定性硬上限兜底）
     overlong_slim_report: dict[str, Any] | None = None
     preview_clips = merge_contiguous_clauses(
         final_ordered_ids, clauses, max_gap=contiguous_merge_gap, virtual_timeline=virtual_timeline,
@@ -409,11 +417,11 @@ def run_s4_order(clauses: list[dict[str, Any]],
             overlong_slim_report = {"fallback": True, "error": str(exc), "slimmed_clips": [], "dropped_ids": [], "added_ids": []}
             emit(on_stage, "order", "start", f"超长段聚焦瘦身 LLM 异常，将由确定性规则兜底压时长：{exc}")
 
-    # 确定性单段硬上限兜底：确保终版 0 个 >10.0s 多子句超长唠嗑段
+    # 确定性单段硬上限兜底：确保终版 0 个 >9.5s 多子句超长唠嗑段
     final_sections, final_ordered_ids, hard_cap_actions = enforce_clip_duration_cap(
         final_sections, clauses,
         hard_max_seconds=OVERLONG_HARD_CAP_SECONDS,
-        target_cap_seconds=9.0,
+        target_cap_seconds=8.5,
         max_gap=contiguous_merge_gap,
     )
 
