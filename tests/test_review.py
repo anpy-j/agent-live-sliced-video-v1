@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import struct
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
 from agent_video.review.jianying_rebuild import build_jianying_rebuild_draft
+from agent_video.review.rebuild_align import (
+    compute_rms_from_pcm,
+    extract_audio_rms,
+    plan_aligned_spans,
+)
 from agent_video.review.prompt import build_review_prompt, normalize_rebuild_plan, parse_review_response
 from agent_video.review.service import (
     NO_SUBTITLE_ASR_DISABLED_MSG,
@@ -1022,6 +1030,275 @@ class JianyingRebuildDraftTest(unittest.TestCase):
         self.assertTrue(Path(receipt2["draft_dir"]).is_dir())
 
 
+def _synth_pcm_segments(segments: list[tuple[int, float]], sample_rate: int = 8000) -> bytes:
+    """合成指定毫秒段与幅值（0..1，440Hz 正弦）的 s16le mono PCM 数据。"""
+    buf = bytearray()
+    phase_step = 2.0 * math.pi * 440.0 / sample_rate
+    phase = 0.0
+    for dur_ms, amp in segments:
+        n = int(round(sample_rate * dur_ms / 1000.0))
+        scale = int(round(max(0.0, min(1.0, amp)) * 30000))
+        for _ in range(n):
+            val = int(round(scale * math.sin(phase))) if scale > 0 else 0
+            buf += struct.pack("<h", val)
+            phase += phase_step
+    return bytes(buf)
+
+
+def _write_wav(path: Path, pcm_bytes: bytes, sample_rate: int = 8000) -> None:
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+
+
+class RebuildAlignAndServiceDurationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_contiguous_merge_head_snap_and_subtitle_relative_offsets(self):
+        video = self.root / "merged.mp4"
+        video.write_bytes(b"FAKE_VIDEO_NO_AUDIO")
+        source_clauses = [
+            {"id": 0, "start_ms": 120, "end_ms": 1500, "text": "第一句"},
+            {"id": 1, "start_ms": 1650, "end_ms": 3000, "text": "第二句"},
+            {"id": 2, "start_ms": 3000, "end_ms": 4200, "text": "被删第三句"},
+            {"id": 3, "start_ms": 4200, "end_ms": 5800, "text": "第四句"},
+            {"id": 4, "start_ms": 5900, "end_ms": 7200, "text": "第五句"},
+        ]
+        # 删除第 3 句：第 1-2 句合并为 span 0，第 4-5 句合并为 span 1
+        clips = [
+            {"clause_index": 1, "start_ms": 120, "end_ms": 1500, "text": "第一句"},
+            {"clause_index": 2, "start_ms": 1650, "end_ms": 3000, "text": "第二句"},
+            {"clause_index": 4, "start_ms": 4200, "end_ms": 5800, "text": "第四句"},
+            {"clause_index": 5, "start_ms": 5900, "end_ms": 7200, "text": "第五句"},
+        ]
+        receipt = build_jianying_rebuild_draft(
+            video_path=video,
+            clips=clips,
+            draft_name="合并对齐测试",
+            draft_root=self.root / "drafts",
+            video_meta={"width": 1080, "height": 1920, "fps": 30.0, "duration_us": 7_450_000},
+            source_clauses=source_clauses,
+        )
+        self.assertEqual(receipt["clip_count"], 4)
+        self.assertEqual(receipt["video_segment_count"], 2)
+
+        dc = json.loads((Path(receipt["draft_dir"]) / "draft_content.json").read_text(encoding="utf-8"))
+        v_segs = next(t for t in dc["tracks"] if t["type"] == "video")["segments"]
+        t_segs = next(t for t in dc["tracks"] if t["type"] == "text")["segments"]
+        self.assertEqual(len(v_segs), 2)
+        self.assertEqual(len(t_segs), 4)
+
+        # 首端 120ms 吸附至 0ms，保留句间 150ms 自然气口
+        self.assertEqual(v_segs[0]["source_timerange"], {"start": 0, "duration": 3_000_000})
+        self.assertEqual(v_segs[0]["target_timerange"], {"start": 0, "duration": 3_000_000})
+        # 末端无音频但距片尾 250ms <= 350ms 且为原片末句 -> 拉满到 7450ms
+        self.assertEqual(v_segs[1]["source_timerange"], {"start": 4_200_000, "duration": 3_250_000})
+        self.assertEqual(v_segs[1]["target_timerange"], {"start": 3_000_000, "duration": 3_250_000})
+
+        # 字幕精确相对偏移（首句向后补偿 +120ms，末句同步延展到 7450ms 对应位置）
+        self.assertEqual(t_segs[0]["target_timerange"], {"start": 120_000, "duration": 1_380_000})
+        self.assertEqual(t_segs[1]["target_timerange"], {"start": 1_650_000, "duration": 1_350_000})
+        self.assertEqual(t_segs[2]["target_timerange"], {"start": 3_000_000, "duration": 1_600_000})
+        self.assertEqual(t_segs[3]["target_timerange"], {"start": 4_700_000, "duration": 1_550_000})
+
+    def test_no_clause_index_gap_merge_respects_intervening_source_clause(self):
+        source_clauses = [
+            {"id": 0, "start_ms": 0, "end_ms": 1000, "text": "A"},
+            {"id": 1, "start_ms": 1000, "end_ms": 1200, "text": "被删短句"},
+            {"id": 2, "start_ms": 1200, "end_ms": 2400, "text": "B"},
+            {"id": 3, "start_ms": 2550, "end_ms": 3600, "text": "C"},
+        ]
+        # 无 clause_index：A->B 间隔 200ms 但中间有被删句不可合并；B->C 间隔 150ms 且无中间句应合并
+        clips = [
+            {"start_ms": 0, "end_ms": 1000, "text": "A"},
+            {"start_ms": 1200, "end_ms": 2400, "text": "B"},
+            {"start_ms": 2550, "end_ms": 3600, "text": "C"},
+        ]
+        spans, clip_count = plan_aligned_spans(
+            video_path=None,
+            clips=clips,
+            probed_dur_ms=3600,
+            source_clauses=source_clauses,
+        )
+        self.assertEqual(clip_count, 3)
+        self.assertEqual(len(spans), 2)
+        self.assertEqual((spans[0]["src_start_ms"], spans[0]["src_end_ms"]), (0, 1000))
+        self.assertEqual((spans[1]["src_start_ms"], spans[1]["src_end_ms"]), (1200, 3600))
+
+    def test_tail_voice_snap_and_deleted_tail_guard(self):
+        # 合成 5000ms PCM：0..3000 说话，3000..4100 尾句延续人声，4100..5000 静音
+        pcm = _synth_pcm_segments([
+            (3000, 0.25),
+            (1100, 0.20),
+            (900, 0.0),
+        ])
+        rms = compute_rms_from_pcm(pcm)
+        self.assertIsNotNone(rms)
+
+        # 场景 A：原片末句保留（字幕提前在 3000ms 结束）-> 应延伸到 ~4100 + 200 = ~4300ms 且同步延展字幕
+        clauses_full = [
+            {"id": 0, "start_ms": 0, "end_ms": 1500, "text": "第一句"},
+            {"id": 1, "start_ms": 1500, "end_ms": 3000, "text": "末句字幕偏短"},
+        ]
+        clips_keep_tail = [
+            {"clause_index": 1, "start_ms": 0, "end_ms": 1500, "text": "第一句"},
+            {"clause_index": 2, "start_ms": 1500, "end_ms": 3000, "text": "末句字幕偏短"},
+        ]
+        spans_keep, _ = plan_aligned_spans(
+            video_path=None,
+            clips=clips_keep_tail,
+            probed_dur_ms=5000,
+            source_clauses=clauses_full,
+            audio_rms=rms,
+        )
+        self.assertEqual(len(spans_keep), 1)
+        self.assertGreaterEqual(spans_keep[0]["src_end_ms"], 4250)
+        self.assertLessEqual(spans_keep[0]["src_end_ms"], 4400)
+        self.assertEqual(spans_keep[0]["clips"][-1]["end_ms"], spans_keep[0]["src_end_ms"])
+
+        # 场景 B：原片末句被删（只留第 1 句，第 2 句在 3000..5000 被删）-> 绝不向后延展！
+        clauses_with_deleted_tail = [
+            {"id": 0, "start_ms": 0, "end_ms": 3000, "text": "第一句"},
+            {"id": 1, "start_ms": 3000, "end_ms": 5000, "text": "被删催单末句"},
+        ]
+        clips_drop_tail = [
+            {"clause_index": 1, "start_ms": 0, "end_ms": 3000, "text": "第一句"},
+        ]
+        spans_drop, _ = plan_aligned_spans(
+            video_path=None,
+            clips=clips_drop_tail,
+            probed_dur_ms=5000,
+            source_clauses=clauses_with_deleted_tail,
+            audio_rms=rms,
+        )
+        self.assertEqual(len(spans_drop), 1)
+        self.assertLessEqual(spans_drop[0]["src_end_ms"], 3000)
+
+    def test_acoustic_silence_valley_cut_refinement_and_degradation(self):
+        # 合成 5000ms WAV：
+        # 0..1400 保留句 1 人声，1400..1500 静音谷，1500..2600 被删句 2 人声（含 2520..2600 响亮尾音），
+        # 2600..2660 轻度过渡，2660..2740 静音谷，2740..5000 保留句 3 人声
+        pcm = _synth_pcm_segments([
+            (1380, 0.25),  # 0..1380 保留句 1
+            (100, 0.0),    # 1380..1480 静音谷（原切点 1500 在人声起头）
+            (1080, 0.30),  # 1480..2560 被删句 2 强人声
+            (80, 0.08),    # 2560..2640 原切点 2600 仍在中等能量
+            (90, 0.0),     # 2640..2730 静音谷（在保留句 3 侧）
+            (2270, 0.25),  # 2730..5000 保留句 3
+        ])
+        wav_path = self.root / "synth_cut.wav"
+        _write_wav(wav_path, pcm)
+
+        rms_from_wav = extract_audio_rms(wav_path, duration_ms=5000)
+        self.assertIsNotNone(rms_from_wav)
+        self.assertGreater(rms_from_wav.db_at(1500), -30.0)
+        self.assertLess(rms_from_wav.db_at(1420), -50.0)
+        self.assertGreater(rms_from_wav.db_at(2600), -35.0)
+        self.assertLess(rms_from_wav.db_at(2680), -50.0)
+
+        source_clauses = [
+            {"id": 0, "start_ms": 0, "end_ms": 1500, "text": "保留句1"},
+            {"id": 1, "start_ms": 1500, "end_ms": 2600, "text": "被删句2"},
+            {"id": 2, "start_ms": 2600, "end_ms": 5000, "text": "保留句3"},
+        ]
+        clips = [
+            {"clause_index": 1, "start_ms": 0, "end_ms": 1500, "text": "保留句1"},
+            {"clause_index": 3, "start_ms": 2600, "end_ms": 5000, "text": "保留句3"},
+        ]
+        spans, _ = plan_aligned_spans(
+            video_path=wav_path,
+            clips=clips,
+            probed_dur_ms=5000,
+            source_clauses=source_clauses,
+        )
+        self.assertEqual(len(spans), 2)
+        # 切点 1 应前移至 1380..1480 静音谷，避开 1500ms 人声正中
+        self.assertLess(rms_from_wav.db_at(spans[0]["src_end_ms"]), -42.0)
+        self.assertGreaterEqual(spans[0]["src_end_ms"], 1380)
+        self.assertLessEqual(spans[0]["src_end_ms"], 1480)
+        # 切点 2 应后移至 2640..2730 静音谷，且绝不向左侵入被删句 2 的强人声
+        self.assertLess(rms_from_wav.db_at(spans[1]["src_start_ms"]), -42.0)
+        self.assertGreaterEqual(spans[1]["src_start_ms"], 2640)
+        self.assertLessEqual(spans[1]["src_start_ms"], 2730)
+
+        # 优雅降级：超 180s、无 ffmpeg、坏文件/无音轨均返回 None 且不抛异常
+        self.assertIsNone(extract_audio_rms(wav_path, duration_ms=181_000))
+        bad_file = self.root / "no_audio.mp4"
+        bad_file.write_bytes(b"NOT_A_REAL_MEDIA")
+        self.assertIsNone(extract_audio_rms(bad_file, duration_ms=5000))
+        with patch("agent_video.review.rebuild_align.shutil.which", return_value=None):
+            self.assertIsNone(extract_audio_rms(wav_path, duration_ms=5000))
+
+    def test_service_subtitle_probes_video_duration_and_passes_source_clauses(self):
+        media_dir = self.root / "media"
+        media_dir.mkdir()
+        mp4 = media_dir / "tail_short.mp4"
+        mp4.write_bytes(b"FAKE_VIDEO_PAYLOAD")
+        srt = media_dir / "tail_short.srt"
+        srt.write_text(
+            "1\n00:00:00,100 --> 00:00:02,000\n第一句开场\n\n"
+            "2\n00:00:02,000 --> 00:00:04,500\n末句字幕比视频短\n",
+            encoding="utf-8",
+        )
+        svc = ReviewService(
+            self.root / "svc_data",
+            duration_prober=lambda _m: 6.2,
+            ai_caller=lambda _m, _p, _s, _t: {
+                "verdict": "pass",
+                "overall_score": 90,
+                "one_line_summary": "不错",
+                "dimension_scores": {
+                    "structure": {"score": 90, "comment": "好"},
+                    "order": {"score": 90, "comment": "好"},
+                    "copywriting": {"score": 90, "comment": "好"},
+                    "compliance": {"score": 100, "comment": "合规"},
+                },
+                "hook_analysis": {
+                    "current_hook_comment": "好",
+                    "better_hook_candidate": {"timecode": "", "quote": "", "reason": ""},
+                },
+                "action_items": [],
+                "reorder_suggestion": "保持顺序",
+            },
+            start_worker=True,
+            start_watcher=False,
+        )
+        try:
+            res = svc.submit([str(srt)])
+            item_id = res["submitted"][0]["id"]
+            self.assertTrue(svc.wait_idle(timeout=5.0))
+            detail = svc.get_detail(item_id)
+            # 直读字幕关联视频时取 max(subtitle_dur=4.5, video_dur=6.2) == 6.2
+            self.assertEqual(detail["transcript_source"], "subtitle")
+            self.assertEqual(detail["duration_sec"], 6.2)
+
+            captured: dict[str, object] = {}
+
+            def spy_rebuild(**kwargs):
+                captured.update(kwargs)
+                return build_jianying_rebuild_draft(**kwargs)
+
+            with patch("agent_video.review.service.build_jianying_rebuild_draft", side_effect=spy_rebuild):
+                receipt = svc.rebuild_jianying_draft(
+                    item_id,
+                    draft_root=str(self.root / "out_drafts"),
+                    draft_name="透传校验",
+                )
+            self.assertIsInstance(captured.get("source_clauses"), list)
+            self.assertEqual(len(captured["source_clauses"]), 2)
+            self.assertEqual(receipt["video_segment_count"], 1)
+            self.assertEqual(receipt["clip_count"], 2)
+        finally:
+            svc.close()
+
+
 class ReviewPrincipledPromptAndModelTest(unittest.TestCase):
     def test_build_review_prompt_removes_mechanical_precheck_and_uses_first_principles(self):
         clauses = [
@@ -1067,6 +1344,7 @@ class ReviewPrincipledPromptAndModelTest(unittest.TestCase):
         self.assertIn("优先做减法，谨慎调顺序", prompt)
         self.assertIn("换开头的高门槛", prompt)
         self.assertIn("语义块完整与因果保护", prompt)
+        self.assertIn("完整句保护", prompt)
         self.assertIn("输出前强制观众视角自检", prompt)
 
     def test_independent_model_config_priority_and_used_model_persistence(self):

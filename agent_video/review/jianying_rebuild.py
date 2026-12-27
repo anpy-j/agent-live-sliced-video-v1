@@ -21,12 +21,14 @@ from pathlib import Path
 from typing import Any
 
 from agent_video.jianying import default_draft_root, next_available_title
+from .rebuild_align import plan_aligned_spans
 from .store import utc_now_iso
 
 DEFAULT_WIDTH = 1080
 DEFAULT_HEIGHT = 1920
 DEFAULT_FPS = 30.0
 MIN_CLIP_US = 50_000  # 50ms minimum valid segment duration
+MIN_SUBTITLE_MS = 20
 
 
 def _new_uuid() -> str:
@@ -273,18 +275,24 @@ def _build_draft_content(
     video_path: Path,
     meta: dict[str, Any],
     clips: list[dict[str, Any]],
-) -> tuple[dict[str, Any], int, int]:
-    """构建标准明文 ``draft_content.json``，返回 ``(content_dict, clip_count, total_us)``。"""
+    source_clauses: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], int, int, int]:
+    """构建标准明文 ``draft_content.json``，返回 ``(content_dict, clip_count, video_segment_count, total_us)``。"""
     width = int(meta.get("width") or DEFAULT_WIDTH)
     height = int(meta.get("height") or DEFAULT_HEIGHT)
     fps = float(meta.get("fps") or DEFAULT_FPS)
     probed_dur_us = int(meta.get("duration_us") or 0)
+    probed_dur_ms = int(probed_dur_us // 1000) if probed_dur_us > 0 else 0
 
-    max_clip_end_us = max(
-        (max(0, int(round(float(c.get("end_ms") or 0) * 1000))) for c in clips),
-        default=0,
+    spans, clip_count = plan_aligned_spans(
+        video_path=video_path,
+        clips=clips,
+        probed_dur_ms=probed_dur_ms,
+        source_clauses=source_clauses,
     )
-    source_duration_us = probed_dur_us if probed_dur_us > 0 else max(max_clip_end_us, 1_000_000)
+
+    max_span_end_us = max((span["src_end_ms"] * 1000 for span in spans), default=0)
+    source_duration_us = probed_dur_us if probed_dur_us > 0 else max(max_span_end_us, 1_000_000)
 
     video_materials: list[dict[str, Any]] = []
     speed_materials: list[dict[str, Any]] = []
@@ -301,16 +309,11 @@ def _build_draft_content(
     video_name = video_path.name
     cursor_us = 0
 
-    for clip in clips:
-        try:
-            start_ms = max(0, int(round(float(clip.get("start_ms") or 0))))
-            end_ms = max(start_ms, int(round(float(clip.get("end_ms") or start_ms))))
-        except (TypeError, ValueError):
-            continue
-
-        src_start_us = start_ms * 1000
-        src_end_us = end_ms * 1000
-        # 钳制不超过视频总时长，防止剪映打开时报越界
+    for span in spans:
+        src_start_ms = int(span["src_start_ms"])
+        src_end_ms = int(span["src_end_ms"])
+        src_start_us = src_start_ms * 1000
+        src_end_us = src_end_ms * 1000
         if probed_dur_us > 0:
             if src_start_us >= probed_dur_us:
                 continue
@@ -410,8 +413,27 @@ def _build_draft_content(
             "source": "segmentsourcenormal",
         })
 
-        text = str(clip.get("text") or "").strip()
-        if text:
+        # 字幕轨按每条 clip 相对于 span 起点的精确偏移独立生成，严禁重叠或超出视频段终点
+        span_end_clamped_ms = int(src_end_us // 1000)
+        span_target_end_us = cursor_us + dur_us
+        prev_sub_src_end_ms = src_start_ms
+        for clip in span["clips"]:
+            text = str(clip.get("text") or "").strip()
+            if not text:
+                continue
+            sub_start_ms = max(src_start_ms, prev_sub_src_end_ms, int(clip["start_ms"]))
+            sub_end_ms = min(span_end_clamped_ms, int(clip["end_ms"]))
+            if sub_end_ms - sub_start_ms < MIN_SUBTITLE_MS:
+                continue
+            sub_start_us = cursor_us + (sub_start_ms - src_start_ms) * 1000
+            sub_end_us = min(span_target_end_us, cursor_us + (sub_end_ms - src_start_ms) * 1000)
+            if sub_end_us - sub_start_us < MIN_SUBTITLE_MS * 1000:
+                continue
+            prev_sub_src_end_ms = sub_end_ms
+            sub_target = {
+                "start": sub_start_us,
+                "duration": sub_end_us - sub_start_us,
+            }
             text_id = _new_uuid()
             anim_id = _new_uuid()
             text_materials.append(_build_subtitle_material(text_id, text))
@@ -419,7 +441,7 @@ def _build_draft_content(
             text_segments.append({
                 "id": _new_uuid(),
                 "material_id": text_id,
-                "target_timerange": dict(seg_target),
+                "target_timerange": sub_target,
                 "render_timerange": {"start": 0, "duration": 0},
                 "speed": 1.0,
                 "volume": 1.0,
@@ -581,7 +603,7 @@ def _build_draft_content(
         "smart_ads_info": {},
         "uneven_animation_template_info": {},
     }
-    return content, len(video_segments), cursor_us
+    return content, clip_count, len(video_segments), cursor_us
 
 
 def _build_draft_meta_info(
@@ -719,6 +741,7 @@ def build_jianying_rebuild_draft(
     draft_name: str | None = None,
     draft_root: str | Path | None = None,
     video_meta: dict[str, Any] | None = None,
+    source_clauses: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """根据人工确认后的片段列表，在本机剪映草稿目录新建标准明文重构草稿。
 
@@ -739,13 +762,14 @@ def build_jianying_rebuild_draft(
     meta = dict(video_meta) if isinstance(video_meta, dict) else probe_video_metadata(src_video)
     draft_id = _new_uuid()
 
-    content, clip_count, total_us = _build_draft_content(
+    content, clip_count, video_segment_count, total_us = _build_draft_content(
         draft_id=draft_id,
         video_path=src_video,
         meta=meta,
         clips=clips,
+        source_clauses=source_clauses,
     )
-    if clip_count <= 0 or total_us <= 0:
+    if video_segment_count <= 0 or total_us <= 0:
         raise ValueError("所选片段没有有效的时间戳区间（需包含 start_ms/end_ms 且时长大于 0），无法生成草稿")
 
     meta_info = _build_draft_meta_info(
@@ -769,6 +793,7 @@ def build_jianying_rebuild_draft(
         "draft_name": final_name,
         "draft_dir": str(draft_dir),
         "clip_count": clip_count,
+        "video_segment_count": video_segment_count,
         "duration_ms": int(round(total_us / 1000.0)),
         "video_path": str(src_video),
         "created_at": utc_now_iso(),

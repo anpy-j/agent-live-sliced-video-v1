@@ -586,12 +586,14 @@ class ReviewService:
             if sub_path is not None and sub_path.is_file():
                 clauses, has_timestamps, subtitle_format, duration_ms = _clauses_from_subtitle(sub_path)
                 transcript_source = "subtitle"
-                duration_sec = round(duration_ms / 1000.0, 2) if duration_ms > 0 else 0.0
-                if duration_sec <= 0.0 and vid_path is not None and vid_path.is_file():
+                subtitle_dur_sec = round(duration_ms / 1000.0, 2) if duration_ms > 0 else 0.0
+                video_dur_sec = 0.0
+                if vid_path is not None and vid_path.is_file():
                     try:
-                        duration_sec = round(max(0.0, float(self._duration_prober(str(vid_path)))), 2)
+                        video_dur_sec = round(max(0.0, float(self._duration_prober(str(vid_path)))), 2)
                     except Exception:  # noqa: BLE001
-                        duration_sec = 0.0
+                        video_dur_sec = 0.0
+                duration_sec = max(subtitle_dur_sec, video_dur_sec)
                 long_segments = [
                     {
                         "start_ms": c["start_ms"],
@@ -1236,11 +1238,13 @@ class ReviewService:
             plan = result.get("rebuild_plan") if isinstance(result.get("rebuild_plan"), dict) else {}
             effective_clips = plan.get("clips") or []
 
+        source_clauses = item.get("clauses") if isinstance(item.get("clauses"), list) else None
         receipt = build_jianying_rebuild_draft(
             video_path=target_video,
             clips=effective_clips,
             draft_name=draft_name,
             draft_root=draft_root,
+            source_clauses=source_clauses,
         )
         self.store.update_item(
             item_id,
