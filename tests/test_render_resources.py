@@ -1,3 +1,4 @@
+import io
 import json
 import subprocess
 import tempfile
@@ -153,6 +154,50 @@ class RenderResourceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "渲染内存不足"):
                 resources.admit_render()
         sleep.assert_not_called()
+
+    def test_admit_render_allows_single_thread_degraded_when_above_safety_floor(self):
+        state = resources.Snapshot(10, int(4.6 * resources.GIB), 32 * resources.GIB)
+        decoder_bytes = int(0.1 * resources.GIB)
+        stderr = io.StringIO()
+        with patch.object(resources, "snapshot", return_value=state), \
+                patch.object(resources.time, "sleep") as sleep, \
+                patch("sys.stderr", stderr):
+            budget, returned_state = resources.admit_render(decoder_bytes)
+        self.assertEqual(returned_state, state)
+        self.assertEqual(budget.encoder_threads, 1)
+        self.assertEqual(budget.filter_threads, 1)
+        self.assertEqual(budget.decoder_threads, 1)
+        self.assertEqual(budget.reserve_bytes, max(2 * resources.GIB, int(state.total * 0.15)))
+        self.assertEqual(budget.target_cpu, 80.0)
+        self.assertTrue(budget.monitored)
+        sleep.assert_not_called()
+        log_output = stderr.getvalue()
+        self.assertIn("[render-resources]", log_output)
+        self.assertIn("降级为单线程安全渲染", log_output)
+
+    def test_admit_render_rejects_below_safety_floor_to_prevent_oom(self):
+        low = resources.Snapshot(10, int(1.0 * resources.GIB), 32 * resources.GIB)
+        decoder_bytes = int(0.1 * resources.GIB)
+        with self.assertRaisesRegex(RuntimeError, "渲染内存不足"):
+            resources.choose_budget(low, 16, decoder_bytes, allow_degraded=True)
+        with patch.object(resources, "snapshot", return_value=low), \
+                patch.object(resources.time, "monotonic", side_effect=[0, 10, 31]), \
+                patch.object(resources.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "渲染内存不足"):
+                resources.admit_render(decoder_bytes)
+        sleep.assert_called_once_with(2)
+
+    def test_choose_budget_default_disallows_degraded_and_preserves_original_behavior(self):
+        state = resources.Snapshot(10, int(4.6 * resources.GIB), 32 * resources.GIB)
+        decoder_bytes = int(0.1 * resources.GIB)
+        with self.assertRaisesRegex(RuntimeError, "渲染内存不足"):
+            resources.choose_budget(state, 16, decoder_bytes)
+        with self.assertRaisesRegex(RuntimeError, "渲染内存不足"):
+            resources.choose_budget(state, 16, decoder_bytes, allow_degraded=False)
+        self.assertEqual(resources.critical_memory_bytes(32 * resources.GIB),
+                         int(32 * resources.GIB * 0.03))
+        self.assertEqual(resources.critical_memory_bytes(8 * resources.GIB),
+                         512 * resources.MIB)
 
     def test_no_affinity_support_keeps_memory_monitoring(self):
         idle = resources.Snapshot(20, 20 * resources.GIB, 32 * resources.GIB)

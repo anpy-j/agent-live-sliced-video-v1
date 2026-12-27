@@ -62,13 +62,34 @@ def config():
     return target, cap
 
 
-def choose_budget(state, logical_cpus, decoder_bytes=0, *, target=80.0, cap=8):
+def critical_memory_bytes(total):
+    return max(512 * MIB, int(total * 0.03))
+
+
+def choose_budget(state, logical_cpus, decoder_bytes=0, *, target=80.0, cap=8,
+                  allow_degraded=False):
     if state is None:
         return Budget(1, 1, monitored=False, target_cpu=target)
     reserve = max(2 * GIB, int(state.total * 0.15))
     # Leave space for each independently opened decoder and the encoder.
     remaining = state.available - reserve - decoder_bytes - 512 * MIB
     if remaining < 256 * MIB:
+        if allow_degraded:
+            floor_reserve = max(1 * GIB, critical_memory_bytes(state.total) + 512 * MIB)
+            floor_required = floor_reserve + decoder_bytes + 768 * MIB
+            if state.available >= floor_required:
+                print(
+                    f"[render-resources] 可用内存低于舒适线（可用 {state.available / GIB:.2f} GiB，"
+                    f"舒适保留 {reserve / GIB:.2f} GiB，解码估算 {decoder_bytes / GIB:.2f} GiB），"
+                    f"但高于安全底线 {floor_required / GIB:.2f} GiB，降级为单线程安全渲染",
+                    file=sys.stderr, flush=True)
+                return Budget(
+                    encoder_threads=1,
+                    filter_threads=1,
+                    decoder_threads=1,
+                    reserve_bytes=reserve,
+                    target_cpu=target,
+                )
         raise RuntimeError(
             f"渲染内存不足：可用 {state.available / GIB:.1f} GiB，"
             f"保留 {reserve / GIB:.1f} GiB，解码估算 {decoder_bytes / GIB:.1f} GiB")
@@ -91,7 +112,8 @@ def admit_render(decoder_bytes=0):
     deadline = time.monotonic() + 30
     while True:
         try:
-            return choose_budget(state, logical, decoder_bytes, target=target, cap=cap), state
+            return choose_budget(state, logical, decoder_bytes, target=target, cap=cap,
+                                 allow_degraded=True), state
         except RuntimeError:
             if time.monotonic() >= deadline:
                 raise
@@ -130,7 +152,7 @@ class Governor:
         self.critical = 0
 
     def update(self, state):
-        critical = state.available < max(512 * MIB, int(state.total * 0.03))
+        critical = state.available < critical_memory_bytes(state.total)
         self.critical = self.critical + 1 if critical else 0
         if self.critical >= 3:
             raise RuntimeError("渲染期间系统可用内存持续过低，已停止渲染；请释放内存后重试")
