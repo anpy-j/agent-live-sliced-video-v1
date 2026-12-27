@@ -19,6 +19,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_compliance": True,
     "allow_asr_fallback": False,
     "poll_interval_sec": 3,
+    "review_ai_provider": "",
+    "review_ai_model": "",
 }
 
 VALID_SOURCES = frozenset({"manual", "folder", "watcher"})
@@ -92,6 +94,9 @@ def normalize_config(raw: Any, base: dict[str, Any] | None = None) -> dict[str, 
     poll_val = max(0.5, min(300.0, poll_val))
     poll_interval: int | float = int(poll_val) if poll_val.is_integer() else round(poll_val, 2)
 
+    review_ai_provider = str(merged.get("review_ai_provider") or "").strip().lower()
+    review_ai_model = str(merged.get("review_ai_model") or "").strip()
+
     return {
         "watch_enabled": bool(merged.get("watch_enabled", False)),
         "watch_dir": watch_dir,
@@ -99,6 +104,8 @@ def normalize_config(raw: Any, base: dict[str, Any] | None = None) -> dict[str, 
         "enable_compliance": bool(merged.get("enable_compliance", True)),
         "allow_asr_fallback": bool(merged.get("allow_asr_fallback", False)),
         "poll_interval_sec": poll_interval,
+        "review_ai_provider": review_ai_provider,
+        "review_ai_model": review_ai_model,
     }
 
 
@@ -217,6 +224,9 @@ class ReviewStore:
             "compliance_hits": [],
             "quality_signals": {},
             "result": None,
+            "used_ai_provider": "",
+            "used_ai_model": "",
+            "used_ai_label": "",
             "clauses": [],
             "rebuilt_draft": None,
             "created_at": now,
