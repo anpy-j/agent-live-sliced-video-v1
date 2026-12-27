@@ -12,9 +12,19 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_video.review.prompt import parse_review_response
-from agent_video.review.service import ReviewService, run_compliance_sweep
+from agent_video.review.jianying_rebuild import build_jianying_rebuild_draft
+from agent_video.review.prompt import normalize_rebuild_plan, parse_review_response
+from agent_video.review.service import (
+    NO_SUBTITLE_ASR_DISABLED_MSG,
+    ReviewService,
+    run_compliance_sweep,
+)
 from agent_video.review.store import ReviewStore, compute_file_fingerprint
+from agent_video.review.subtitle import (
+    find_matching_subtitle,
+    find_matching_video,
+    parse_subtitle_file,
+)
 from agent_video.review.watcher import ReviewFolderWatcher, is_supported_video
 from agent_video.server import Application, Server
 
@@ -149,6 +159,7 @@ class ReviewWatcherTest(unittest.TestCase):
                 "watch_enabled": True,
                 "watch_dir": str(self.watch_dir),
                 "watch_only_new": True,
+                "allow_asr_fallback": True,
                 "poll_interval_sec": 1,
             },
             start_thread=False,
@@ -406,10 +417,16 @@ class ReviewHttpApiTest(unittest.TestCase):
         with self._req(
             "/api/review/config",
             method="POST",
-            payload={"watch_dir": str(self.video_dir), "watch_enabled": False, "enable_compliance": True},
+            payload={
+                "watch_dir": str(self.video_dir),
+                "watch_enabled": False,
+                "enable_compliance": True,
+                "allow_asr_fallback": True,
+            },
         ) as resp:
             updated = json.load(resp)
             self.assertEqual(updated["watch_dir"], str(self.video_dir))
+            self.assertTrue(updated["allow_asr_fallback"])
 
         # 2. Submit single video
         with self._req("/api/review/submit", method="POST", payload={"path": str(self.video_a)}) as resp:
@@ -494,6 +511,451 @@ class ReviewHttpApiTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as err:
             self._req(f"/api/review/detail/{item_a_id}")
         self.assertEqual(err.exception.code, 404)
+
+    def test_subtitle_submit_bind_video_rebuild_draft_and_config_api(self):
+        # 1. GET/POST config with allow_asr_fallback
+        with self._req("/api/review/config") as resp:
+            cfg = json.load(resp)
+            self.assertFalse(cfg["allow_asr_fallback"])
+
+        with self._req(
+            "/api/review/config",
+            method="POST",
+            payload={"allow_asr_fallback": True},
+        ) as resp:
+            cfg_on = json.load(resp)
+            self.assertTrue(cfg_on["allow_asr_fallback"])
+
+        with self._req(
+            "/api/review/config",
+            method="POST",
+            payload={"allow_asr_fallback": False},
+        ) as resp:
+            cfg_off = json.load(resp)
+            self.assertFalse(cfg_off["allow_asr_fallback"])
+
+        # 2. Submit pure subtitle (no sibling video)
+        sub_only_dir = self.root / "sub_only"
+        sub_only_dir.mkdir()
+        sub_file = sub_only_dir / "pure_clip.srt"
+        sub_file.write_text(
+            "1\n00:00:00,000 --> 00:00:03,000\n姐妹们看这件羊毛大衣的显瘦版型\n\n"
+            "2\n00:00:03,000 --> 00:00:07,500\n上身完全不压个子通勤约会都百搭\n",
+            encoding="utf-8",
+        )
+        with self._req("/api/review/submit", method="POST", payload={"path": str(sub_file)}) as resp:
+            self.assertEqual(resp.status, 201)
+            sub_res = json.load(resp)
+            self.assertEqual(len(sub_res["submitted"]), 1)
+            item_id = sub_res["submitted"][0]["id"]
+
+        self.assertTrue(self.service.wait_idle(timeout=5.0))
+        with self._req(f"/api/review/detail/{item_id}") as resp:
+            detail = json.load(resp)
+            self.assertEqual(detail["status"], "done")
+            self.assertEqual(detail["transcript_source"], "subtitle")
+            self.assertEqual(detail["video_path"], "")
+
+        # 3. Bind video via HTTP
+        with self._req(
+            f"/api/review/bind-video/{item_id}",
+            method="POST",
+            payload={"video_path": str(self.video_a)},
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+            bound = json.load(resp)
+            self.assertEqual(Path(bound["video_path"]).resolve(), self.video_a.resolve())
+
+        # 4. Rebuild Jianying draft via HTTP
+        draft_root = self.root / "jy_drafts"
+        with self._req(
+            f"/api/review/rebuild-draft/{item_id}",
+            method="POST",
+            payload={
+                "draft_root": str(draft_root),
+                "draft_name": "HTTP端到端重构",
+            },
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+            receipt = json.load(resp)
+            self.assertEqual(receipt["draft_name"], "HTTP端到端重构")
+            self.assertGreaterEqual(receipt["clip_count"], 1)
+            draft_dir = Path(receipt["draft_dir"])
+            self.assertTrue((draft_dir / "draft_content.json").is_file())
+            self.assertTrue((draft_dir / "draft_meta_info.json").is_file())
+            self.assertTrue((draft_dir / "draft_virtual_store.json").is_file())
+            self.assertFalse((draft_dir / "crypto_key_store.dat").exists())
+
+
+class SubtitleParserTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_parse_srt_bom_multiline_html_tags(self):
+        srt_path = self.root / "sample.srt"
+        content = (
+            "\ufeff1\n"
+            "00:00:00,500 --> 00:00:03,200\n"
+            "<b>第一行</b>\n"
+            "<i>第二行补充</i>\n\n"
+            "2\n"
+            "00:00:03,500 --> 00:00:07,000\n"
+            "<font color=\"#fff\">显瘦羊毛大衣</font>\n"
+        )
+        srt_path.write_bytes(content.encode("utf-8"))
+        parsed = parse_subtitle_file(srt_path)
+        self.assertTrue(parsed["has_timestamps"])
+        self.assertEqual(parsed["subtitle_format"], "srt")
+        self.assertEqual(len(parsed["segments"]), 2)
+        self.assertEqual(parsed["segments"][0]["start_ms"], 500)
+        self.assertEqual(parsed["segments"][0]["end_ms"], 3200)
+        self.assertEqual(parsed["segments"][0]["text"], "第一行 第二行补充")
+        self.assertEqual(parsed["segments"][1]["text"], "显瘦羊毛大衣")
+
+    def test_parse_vtt_and_ass(self):
+        vtt_path = self.root / "sample.vtt"
+        vtt_path.write_text(
+            "WEBVTT\n\n"
+            "00:01.000 --> 00:04.500 align:center\n"
+            "<u>VTT 第一句</u>\n\n"
+            "00:05.000 --> 00:09.250\n"
+            "VTT 第二句\n",
+            encoding="utf-8",
+        )
+        vtt = parse_subtitle_file(vtt_path)
+        self.assertTrue(vtt["has_timestamps"])
+        self.assertEqual(vtt["subtitle_format"], "vtt")
+        self.assertEqual(len(vtt["segments"]), 2)
+        self.assertEqual(vtt["segments"][0]["start_ms"], 1000)
+        self.assertEqual(vtt["segments"][0]["end_ms"], 4500)
+        self.assertEqual(vtt["segments"][0]["text"], "VTT 第一句")
+
+        ass_path = self.root / "sample.ass"
+        ass_path.write_text(
+            "[Script Info]\nTitle: Demo\n\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.20,0:00:04.80,Default,,0,0,0,,{\\an2\\fs28}ASS 第一行\\N第二行\n",
+            encoding="utf-8",
+        )
+        ass = parse_subtitle_file(ass_path)
+        self.assertTrue(ass["has_timestamps"])
+        self.assertEqual(ass["subtitle_format"], "ass")
+        self.assertEqual(len(ass["segments"]), 1)
+        self.assertEqual(ass["segments"][0]["start_ms"], 1200)
+        self.assertEqual(ass["segments"][0]["end_ms"], 4800)
+        self.assertEqual(ass["segments"][0]["text"], "ASS 第一行 第二行")
+
+    def test_parse_txt_timed_untimed_and_gb18030(self):
+        timed_txt = self.root / "timed.txt"
+        timed_txt.write_text(
+            "[00:00-00:03] 开场钩子句\n"
+            "[00:03-00:08] 面料实测卖点\n",
+            encoding="utf-8",
+        )
+        res_timed = parse_subtitle_file(timed_txt)
+        self.assertTrue(res_timed["has_timestamps"])
+        self.assertEqual(len(res_timed["segments"]), 2)
+        self.assertEqual(res_timed["segments"][1]["start_ms"], 3000)
+        self.assertEqual(res_timed["segments"][1]["end_ms"], 8000)
+
+        plain_txt = self.root / "plain.txt"
+        plain_txt.write_text("纯文本第一句\n纯文本第二句\n", encoding="utf-8")
+        res_plain = parse_subtitle_file(plain_txt)
+        self.assertFalse(res_plain["has_timestamps"])
+        self.assertEqual(len(res_plain["segments"]), 2)
+        self.assertEqual(res_plain["segments"][0]["start_ms"], 0)
+
+        gb_srt = self.root / "gb18030.srt"
+        gb_srt.write_bytes(
+            "1\n00:00:00,000 --> 00:00:02,500\n这是GB18030编码的中文台词\n".encode("gb18030")
+        )
+        res_gb = parse_subtitle_file(gb_srt)
+        self.assertEqual(res_gb["segments"][0]["text"], "这是GB18030编码的中文台词")
+
+
+class ReviewSubtitleDirectAndFallbackTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.media_dir = self.root / "media"
+        self.media_dir.mkdir()
+        self.asr_calls = 0
+
+        def fake_transcribe(_media: str, _workdir: str):
+            self.asr_calls += 1
+            return _make_fake_transcript(None)
+
+        def fake_ai(_model: str, _prompt: str, _schema: dict, _timeout: int):
+            return {
+                "verdict": "pass",
+                "overall_score": 88,
+                "one_line_summary": "节奏紧凑",
+                "dimension_scores": {
+                    "structure": {"score": 88, "comment": "好"},
+                    "order": {"score": 88, "comment": "好"},
+                    "copywriting": {"score": 88, "comment": "好"},
+                    "compliance": {"score": 95, "comment": "合规"},
+                },
+                "hook_analysis": {
+                    "current_hook_comment": "开头好",
+                    "better_hook_candidate": {"timecode": "", "quote": "", "reason": ""},
+                },
+                "action_items": [],
+                "reorder_suggestion": "当前顺序顺畅",
+            }
+
+        self.service = ReviewService(
+            self.root / "data",
+            transcriber=fake_transcribe,
+            duration_prober=lambda _m: 12.0,
+            ai_caller=fake_ai,
+            start_worker=True,
+            start_watcher=False,
+        )
+
+    def tearDown(self):
+        self.service.close()
+        self.tmp.cleanup()
+
+    def test_pure_srt_and_mp4_with_sibling_srt_zero_asr_calls(self):
+        mp4 = self.media_dir / "demo.mp4"
+        mp4.write_bytes(b"FAKE_MP4_DATA")
+        srt = self.media_dir / "demo.srt"
+        srt.write_text(
+            "1\n00:00:00,000 --> 00:00:03,000\n姐妹们看这件羊毛大衣\n\n"
+            "2\n00:00:03,000 --> 00:00:06,500\n版型显瘦不压个子\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(find_matching_video(srt), mp4.resolve())
+        self.assertEqual(find_matching_subtitle(mp4), srt.resolve())
+
+        # 1) 提交纯 .srt → 零 ASR 调用，自动匹配同名 .mp4
+        res1 = self.service.submit([str(srt)])
+        self.assertEqual(len(res1["submitted"]), 1)
+        item1_id = res1["submitted"][0]["id"]
+        self.assertTrue(self.service.wait_idle(timeout=5.0))
+        detail1 = self.service.get_detail(item1_id)
+        self.assertEqual(detail1["status"], "done")
+        self.assertEqual(detail1["transcript_source"], "subtitle")
+        self.assertEqual(Path(detail1["video_path"]).resolve(), mp4.resolve())
+        self.assertEqual(self.asr_calls, 0)
+
+        # 2) 提交 .mp4 且同目录存在同名 .srt → 优先直读字幕，零 ASR 调用
+        res2 = self.service.submit([str(mp4)], force=True)
+        item2_id = res2["submitted"][0]["id"]
+        self.assertTrue(self.service.wait_idle(timeout=5.0))
+        detail2 = self.service.get_detail(item2_id)
+        self.assertEqual(detail2["status"], "done")
+        self.assertEqual(detail2["transcript_source"], "subtitle")
+        self.assertEqual(self.asr_calls, 0)
+
+    def test_mp4_without_subtitle_respects_allow_asr_fallback(self):
+        only_mp4 = self.media_dir / "only.mp4"
+        only_mp4.write_bytes(b"NO_SUBTITLE_MP4")
+
+        # allow_asr_fallback=False（默认）→ 拒绝跑 ASR 并给出明确提示
+        res_off = self.service.submit([str(only_mp4)])
+        item_off_id = res_off["submitted"][0]["id"]
+        self.assertTrue(self.service.wait_idle(timeout=5.0))
+        detail_off = self.service.get_detail(item_off_id)
+        self.assertEqual(detail_off["status"], "failed")
+        self.assertIn("未找到同名字幕文件", detail_off["error"])
+        self.assertEqual(detail_off["error"], NO_SUBTITLE_ASR_DISABLED_MSG)
+        self.assertEqual(self.asr_calls, 0)
+
+        # allow_asr_fallback=True → 正常回退 ASR
+        self.service.update_config({"allow_asr_fallback": True})
+        res_on = self.service.submit([str(only_mp4)], force=True)
+        item_on_id = res_on["submitted"][0]["id"]
+        self.assertTrue(self.service.wait_idle(timeout=5.0))
+        detail_on = self.service.get_detail(item_on_id)
+        self.assertEqual(detail_on["status"], "done")
+        self.assertEqual(detail_on["transcript_source"], "asr")
+        self.assertEqual(self.asr_calls, 1)
+
+
+class ReviewWatcherAndScanDedupTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.watch_dir = self.root / "exports"
+        self.watch_dir.mkdir()
+        self.store = ReviewStore(self.root / "data")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_watcher_and_scan_folder_dedup_and_no_subtitle_skip(self):
+        # 同目录同时有 demo.mp4 + demo.srt，以及无字幕 only.mp4
+        enqueued: list[str] = []
+        watcher = ReviewFolderWatcher(
+            self.store,
+            on_ready_file=lambda p: enqueued.append(p),
+            required_stable_checks=1,
+        )
+        watcher.apply_config(
+            {
+                "watch_enabled": True,
+                "watch_dir": str(self.watch_dir),
+                "watch_only_new": False,
+                "allow_asr_fallback": False,
+                "poll_interval_sec": 1,
+            },
+            start_thread=False,
+        )
+
+        (self.watch_dir / "demo.mp4").write_bytes(b"DEMO_VIDEO")
+        (self.watch_dir / "demo.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:03,000\n合并去重测试\n",
+            encoding="utf-8",
+        )
+        (self.watch_dir / "only.mp4").write_bytes(b"ONLY_VIDEO_NO_SUB")
+
+        self.assertEqual(watcher.poll_once(), [])  # 首次发现
+        ready = watcher.poll_once()                # 稳定 1 次触发
+        self.assertEqual(len(ready), 1)
+        self.assertEqual(Path(ready[0]).name, "demo.srt")
+        self.assertEqual(len(enqueued), 1)
+
+        # scan_folder(auto_enqueue=True) 且 allow_asr_fallback=False：
+        # demo.mp4 + demo.srt 合并为 1 条入队，only.mp4 不误报入队
+        svc = ReviewService(
+            self.root / "svc_data",
+            transcriber=lambda _m, _w: (_ for _ in ()).throw(AssertionError("ASR 不应被调用")),
+            duration_prober=lambda _m: 10.0,
+            ai_caller=lambda _m, _p, _s, _t: {"verdict": "pass", "overall_score": 90},
+            start_worker=False,
+            start_watcher=False,
+        )
+        try:
+            scan = svc.scan_folder(str(self.watch_dir), auto_enqueue=True)
+            self.assertEqual(scan["total"], 2)
+            self.assertEqual(len(scan["enqueued"]), 1)
+            self.assertEqual(Path(scan["enqueued"][0]["subtitle_path"]).name, "demo.srt")
+            self.assertEqual(Path(scan["enqueued"][0]["video_path"]).name, "demo.mp4")
+            self.assertEqual(len(scan["skipped"]), 1)
+            self.assertIn("only.mp4", scan["skipped"][0]["path"])
+        finally:
+            svc.close()
+
+
+class ReviewRebuildPlanTest(unittest.TestCase):
+    def test_compliance_excluded_fallback_and_script_generation(self):
+        clauses = [
+            {"id": 0, "start_ms": 0, "end_ms": 3000, "timecode": "00:00-00:03", "text": "开场展示羊毛大衣版型"},
+            {"id": 1, "start_ms": 3000, "end_ms": 6500, "timecode": "00:03-00:06", "text": "全网最低199元赶紧拍"},
+            {"id": 2, "start_ms": 6500, "end_ms": 11000, "timecode": "00:06-00:11", "text": "上身显瘦不压个子通勤百搭"},
+        ]
+        compliance_hits = [
+            {"clause_id": 1, "start_ms": 3000, "end_ms": 6500, "text": "全网最低199元赶紧拍", "words": ["全网最低"]},
+        ]
+
+        # 即使 AI 错误把违规句 [2] 放进 clips，normalize_rebuild_plan 也必须强制剔除
+        raw_plan = {
+            "summary": "把第3句提前当钩子",
+            "clips": [
+                {"clause_index": 3, "role": "钩子开头", "note": "强卖点前置"},
+                {"clause_index": 2, "role": "价格促单", "note": "违规句"},
+                {"clause_index": 1, "role": "卖点承接", "note": "展示版型"},
+            ],
+            "dropped": [],
+        }
+        plan = normalize_rebuild_plan(
+            raw_plan,
+            clauses=clauses,
+            compliance_hits=compliance_hits,
+            enable_compliance=True,
+        )
+        kept_indices = [c["clause_index"] for c in plan["clips"]]
+        self.assertEqual(kept_indices, [3, 1])
+        dropped_indices = [d["clause_index"] for d in plan["dropped"]]
+        self.assertIn(2, dropped_indices)
+        self.assertEqual(plan["estimated_duration_ms"], (11000 - 6500) + (3000 - 0))
+        self.assertIn("上身显瘦不压个子通勤百搭", plan["reordered_script"])
+        self.assertNotIn("全网最低", plan["reordered_script"])
+
+        # 缺失 rebuild_plan 时自动降级兜底（剔除违规句，保留其余安全句）
+        fallback_plan = normalize_rebuild_plan(
+            None,
+            clauses=clauses,
+            compliance_hits=compliance_hits,
+            enable_compliance=True,
+        )
+        self.assertEqual([c["clause_index"] for c in fallback_plan["clips"]], [1, 3])
+        self.assertEqual(fallback_plan["estimated_duration_ms"], 7500)
+        self.assertTrue(bool(fallback_plan["reordered_script"]))
+
+
+class JianyingRebuildDraftTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_build_jianying_plaintext_draft_and_non_overwrite(self):
+        video = self.root / "成片A.mp4"
+        video.write_bytes(b"FAKE_VIDEO_PAYLOAD_123456")
+        draft_root = self.root / "JianyingPro Drafts"
+        clips = [
+            {"start_ms": 6500, "end_ms": 11000, "text": "高光钩子先出场"},
+            {"start_ms": 0, "end_ms": 3000, "text": "版型细节承接"},
+        ]
+
+        receipt1 = build_jianying_rebuild_draft(
+            video_path=video,
+            clips=clips,
+            draft_name="成片A-AI重构",
+            draft_root=draft_root,
+            video_meta={"width": 1080, "height": 1920, "fps": 30.0, "duration_us": 15_000_000},
+        )
+        draft_dir1 = Path(receipt1["draft_dir"])
+        self.assertTrue(draft_dir1.is_dir())
+        self.assertFalse((draft_dir1 / "crypto_key_store.dat").exists())
+        self.assertTrue((draft_dir1 / "draft_meta_info.json").is_file())
+        self.assertTrue((draft_dir1 / "draft_virtual_store.json").is_file())
+
+        content = json.loads((draft_dir1 / "draft_content.json").read_text(encoding="utf-8"))
+        self.assertEqual(content["duration"], 7_500_000)
+        video_track = next(t for t in content["tracks"] if t["type"] == "video")
+        text_track = next(t for t in content["tracks"] if t["type"] == "text")
+
+        # 主视频轨微秒级无缝衔接
+        v_segs = video_track["segments"]
+        self.assertEqual(len(v_segs), 2)
+        self.assertEqual(v_segs[0]["source_timerange"], {"start": 6_500_000, "duration": 4_500_000})
+        self.assertEqual(v_segs[0]["target_timerange"], {"start": 0, "duration": 4_500_000})
+        self.assertEqual(v_segs[1]["source_timerange"], {"start": 0, "duration": 3_000_000})
+        self.assertEqual(v_segs[1]["target_timerange"], {"start": 4_500_000, "duration": 3_000_000})
+
+        # 同步字幕轨与主视频轨精确对齐
+        t_segs = text_track["segments"]
+        self.assertEqual(len(t_segs), 2)
+        self.assertEqual(t_segs[0]["target_timerange"], v_segs[0]["target_timerange"])
+        self.assertEqual(t_segs[1]["target_timerange"], v_segs[1]["target_timerange"])
+
+        meta_info = json.loads((draft_dir1 / "draft_meta_info.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta_info["draft_name"], "成片A-AI重构")
+        self.assertEqual(meta_info["tm_duration"], 7_500_000)
+
+        # 同名不覆盖
+        receipt2 = build_jianying_rebuild_draft(
+            video_path=video,
+            clips=clips,
+            draft_name="成片A-AI重构",
+            draft_root=draft_root,
+            video_meta={"width": 1080, "height": 1920, "fps": 30.0, "duration_us": 15_000_000},
+        )
+        self.assertNotEqual(receipt2["draft_name"], receipt1["draft_name"])
+        self.assertNotEqual(receipt2["draft_dir"], receipt1["draft_dir"])
+        self.assertTrue(Path(receipt1["draft_dir"]).is_dir())
+        self.assertTrue(Path(receipt2["draft_dir"]).is_dir())
 
 
 if __name__ == "__main__":

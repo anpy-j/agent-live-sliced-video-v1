@@ -863,6 +863,8 @@ class Application:
     def _pick_file_macos(self, kind: str = "video") -> dict[str, Any]:
         if kind == "dir":
             script = 'POSIX path of (choose folder with prompt "选择成片导出位置")'
+        elif kind == "subtitle":
+            script = 'POSIX path of (choose file with prompt "选择字幕文件")'
         elif kind in {"timeline", "draft", "json"}:
             script = 'POSIX path of (choose file with prompt "选择剪映草稿或虚拟时间线文件")'
         else:
@@ -908,6 +910,35 @@ try {
     $owner.Close()
     $owner.Dispose()
 }
+"""
+        elif kind == "subtitle":
+            title = "选择字幕文件"
+            filter_spec = ("字幕文件 (*.srt;*.vtt;*.ass;*.ssa;*.txt)|*.srt;*.vtt;*.ass;*.ssa;*.txt|所有文件 (*.*)|*.*")
+            script = rf"""
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+$owner.Size = New-Object System.Drawing.Size(1, 1)
+$owner.ShowInTaskbar = $false
+$owner.TopMost = $true
+$owner.Opacity = 0
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = '{title}'
+$dialog.Filter = '{filter_spec}'
+$dialog.Multiselect = $false
+$dialog.CheckFileExists = $true
+$dialog.RestoreDirectory = $true
+$owner.Show()
+$owner.Activate()
+try {{
+    if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{
+        [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dialog.FileName))
+    }}
+}} finally {{
+    $dialog.Dispose()
+    $owner.Close()
+    $owner.Dispose()
+}}
 """
         elif kind in {"timeline", "draft", "json"}:
             title = "选择剪映草稿或虚拟时间线"
@@ -1294,8 +1325,23 @@ class Handler(BaseHTTPRequestHandler):
                         else None
                     ),
                     force=bool(payload.get("force", False)),
+                    subtitle_path=payload.get("subtitle_path"),
+                    video_path=payload.get("video_path"),
                 )
                 status_code = 201
+            elif len(parts) == 2 and parts[0] == "bind-video" and method == "POST":
+                result = service.bind_video(
+                    parts[1],
+                    str(payload.get("video_path") or payload.get("path") or "").strip(),
+                )
+            elif len(parts) == 2 and parts[0] == "rebuild-draft" and method == "POST":
+                result = service.rebuild_jianying_draft(
+                    parts[1],
+                    clips=payload.get("clips"),
+                    video_path=payload.get("video_path"),
+                    draft_name=payload.get("draft_name"),
+                    draft_root=payload.get("draft_root"),
+                )
             elif parts == ["scan-folder"] and method == "POST":
                 result = service.scan_folder(
                     folder=payload.get("folder") or payload.get("path"),

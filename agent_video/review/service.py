@@ -21,10 +21,12 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
+from .jianying_rebuild import build_jianying_rebuild_draft
 from .prompt import (
     REVIEW_RESULT_SCHEMA,
     build_review_prompt,
     format_timecode,
+    normalize_rebuild_plan,
     parse_review_response,
 )
 from .store import (
@@ -32,9 +34,21 @@ from .store import (
     compute_file_fingerprint,
     normalize_path_key,
 )
-from .watcher import ReviewFolderWatcher, is_supported_video
+from .subtitle import (
+    find_matching_subtitle,
+    find_matching_video,
+    is_supported_subtitle,
+    is_supported_video,
+    parse_subtitle_file,
+)
+from .watcher import ReviewFolderWatcher, group_folder_media
 
 LONG_SEGMENT_THRESHOLD_SEC = 10.0
+
+NO_SUBTITLE_ASR_DISABLED_MSG = (
+    "未找到同名字幕文件（.srt/.vtt/.ass/.ssa/.txt），且已关闭「无字幕时自动语音转写」。"
+    "请在剪映导出字幕后直接提交字幕文件，或在顶部开启自动语音转写开关后再试。"
+)
 
 _S2_COMPLIANCE_REASONS = frozenset({
     "hard_vocab",
@@ -57,6 +71,48 @@ def _default_probe_duration(media: str) -> float:
 def _default_ai_call(model: str, prompt: str, json_schema: dict[str, Any], timeout: int) -> dict[str, Any]:
     from agent_video.pipeline.ai import ai_call
     return ai_call(model=model, prompt=prompt, json_schema=json_schema, timeout=timeout)
+
+
+def _clauses_from_subtitle(
+    subtitle_path: str | Path,
+) -> tuple[list[dict[str, Any]], bool, str, int]:
+    """解析本地字幕文件并转换为终审统一 ``clauses`` 结构。
+
+    返回 ``(clauses, has_timestamps, subtitle_format, duration_ms)``。
+    """
+    parsed = parse_subtitle_file(subtitle_path)
+    segments = parsed.get("segments") or []
+    has_timestamps = bool(parsed.get("has_timestamps", False))
+    subtitle_format = str(parsed.get("subtitle_format") or "")
+
+    clauses: list[dict[str, Any]] = []
+    max_end_ms = 0
+    for idx, seg in enumerate(segments):
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        start_ms = max(0, int(seg.get("start_ms") or 0)) if has_timestamps else 0
+        end_ms = max(start_ms, int(seg.get("end_ms") or start_ms)) if has_timestamps else 0
+        if end_ms > max_end_ms:
+            max_end_ms = end_ms
+        start_sec = round(start_ms / 1000.0, 3)
+        end_sec = round(end_ms / 1000.0, 3)
+        dur_sec = round(max(0.0, (end_ms - start_ms) / 1000.0), 2) if has_timestamps else 0.0
+        clauses.append({
+            "id": len(clauses),
+            "start": start_sec,
+            "end": end_sec,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "duration_sec": dur_sec,
+            "timecode": format_timecode(start_ms, end_ms) if has_timestamps else f"#{len(clauses) + 1}",
+            "text": text,
+            "split_from": None,
+            "is_long": bool(has_timestamps and dur_sec > LONG_SEGMENT_THRESHOLD_SEC),
+            "compliance_hits": [],
+        })
+
+    return clauses, has_timestamps, subtitle_format, max_end_ms
 
 
 def _build_clauses_and_long_segments(
@@ -314,6 +370,12 @@ def _summarize_item(item: dict[str, Any]) -> dict[str, Any]:
         "id": item["id"],
         "file_path": item["file_path"],
         "file_name": item["file_name"],
+        "subtitle_path": str(item.get("subtitle_path") or ""),
+        "video_path": str(item.get("video_path") or ""),
+        "transcript_source": str(item.get("transcript_source") or ""),
+        "subtitle_format": str(item.get("subtitle_format") or ""),
+        "has_timestamps": bool(item.get("has_timestamps", True)),
+        "rebuilt_draft": item.get("rebuilt_draft"),
         "fingerprint": item["fingerprint"],
         "source": item["source"],
         "status": item["status"],
@@ -465,55 +527,106 @@ class ReviewService:
             return
 
         file_path = Path(item["file_path"])
-        if not file_path.is_file():
-            self.store.update_item(item_id, status="failed", error=f"视频文件不存在：{file_path}")
+        sub_str = str(item.get("subtitle_path") or "").strip()
+        vid_str = str(item.get("video_path") or "").strip()
+
+        sub_path = Path(sub_str).expanduser() if sub_str else None
+        vid_path = Path(vid_str).expanduser() if vid_str else None
+
+        if sub_path is None and is_supported_subtitle(file_path):
+            sub_path = file_path
+        if vid_path is None and is_supported_video(file_path):
+            vid_path = file_path
+        if sub_path is None and vid_path is not None and vid_path.is_file():
+            sub_path = find_matching_subtitle(vid_path)
+        if vid_path is None and sub_path is not None and sub_path.is_file():
+            vid_path = find_matching_video(sub_path)
+
+        source_path = sub_path if (sub_path is not None and sub_path.is_file()) else (
+            vid_path if (vid_path is not None and vid_path.is_file()) else file_path
+        )
+        if not source_path.is_file():
+            self.store.update_item(item_id, status="failed", error=f"待审文件不存在：{source_path}")
             return
 
         try:
-            size, mtime_ns, fingerprint = compute_file_fingerprint(file_path)
+            size, mtime_ns, fingerprint = compute_file_fingerprint(source_path)
             self.store.update_item(
                 item_id,
                 status="transcribing",
                 file_size=size,
                 file_mtime_ns=mtime_ns,
                 fingerprint=fingerprint,
+                subtitle_path=str(sub_path.resolve()) if (sub_path and sub_path.is_file()) else "",
+                video_path=str(vid_path.resolve()) if (vid_path and vid_path.is_file()) else "",
                 error="",
             )
 
-            # 1) ASR 转写与分句（按文件指纹缓存，重审免重复跑 whisper）
-            cached = self.store.get_asr_cache(file_path, fingerprint)
-            if cached is None and item.get("fingerprint") == fingerprint and item.get("clauses"):
-                cached = {
-                    "duration_sec": float(item.get("duration_sec") or 0.0),
-                    "clauses": item["clauses"],
-                    "long_segments": item.get("long_segments") or [],
-                }
-
-            if cached is not None:
-                duration_sec = float(cached.get("duration_sec") or 0.0)
-                clauses = [dict(c) for c in cached.get("clauses") or []]
-                long_segments = [dict(s) for s in cached.get("long_segments") or []]
+            # 1) 优先直读字幕文件（严禁调用 ASR）；仅在无字幕且明确开启 allow_asr_fallback 时回退 ASR
+            if sub_path is not None and sub_path.is_file():
+                clauses, has_timestamps, subtitle_format, duration_ms = _clauses_from_subtitle(sub_path)
+                transcript_source = "subtitle"
+                duration_sec = round(duration_ms / 1000.0, 2) if duration_ms > 0 else 0.0
+                if duration_sec <= 0.0 and vid_path is not None and vid_path.is_file():
+                    try:
+                        duration_sec = round(max(0.0, float(self._duration_prober(str(vid_path)))), 2)
+                    except Exception:  # noqa: BLE001
+                        duration_sec = 0.0
+                long_segments = [
+                    {
+                        "start_ms": c["start_ms"],
+                        "end_ms": c["end_ms"],
+                        "duration_sec": c["duration_sec"],
+                        "timecode": c["timecode"],
+                        "text": c["text"],
+                        "clause_ids": [c["id"]],
+                    }
+                    for c in clauses
+                    if has_timestamps and c.get("is_long")
+                ]
             else:
-                work_hash = hashlib.sha256(
-                    f"{normalize_path_key(file_path)}|{fingerprint}".encode("utf-8")
-                ).hexdigest()[:16]
-                workdir = self.data_dir / "review_work" / work_hash
-                workdir.mkdir(parents=True, exist_ok=True)
-                sentences, words = self._transcriber(str(file_path), str(workdir))
-                clauses, long_segments = _build_clauses_and_long_segments(sentences, words)
-                try:
-                    duration_sec = float(self._duration_prober(str(file_path)))
-                except Exception:  # noqa: BLE001
-                    duration_sec = max((float(c["end"]) for c in clauses), default=0.0)
-                duration_sec = round(max(0.0, duration_sec), 2)
-                self.store.save_asr_cache(
-                    file_path,
-                    fingerprint,
-                    duration_sec=duration_sec,
-                    clauses=clauses,
-                    long_segments=long_segments,
-                    sentences=sentences,
-                )
+                config = self.store.load_config()
+                if not bool(config.get("allow_asr_fallback", False)):
+                    raise RuntimeError(NO_SUBTITLE_ASR_DISABLED_MSG)
+
+                asr_target = vid_path if (vid_path is not None and vid_path.is_file()) else file_path
+                transcript_source = "asr"
+                subtitle_format = ""
+                has_timestamps = True
+
+                cached = self.store.get_asr_cache(asr_target, fingerprint)
+                if cached is None and item.get("fingerprint") == fingerprint and item.get("clauses"):
+                    cached = {
+                        "duration_sec": float(item.get("duration_sec") or 0.0),
+                        "clauses": item["clauses"],
+                        "long_segments": item.get("long_segments") or [],
+                    }
+
+                if cached is not None:
+                    duration_sec = float(cached.get("duration_sec") or 0.0)
+                    clauses = [dict(c) for c in cached.get("clauses") or []]
+                    long_segments = [dict(s) for s in cached.get("long_segments") or []]
+                else:
+                    work_hash = hashlib.sha256(
+                        f"{normalize_path_key(asr_target)}|{fingerprint}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    workdir = self.data_dir / "review_work" / work_hash
+                    workdir.mkdir(parents=True, exist_ok=True)
+                    sentences, words = self._transcriber(str(asr_target), str(workdir))
+                    clauses, long_segments = _build_clauses_and_long_segments(sentences, words)
+                    try:
+                        duration_sec = float(self._duration_prober(str(asr_target)))
+                    except Exception:  # noqa: BLE001
+                        duration_sec = max((float(c["end"]) for c in clauses), default=0.0)
+                    duration_sec = round(max(0.0, duration_sec), 2)
+                    self.store.save_asr_cache(
+                        asr_target,
+                        fingerprint,
+                        duration_sec=duration_sec,
+                        clauses=clauses,
+                        long_segments=long_segments,
+                        sentences=sentences,
+                    )
 
             if self._is_deleted(item_id):
                 return
@@ -538,6 +651,9 @@ class ReviewService:
             self.store.update_item(
                 item_id,
                 status="reviewing",
+                transcript_source=transcript_source,
+                subtitle_format=subtitle_format,
+                has_timestamps=has_timestamps,
                 duration_sec=duration_sec,
                 clause_count=len(clauses),
                 clauses=clauses,
@@ -551,7 +667,7 @@ class ReviewService:
 
             # 3) AI 单次结构化终审
             prompt = build_review_prompt(
-                file_name=file_path.name,
+                file_name=source_path.name,
                 duration_sec=duration_sec,
                 clauses=clauses,
                 long_segments=long_segments,
@@ -573,6 +689,12 @@ class ReviewService:
                 compliance_hits=compliance_hits,
                 long_segments=long_segments,
                 quality_signals=quality_signals,
+                enable_compliance=enable_compliance,
+            )
+            final_result["rebuild_plan"] = normalize_rebuild_plan(
+                final_result.get("rebuild_plan"),
+                clauses=clauses,
+                compliance_hits=compliance_hits,
                 enable_compliance=enable_compliance,
             )
 
@@ -649,16 +771,21 @@ class ReviewService:
 
     def submit(
         self,
-        paths: str | list[str] | tuple[str, ...],
+        paths: str | list[str] | tuple[str, ...] | None = None,
         *,
         source: str = "manual",
         enable_compliance: bool | None = None,
         force: bool = False,
+        subtitle_path: str | None = None,
+        video_path: str | None = None,
     ) -> dict[str, Any]:
         raw_list = [paths] if isinstance(paths, str) else list(paths or [])
         cleaned = [str(p or "").strip() for p in raw_list if str(p or "").strip()]
-        if not cleaned:
-            raise ValueError("请提供至少一个本地视频路径")
+        explicit_sub = str(subtitle_path or "").strip()
+        explicit_vid = str(video_path or "").strip()
+
+        if not cleaned and not explicit_sub and not explicit_vid:
+            raise ValueError("请提供至少一个本地字幕或视频路径")
 
         config = self.store.load_config()
         use_compliance = bool(config.get("enable_compliance", True)) if enable_compliance is None else bool(enable_compliance)
@@ -667,25 +794,63 @@ class ReviewService:
         skipped: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
 
+        # 组装待提交条目列表：[(sub_path | None, vid_path | None, raw_label)]
+        pairs: list[tuple[Path | None, Path | None, str]] = []
+        if explicit_sub or explicit_vid:
+            sub_p = Path(explicit_sub).expanduser() if explicit_sub else None
+            vid_p = Path(explicit_vid).expanduser() if explicit_vid else None
+            if sub_p is not None:
+                if not sub_p.is_file():
+                    errors.append({"path": explicit_sub, "error": "字幕文件不存在"})
+                    sub_p = None
+                elif not is_supported_subtitle(sub_p):
+                    errors.append({"path": explicit_sub, "error": "仅支持 .srt / .vtt / .ass / .ssa / .txt 字幕文件"})
+                    sub_p = None
+            if vid_p is not None:
+                if not vid_p.is_file():
+                    errors.append({"path": explicit_vid, "error": "视频文件不存在"})
+                    vid_p = None
+                elif not is_supported_video(vid_p):
+                    errors.append({"path": explicit_vid, "error": "仅支持 .mp4 / .mov / .mkv 视频文件"})
+                    vid_p = None
+            if sub_p is not None or vid_p is not None:
+                if sub_p is None and vid_p is not None:
+                    sub_p = find_matching_subtitle(vid_p)
+                if vid_p is None and sub_p is not None:
+                    vid_p = find_matching_video(sub_p)
+                pairs.append((sub_p, vid_p, explicit_sub or explicit_vid))
+
         for raw_path in cleaned:
             candidate = Path(raw_path).expanduser()
             if not candidate.is_file():
                 errors.append({"path": raw_path, "error": "文件不存在"})
                 continue
-            if not is_supported_video(candidate):
-                errors.append({"path": raw_path, "error": "仅支持 .mp4 / .mov / .mkv 视频文件"})
+            if is_supported_subtitle(candidate):
+                pairs.append((candidate, find_matching_video(candidate), raw_path))
+            elif is_supported_video(candidate):
+                pairs.append((find_matching_subtitle(candidate), candidate, raw_path))
+            else:
+                errors.append({
+                    "path": raw_path,
+                    "error": "仅支持字幕 (.srt/.vtt/.ass/.ssa/.txt) 或视频 (.mp4/.mov/.mkv) 文件",
+                })
+
+        for sub_p, vid_p, raw_label in pairs:
+            primary = sub_p if (sub_p is not None and sub_p.is_file()) else vid_p
+            if primary is None or not primary.is_file():
+                errors.append({"path": raw_label, "error": "文件不存在"})
                 continue
             try:
-                size, mtime_ns, fingerprint = compute_file_fingerprint(candidate)
+                size, mtime_ns, fingerprint = compute_file_fingerprint(primary)
             except OSError as exc:
-                errors.append({"path": raw_path, "error": f"无法读取文件信息：{exc}"})
+                errors.append({"path": raw_label, "error": f"无法读取文件信息：{exc}"})
                 continue
 
             if not force:
-                existing = self.store.find_by_fingerprint(candidate, fingerprint, include_failed=False)
+                existing = self.store.find_by_fingerprint(primary, fingerprint, include_failed=False)
                 if existing is not None:
                     skipped.append({
-                        "path": str(candidate.resolve()),
+                        "path": str(primary.resolve()),
                         "reason": "该版本文件已终审或正在队列中",
                         "existing_id": existing["id"],
                         "status": existing["status"],
@@ -693,13 +858,17 @@ class ReviewService:
                     continue
 
             record = self.store.create_item(
-                file_path=candidate,
+                file_path=primary,
                 fingerprint=fingerprint,
                 file_size=size,
                 file_mtime_ns=mtime_ns,
                 source=source,
                 enable_compliance=use_compliance,
                 status="stabilizing",
+                subtitle_path=sub_p if (sub_p is not None and sub_p.is_file()) else None,
+                video_path=vid_p if (vid_p is not None and vid_p.is_file()) else None,
+                transcript_source="subtitle" if (sub_p is not None and sub_p.is_file()) else "",
+                subtitle_format=sub_p.suffix.lstrip(".").lower() if (sub_p is not None and sub_p.is_file()) else "",
             )
             self._enqueue_id(record["id"])
             submitted.append(_summarize_item(record))
@@ -730,21 +899,32 @@ class ReviewService:
             raise FileNotFoundError(f"目录不存在：{target_str}")
 
         files: list[dict[str, Any]] = []
-        to_enqueue: list[str] = []
+        enqueued: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        allow_asr = bool(config.get("allow_asr_fallback", False))
 
-        for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
-            if not is_supported_video(entry):
+        for group in group_folder_media(target):
+            sub_p: Path | None = group.get("subtitle")
+            vid_p: Path | None = group.get("video")
+            primary = sub_p or vid_p
+            if primary is None:
                 continue
             try:
-                size, mtime_ns, fingerprint = compute_file_fingerprint(entry)
+                size, mtime_ns, fingerprint = compute_file_fingerprint(primary)
             except OSError:
                 continue
-            existing = self.store.find_by_fingerprint(entry, fingerprint, include_failed=False)
+            existing = self.store.find_by_fingerprint(primary, fingerprint, include_failed=False)
             reviewed = existing is not None
-            resolved = str(entry.resolve())
+            resolved_primary = str(primary.resolve())
+            resolved_sub = str(sub_p.resolve()) if sub_p else ""
+            resolved_vid = str(vid_p.resolve()) if vid_p else ""
             files.append({
-                "path": resolved,
-                "name": entry.name,
+                "path": resolved_primary,
+                "name": primary.name,
+                "subtitle_path": resolved_sub,
+                "video_path": resolved_vid,
+                "has_subtitle": bool(sub_p),
+                "has_video": bool(vid_p),
                 "size": size,
                 "fingerprint": fingerprint,
                 "reviewed": reviewed,
@@ -752,19 +932,23 @@ class ReviewService:
                 "existing_verdict": (existing.get("result") or {}).get("verdict") if existing else None,
             })
             if auto_enqueue and (force or not reviewed):
-                to_enqueue.append(resolved)
-
-        enqueued: list[dict[str, Any]] = []
-        skipped: list[dict[str, Any]] = []
-        if auto_enqueue and to_enqueue:
-            res = self.submit(
-                to_enqueue,
-                source="folder",
-                enable_compliance=enable_compliance,
-                force=force,
-            )
-            enqueued = res["submitted"]
-            skipped = res["skipped"]
+                if sub_p is None and not allow_asr:
+                    skipped.append({
+                        "path": resolved_primary,
+                        "reason": NO_SUBTITLE_ASR_DISABLED_MSG,
+                        "existing_id": None,
+                        "status": "skipped",
+                    })
+                else:
+                    res = self.submit(
+                        source="folder",
+                        enable_compliance=enable_compliance,
+                        force=force,
+                        subtitle_path=resolved_sub or None,
+                        video_path=resolved_vid or None,
+                    )
+                    enqueued.extend(res["submitted"])
+                    skipped.extend(res["skipped"])
 
         return {
             "folder": str(target.resolve()),
@@ -774,6 +958,72 @@ class ReviewService:
             "enqueued": enqueued,
             "skipped": skipped,
         }
+
+    def bind_video(self, item_id: str, video_path: str) -> dict[str, Any]:
+        item = self.store.get_item(item_id)
+        if item is None:
+            raise KeyError(f"终审记录不存在：{item_id}")
+        raw = str(video_path or "").strip()
+        if not raw:
+            raise ValueError("请提供本地成品视频路径")
+        candidate = Path(raw).expanduser()
+        if not candidate.is_file():
+            raise FileNotFoundError(f"视频文件不存在：{candidate}")
+        if not is_supported_video(candidate):
+            raise ValueError("仅支持 .mp4 / .mov / .mkv 视频文件")
+        resolved = str(candidate.resolve())
+        updated = self.store.update_item(item_id, video_path=resolved)
+        return updated or item
+
+    def rebuild_jianying_draft(
+        self,
+        item_id: str,
+        *,
+        clips: list[dict[str, Any]] | None = None,
+        video_path: str | None = None,
+        draft_name: str | None = None,
+        draft_root: str | None = None,
+    ) -> dict[str, Any]:
+        item = self.store.get_item(item_id)
+        if item is None:
+            raise KeyError(f"终审记录不存在：{item_id}")
+
+        target_video_str = str(video_path or item.get("video_path") or "").strip()
+        if not target_video_str:
+            fp = Path(item["file_path"])
+            if is_supported_video(fp) and fp.is_file():
+                target_video_str = str(fp)
+            else:
+                sub_str = str(item.get("subtitle_path") or item.get("file_path") or "").strip()
+                matched = find_matching_video(sub_str) if sub_str else None
+                if matched is not None and matched.is_file():
+                    target_video_str = str(matched)
+
+        if not target_video_str:
+            raise ValueError("请先绑定成品视频后再生成剪映重构草稿")
+
+        target_video = Path(target_video_str).expanduser()
+        if not target_video.is_file():
+            raise FileNotFoundError(f"成品视频文件不存在：{target_video}")
+
+        effective_clips = clips
+        if effective_clips is None:
+            result = item.get("result") if isinstance(item.get("result"), dict) else {}
+            plan = result.get("rebuild_plan") if isinstance(result.get("rebuild_plan"), dict) else {}
+            effective_clips = plan.get("clips") or []
+
+        receipt = build_jianying_rebuild_draft(
+            video_path=target_video,
+            clips=effective_clips,
+            draft_name=draft_name,
+            draft_root=draft_root,
+        )
+        self.store.update_item(
+            item_id,
+            video_path=str(target_video.resolve()),
+            rebuilt_draft=receipt,
+        )
+        return receipt
 
     def retry(self, item_id: str, *, enable_compliance: bool | None = None) -> dict[str, Any]:
         item = self.store.get_item(item_id)
@@ -811,10 +1061,15 @@ class ReviewService:
         item = self.store.get_item(item_id)
         if item is None:
             raise KeyError(f"终审记录不存在：{item_id}")
+        vid_str = str(item.get("video_path") or "").strip()
+        if vid_str:
+            vid_path = Path(vid_str).expanduser()
+            if vid_path.is_file():
+                return vid_path
         path = Path(item["file_path"])
-        if not path.is_file():
-            raise FileNotFoundError(f"视频文件不存在：{path}")
-        return path
+        if is_supported_video(path) and path.is_file():
+            return path
+        raise FileNotFoundError("尚未绑定可用的成品视频文件")
 
     def open_folder(self, item_id: str) -> dict[str, Any]:
         """仅针对已记录的成品视频，在系统资源管理器中定位文件。"""

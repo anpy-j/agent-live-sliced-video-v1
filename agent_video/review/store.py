@@ -17,6 +17,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "watch_dir": "",
     "watch_only_new": True,
     "enable_compliance": True,
+    "allow_asr_fallback": False,
     "poll_interval_sec": 3,
 }
 
@@ -96,6 +97,7 @@ def normalize_config(raw: Any, base: dict[str, Any] | None = None) -> dict[str, 
         "watch_dir": watch_dir,
         "watch_only_new": bool(merged.get("watch_only_new", True)),
         "enable_compliance": bool(merged.get("enable_compliance", True)),
+        "allow_asr_fallback": bool(merged.get("allow_asr_fallback", False)),
         "poll_interval_sec": poll_interval,
     }
 
@@ -181,8 +183,15 @@ class ReviewStore:
         source: str = "manual",
         enable_compliance: bool = True,
         status: str = "stabilizing",
+        subtitle_path: str | Path | None = None,
+        video_path: str | Path | None = None,
+        transcript_source: str = "",
+        subtitle_format: str = "",
+        has_timestamps: bool = True,
     ) -> dict[str, Any]:
         resolved = str(Path(file_path).expanduser().resolve())
+        resolved_sub = str(Path(subtitle_path).expanduser().resolve()) if subtitle_path else ""
+        resolved_vid = str(Path(video_path).expanduser().resolve()) if video_path else ""
         src = source if source in VALID_SOURCES else "manual"
         st = status if status in VALID_STATUSES else "stabilizing"
         now = utc_now_iso()
@@ -191,6 +200,11 @@ class ReviewStore:
             "id": item_id,
             "file_path": resolved,
             "file_name": Path(resolved).name,
+            "subtitle_path": resolved_sub,
+            "video_path": resolved_vid,
+            "transcript_source": str(transcript_source or ""),
+            "subtitle_format": str(subtitle_format or ""),
+            "has_timestamps": bool(has_timestamps),
             "fingerprint": fingerprint,
             "file_size": int(file_size),
             "file_mtime_ns": int(file_mtime_ns),
@@ -204,6 +218,7 @@ class ReviewStore:
             "quality_signals": {},
             "result": None,
             "clauses": [],
+            "rebuilt_draft": None,
             "created_at": now,
             "updated_at": now,
             "error": "",
@@ -257,10 +272,14 @@ class ReviewStore:
             return None
         with self._lock:
             for item in self._load_items_unlocked():
-                if (
-                    normalize_path_key(item.get("file_path") or "") == target_key
-                    and str(item.get("fingerprint") or "") == str(fingerprint)
-                ):
+                if str(item.get("fingerprint") or "") != str(fingerprint):
+                    continue
+                keys = {
+                    normalize_path_key(item.get("file_path") or ""),
+                    normalize_path_key(item.get("subtitle_path") or ""),
+                    normalize_path_key(item.get("video_path") or ""),
+                }
+                if target_key in keys:
                     if include_failed or item.get("status") != "failed":
                         return copy.deepcopy(item)
         return None

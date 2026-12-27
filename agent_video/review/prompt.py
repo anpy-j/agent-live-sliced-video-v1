@@ -154,6 +154,39 @@ REVIEW_RESULT_SCHEMA: dict[str, Any] = {
             },
         },
         "reorder_suggestion": {"type": "string"},
+        "rebuild_plan": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "summary": {"type": "string"},
+                "clips": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "clause_index": {"type": "integer", "minimum": 1},
+                            "role": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["clause_index", "role", "note"],
+                    },
+                },
+                "dropped": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "clause_index": {"type": "integer", "minimum": 1},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["clause_index", "reason"],
+                    },
+                },
+            },
+            "required": ["summary", "clips", "dropped"],
+        },
     },
     "required": [
         "verdict",
@@ -163,6 +196,7 @@ REVIEW_RESULT_SCHEMA: dict[str, Any] = {
         "hook_analysis",
         "action_items",
         "reorder_suggestion",
+        "rebuild_plan",
     ],
 }
 
@@ -227,7 +261,7 @@ def build_review_prompt(
             flags.append("命中合规词")
         flag_text = f" [{' / '.join(flags)}]" if flags else ""
         transcript_lines.append(
-            f"#{idx:02d} [{tc}] ({clause.get('start_ms', 0)}ms-{clause.get('end_ms', 0)}ms, {dur:.1f}s){flag_text}: "
+            f"[{idx}] {tc} ({clause.get('start_ms', 0)}ms-{clause.get('end_ms', 0)}ms, {dur:.1f}s){flag_text}: "
             f"{clause.get('text', '')}"
         )
 
@@ -291,6 +325,10 @@ def build_review_prompt(
   - `issue`: 问题一句话说透
   - `suggestion`: 剪映里具体怎么改（删哪句、把哪段提前、保留哪半句）
 - 若没有比当前开头更强的钩子候选，`hook_analysis.better_hook_candidate` 必须返回 `{{"timecode": "", "quote": "", "reason": ""}}`。
+- 必须返回 `rebuild_plan`（可直接用于新建剪映时间线的重排方案，基于下方 `[1]..[N]` 的 1-based 句号）：
+  - `summary`: 一句话概括怎么重排（例如“把第12句痛点反差挪到开头当钩子，删掉第4/5句复读与第9句违规词，保留主干重排”；若原顺序已最优则说明“当前顺序已顺畅，仅剔除冗余/违规句”）。
+  - `clips`: 按推荐播放顺序排列的保留句数组，每项包含 `clause_index`（1-based 整数）、`role`（如 `"钩子开头"` / `"痛点场景"` / `"卖点承接"` / `"面料实测"` / `"收口转化"`）、`note`（简短说明）。**严禁将任何命中严重违规词的句子放入 `clips`**，同一 `clause_index` 不得重复。
+  - `dropped`: 建议删除的句子数组，每项包含 `clause_index`（1-based 整数）与 `reason`（如 `"命中违规词"` / `"同义复读"` / `"超长铺垫废话"`）。
 
 【成品基础信息】
 - 文件名：{file_name}
@@ -498,7 +536,200 @@ def build_fallback_review_result(
         "reorder_suggestion": "降级模式暂未生成重排方案，建议点击重审获取完整建议",
         "degraded": True,
     }
-    return _merge_compliance_and_finalize(raw_result, compliance_hits=compliance_hits, enable_compliance=enable_compliance)
+    finalized = _merge_compliance_and_finalize(raw_result, compliance_hits=compliance_hits, enable_compliance=enable_compliance)
+    rebuild_plan = normalize_rebuild_plan(
+        None,
+        clauses=clauses,
+        compliance_hits=compliance_hits,
+        enable_compliance=enable_compliance,
+    )
+    finalized["rebuild_plan"] = rebuild_plan
+    finalized["reordered_script"] = rebuild_plan["reordered_script"]
+    finalized["estimated_duration_ms"] = rebuild_plan["estimated_duration_ms"]
+    return finalized
+
+
+def _join_script_lines(clips: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for clip in clips:
+        text = str(clip.get("text") or "").strip()
+        if not text:
+            continue
+        if parts:
+            prev = parts[-1]
+            if prev[-1] not in "。！？!?；;…":
+                parts[-1] = prev + "。"
+        parts.append(text)
+    return "".join(parts)
+
+
+def normalize_rebuild_plan(
+    raw_plan: Any,
+    *,
+    clauses: list[dict[str, Any]],
+    compliance_hits: list[dict[str, Any]],
+    enable_compliance: bool = True,
+) -> dict[str, Any]:
+    """规范化校验 AI 返回的 ``rebuild_plan``，强制执行合规兜底与空方案降级。"""
+    total = len(clauses)
+    if total == 0:
+        return {
+            "summary": "暂无可用台词片段",
+            "clips": [],
+            "dropped": [],
+            "reordered_script": "",
+            "estimated_duration_ms": 0,
+        }
+
+    # 1) 定位所有命中严重合规规则的 1-based 句号
+    compliance_reasons: dict[int, str] = {}
+    if enable_compliance:
+        hit_clause_ids: dict[int, str] = {}
+        hit_spans: list[tuple[int, int, str]] = []
+        for hit in compliance_hits or []:
+            rules = [str(r) for r in (hit.get("matched_rules") or []) if str(r).strip()]
+            words = [str(w) for w in (hit.get("words") or []) if str(w).strip()]
+            reason = f"命中严重合规词（{'、'.join(words)}）" if words else (f"命中合规红线：{' / '.join(rules)}" if rules else "命中抖音严重合规规则")
+            if "clause_id" in hit and hit.get("clause_id") is not None:
+                try:
+                    hit_clause_ids[int(hit["clause_id"])] = reason
+                except (TypeError, ValueError):
+                    pass
+            hit_spans.append((int(hit.get("start_ms") or 0), int(hit.get("end_ms") or 0), reason))
+
+        for idx, clause in enumerate(clauses, start=1):
+            c_hits = clause.get("compliance_hits") or []
+            cid = clause.get("id")
+            if cid is not None and int(cid) in hit_clause_ids:
+                compliance_reasons[idx] = hit_clause_ids[int(cid)]
+                continue
+            if c_hits:
+                compliance_reasons[idx] = f"命中合规红线：{' / '.join(str(x) for x in c_hits if x)}"
+                continue
+            c_start = int(clause.get("start_ms") or 0)
+            c_end = max(c_start, int(clause.get("end_ms") or c_start))
+            for h_s, h_e, h_reason in hit_spans:
+                if h_s == c_start and h_e == c_end and (h_s > 0 or h_e > 0):
+                    compliance_reasons[idx] = h_reason
+                    break
+
+    def _enrich_clip(idx: int, role: str, note: str) -> dict[str, Any]:
+        c = clauses[idx - 1]
+        s_ms = max(0, int(c.get("start_ms") or 0))
+        e_ms = max(s_ms, int(c.get("end_ms") or s_ms))
+        return {
+            "clause_index": idx,
+            "role": role or "正文",
+            "note": note,
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "duration_ms": max(0, e_ms - s_ms),
+            "timecode": str(c.get("timecode") or format_timecode(s_ms, e_ms)),
+            "text": str(c.get("text") or "").strip(),
+        }
+
+    def _enrich_dropped(idx: int, reason: str, *, is_compliance: bool = False) -> dict[str, Any]:
+        c = clauses[idx - 1]
+        s_ms = max(0, int(c.get("start_ms") or 0))
+        e_ms = max(s_ms, int(c.get("end_ms") or s_ms))
+        return {
+            "clause_index": idx,
+            "reason": reason or ("命中严重合规词" if is_compliance else "建议删减"),
+            "is_compliance": bool(is_compliance),
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "duration_ms": max(0, e_ms - s_ms),
+            "timecode": str(c.get("timecode") or format_timecode(s_ms, e_ms)),
+            "text": str(c.get("text") or "").strip(),
+        }
+
+    raw_dict = raw_plan if isinstance(raw_plan, dict) else {}
+    summary = str(raw_dict.get("summary") or "").strip()
+    raw_clips = raw_dict.get("clips") if isinstance(raw_dict.get("clips"), list) else []
+    raw_dropped = raw_dict.get("dropped") if isinstance(raw_dict.get("dropped"), list) else []
+
+    clips: list[dict[str, Any]] = []
+    dropped_map: dict[int, dict[str, Any]] = {}
+    used_indices: set[int] = set()
+
+    for entry in raw_clips:
+        if not isinstance(entry, dict):
+            continue
+        raw_idx = entry.get("clause_index")
+        if isinstance(raw_idx, bool):
+            continue
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        if idx < 1 or idx > total or idx in used_indices:
+            continue
+        used_indices.add(idx)
+        if idx in compliance_reasons:
+            dropped_map[idx] = _enrich_dropped(idx, compliance_reasons[idx], is_compliance=True)
+            continue
+        role = str(entry.get("role") or "").strip() or ("钩子开头" if not clips else "核心卖点")
+        note = str(entry.get("note") or "").strip()
+        clips.append(_enrich_clip(idx, role, note))
+
+    for entry in raw_dropped:
+        if not isinstance(entry, dict):
+            continue
+        raw_idx = entry.get("clause_index")
+        if isinstance(raw_idx, bool):
+            continue
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        if idx < 1 or idx > total or idx in used_indices:
+            continue
+        used_indices.add(idx)
+        is_comp = idx in compliance_reasons
+        reason = compliance_reasons[idx] if is_comp else (str(entry.get("reason") or "").strip() or "建议删减")
+        dropped_map[idx] = _enrich_dropped(idx, reason, is_compliance=is_comp)
+
+    # 2) 若 AI 未返回或全部非法/空，自动降级为「剔除严重违规句后按原顺序保留其余句子」
+    used_fallback = False
+    if not clips:
+        used_fallback = True
+        used_indices.clear()
+        dropped_map.clear()
+        for idx in range(1, total + 1):
+            if idx in compliance_reasons:
+                dropped_map[idx] = _enrich_dropped(idx, compliance_reasons[idx], is_compliance=True)
+            else:
+                role = "开场" if not clips else ("收口" if idx == total else "正文")
+                clips.append(_enrich_clip(idx, role, "按原顺序保留"))
+            used_indices.add(idx)
+        if not summary:
+            summary = (
+                f"已自动剔除 {len(dropped_map)} 句严重违规台词，其余片段按原顺序保留"
+                if dropped_map
+                else "当前顺序可直接使用，保留全部主干片段"
+            )
+    else:
+        # 补齐未提及的句子进入 dropped（优先标记违规句）
+        for idx in range(1, total + 1):
+            if idx not in used_indices:
+                is_comp = idx in compliance_reasons
+                reason = compliance_reasons[idx] if is_comp else "未选入重排主干（可手动捞回）"
+                dropped_map[idx] = _enrich_dropped(idx, reason, is_compliance=is_comp)
+        if not summary:
+            summary = f"保留 {len(clips)} 句主干重排" + (f"，剔除 {len(dropped_map)} 句冗余/违规片段" if dropped_map else "")
+
+    dropped = [dropped_map[idx] for idx in sorted(dropped_map)]
+    reordered_script = _join_script_lines(clips)
+    estimated_duration_ms = sum(int(c.get("duration_ms") or 0) for c in clips)
+
+    return {
+        "summary": summary,
+        "clips": clips,
+        "dropped": dropped,
+        "reordered_script": reordered_script,
+        "estimated_duration_ms": estimated_duration_ms,
+        "fallback": used_fallback,
+    }
 
 
 def _merge_compliance_and_finalize(
@@ -674,8 +905,18 @@ def parse_review_response(
         "action_items": action_items,
         "reorder_suggestion": reorder_suggestion,
     }
-    return _merge_compliance_and_finalize(
+    finalized = _merge_compliance_and_finalize(
         result,
         compliance_hits=compliance_hits,
         enable_compliance=enable_compliance,
     )
+    rebuild_plan = normalize_rebuild_plan(
+        parsed.get("rebuild_plan"),
+        clauses=clauses,
+        compliance_hits=compliance_hits,
+        enable_compliance=enable_compliance,
+    )
+    finalized["rebuild_plan"] = rebuild_plan
+    finalized["reordered_script"] = rebuild_plan["reordered_script"]
+    finalized["estimated_duration_ms"] = rebuild_plan["estimated_duration_ms"]
+    return finalized
