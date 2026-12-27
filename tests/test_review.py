@@ -890,6 +890,70 @@ class ReviewRebuildPlanTest(unittest.TestCase):
         self.assertEqual(fallback_plan["estimated_duration_ms"], 7500)
         self.assertTrue(bool(fallback_plan["reordered_script"]))
 
+    def test_legacy_done_record_backfills_rebuild_plan_video_path_and_rebuilds_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root / "legacy_clip.mp4"
+            video.write_bytes(b"LEGACY_VIDEO_PAYLOAD_123456")
+            size, mtime_ns, fp = compute_file_fingerprint(video)
+
+            svc = ReviewService(
+                root / "data",
+                start_worker=False,
+                start_watcher=False,
+            )
+            try:
+                clauses = [
+                    {"id": 0, "start_ms": 0, "end_ms": 3000, "timecode": "00:00-00:03", "text": "开场展示羊毛大衣版型"},
+                    {"id": 1, "start_ms": 3000, "end_ms": 6500, "timecode": "00:03-00:06", "text": "全网最低199元赶紧拍"},
+                    {"id": 2, "start_ms": 6500, "end_ms": 11000, "timecode": "00:06-00:11", "text": "上身显瘦不压个子通勤百搭"},
+                ]
+                compliance_hits = [
+                    {"clause_id": 1, "start_ms": 3000, "end_ms": 6500, "text": "全网最低199元赶紧拍", "words": ["全网最低"]},
+                ]
+                item = svc.store.create_item(
+                    file_path=video,
+                    fingerprint=fp,
+                    file_size=size,
+                    file_mtime_ns=mtime_ns,
+                    source="manual",
+                    enable_compliance=True,
+                    status="done",
+                )
+                # 模拟升级前旧记录：无 rebuild_plan、无 video_path
+                svc.store.update_item(
+                    item["id"],
+                    video_path="",
+                    clauses=clauses,
+                    compliance_hits=compliance_hits,
+                    result={
+                        "verdict": "minor_fix",
+                        "overall_score": 72,
+                        "one_line_summary": "存在违规句需删除",
+                    },
+                )
+
+                detail = svc.get_detail(item["id"])
+                self.assertEqual(Path(detail["video_path"]).resolve(), video.resolve())
+                plan = detail["result"].get("rebuild_plan")
+                self.assertIsInstance(plan, dict)
+                self.assertTrue(plan.get("is_legacy_fallback"))
+                self.assertEqual([c["clause_index"] for c in plan["clips"]], [1, 3])
+                self.assertEqual([d["clause_index"] for d in plan["dropped"]], [2])
+
+                draft_root = root / "jy_drafts"
+                receipt = svc.rebuild_jianying_draft(
+                    item["id"],
+                    draft_root=str(draft_root),
+                    draft_name="旧记录重构草稿",
+                )
+                self.assertEqual(receipt["draft_name"], "旧记录重构草稿")
+                self.assertEqual(receipt["clip_count"], 2)
+                draft_dir = Path(receipt["draft_dir"])
+                self.assertTrue((draft_dir / "draft_content.json").is_file())
+            finally:
+                svc.close()
+
 
 class JianyingRebuildDraftTest(unittest.TestCase):
     def setUp(self):

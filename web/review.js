@@ -133,8 +133,50 @@
     return Promise.resolve();
   }
 
+  function getEffectiveRebuildPlan(item) {
+    if (!item || item.status !== 'done') return null;
+    const rawPlan = item?.result?.rebuild_plan;
+    if (rawPlan && typeof rawPlan === 'object' && (Array.isArray(rawPlan.clips) || Array.isArray(rawPlan.dropped))) {
+      return rawPlan;
+    }
+    const clauses = Array.isArray(item.clauses) ? item.clauses : [];
+    const enableComp = item.enable_compliance !== false;
+    const clips = [];
+    const dropped = [];
+    let estimatedMs = 0;
+    clauses.forEach((c, idx) => {
+      const text = String(c?.text || '').trim();
+      const startMs = Number(c?.start_ms || 0);
+      const endMs = Number(c?.end_ms || 0);
+      const hasComp = enableComp && Array.isArray(c?.compliance_hits) && c.compliance_hits.length > 0;
+      const entry = {
+        clause_index: idx + 1,
+        start_ms: startMs,
+        end_ms: endMs,
+        timecode: c?.timecode || fmtMsRange(startMs, endMs),
+        text,
+        role: '',
+        reason: hasComp ? `违规句（${c.compliance_hits[0]}）` : '',
+      };
+      if (hasComp) {
+        dropped.push(entry);
+      } else if (text) {
+        clips.push(entry);
+        if (endMs > startMs) estimatedMs += endMs - startMs;
+      }
+    });
+    return {
+      summary: '',
+      clips,
+      dropped,
+      estimated_duration_ms: estimatedMs,
+      reordered_script: clips.map((c) => c.text).join('\n'),
+      is_legacy_fallback: true,
+    };
+  }
+
   function ensureRebuildState(item, forceReset = false) {
-    const plan = item?.result?.rebuild_plan;
+    const plan = getEffectiveRebuildPlan(item);
     if (!plan) return null;
     const planSig = JSON.stringify([item.updated_at || '', plan.clips || [], plan.dropped || []]);
     const existing = state.rebuildDrafts[item.id];
@@ -170,7 +212,7 @@
   }
 
   function renderRebuildSectionHtml(item) {
-    const plan = item?.result?.rebuild_plan;
+    const plan = getEffectiveRebuildPlan(item);
     if (!plan) return '';
     const rb = ensureRebuildState(item);
     if (!rb) return '';
@@ -239,6 +281,13 @@
         </div>`
       : '';
 
+    const legacyNoticeHtml = plan.is_legacy_fallback
+      ? `<div class="rv-legacy-notice" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;margin:8px 0 12px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.32);font-size:13px;">
+          <span>当前为升级前历史记录，已按原顺序自动剔除违规句生成默认时间线；如需 AI 智能重排顺序，点击右上角『重审』即可</span>
+          <button type="button" class="button ghost small" data-rv-retry="${esc(item.id)}">重审获取 AI 重排</button>
+        </div>`
+      : '';
+
     return `<section class="rv-section rv-rebuild-card" id="rvRebuildSection">
       <div class="rv-section-head">
         <h3>AI 重排后台词 &amp; 新建时间线（人工确认后写入剪映）</h3>
@@ -247,6 +296,7 @@
           <button type="button" class="button ghost small" id="rvResetRebuild">恢复 AI 推荐顺序</button>
         </div>
       </div>
+      ${legacyNoticeHtml}
       ${plan.summary ? `<p class="rv-rebuild-summary">${esc(plan.summary)}</p>` : ''}
       <div class="rv-script-preview">
         <div class="rv-script-preview-head">
@@ -797,7 +847,7 @@
 
       if (e.target.closest('#rvCopyReorderedScript')) {
         const item = state.detail;
-        const plan = item?.result?.rebuild_plan;
+        const plan = getEffectiveRebuildPlan(item);
         if (!item || !plan) return;
         const rb = ensureRebuildState(item);
         const { script } = computeRebuildPreview(rb, plan);

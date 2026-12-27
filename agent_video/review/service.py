@@ -763,11 +763,42 @@ class ReviewService:
         }
         return {"items": summaries, "counts": counts}
 
+    def _hydrate_legacy_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        """对升级前的历史记录懒回填 ``video_path`` 与 ``result.rebuild_plan``，不覆盖已有数据。"""
+        hydrated = dict(item)
+        if not str(hydrated.get("video_path") or "").strip():
+            fp_str = str(hydrated.get("file_path") or "").strip()
+            if fp_str:
+                fp = Path(fp_str)
+                if is_supported_video(fp):
+                    hydrated["video_path"] = str(fp)
+
+        if hydrated.get("status") == "done":
+            clauses = hydrated.get("clauses") or []
+            if clauses:
+                raw_result = hydrated.get("result")
+                result = dict(raw_result) if isinstance(raw_result, dict) else {}
+                existing_plan = result.get("rebuild_plan")
+                has_valid_plan = isinstance(existing_plan, dict) and bool(
+                    existing_plan.get("clips") or existing_plan.get("dropped")
+                )
+                if not has_valid_plan:
+                    fallback_plan = normalize_rebuild_plan(
+                        None,
+                        clauses=clauses,
+                        compliance_hits=hydrated.get("compliance_hits") or [],
+                        enable_compliance=bool(hydrated.get("enable_compliance", True)),
+                    )
+                    fallback_plan["is_legacy_fallback"] = True
+                    result["rebuild_plan"] = fallback_plan
+                    hydrated["result"] = result
+        return hydrated
+
     def get_detail(self, item_id: str) -> dict[str, Any]:
         item = self.store.get_item(item_id)
         if item is None:
             raise KeyError(f"终审记录不存在：{item_id}")
-        return item
+        return self._hydrate_legacy_item(item)
 
     def submit(
         self,
@@ -987,6 +1018,7 @@ class ReviewService:
         item = self.store.get_item(item_id)
         if item is None:
             raise KeyError(f"终审记录不存在：{item_id}")
+        item = self._hydrate_legacy_item(item)
 
         target_video_str = str(video_path or item.get("video_path") or "").strip()
         if not target_video_str:
