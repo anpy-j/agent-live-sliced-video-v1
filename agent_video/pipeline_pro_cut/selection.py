@@ -402,13 +402,15 @@ def apply_wash3_review(data: dict[str, Any],
         )
 
     after_seconds = round(sum(_duration(legal_by_id[cid]) for cid in revised_ids), 3)
-    target_min = float(target_seconds[0])
-    # 保护门禁：若三洗修订出现大量非法 ID（如误把行号当 ID）或导致健康成片异常大幅缩水（跌破 65% 且远低于下限），安全回退二洗
+    target_min = min(float(target_seconds[0]), float(target_seconds[1]))
+    # 保护门禁：仅拦截大量非法 ID（如误把行号当 ID）或极端误删导致的灾难性残片（< 30–35s），
+    # 允许三洗把注水成片正常去水瘦身（如 120s → 60s），绝不误回退二洗。
     excessive_invalid = len(dropped_invalid) >= max(4, len(revised_ids) // 3)
+    disaster_floor = min(35.0, max(20.0, target_min * 0.6))
     abnormal_shrink = (
-        before_seconds >= target_min * 0.85
-        and after_seconds < before_seconds * 0.65
-        and after_seconds < target_min - 10.0
+        before_seconds >= max(45.0, disaster_floor * 1.5)
+        and after_seconds < before_seconds * 0.50
+        and after_seconds < disaster_floor
     )
     if excessive_invalid or abnormal_shrink:
         reason_tag = "含大量非法ID" if excessive_invalid else f"异常缩水({before_seconds:.1f}s→{after_seconds:.1f}s)"
@@ -1382,8 +1384,8 @@ def detect_isolated_short_fragments(merged_clips: list[dict[str, Any]],
     return []
 
 
-def _is_weak_micro_fragment(text: str) -> bool:
-    """判断 <=1.5s 孤立微碎段是否属于弱口水/悬空/无硬核参数的碎句（可优先桥接或安全清理）。"""
+def _is_explicit_filler_or_weak_micro(text: str) -> bool:
+    """判断孤立微碎段是否属于明确的弱过渡、残头连词、互动问句或直播口水（应直接干净删除，绝不桥接拉回邻句）。"""
     raw = str(text or "").strip()
     if not raw:
         return True
@@ -1396,9 +1398,35 @@ def _is_weak_micro_fragment(text: str) -> bool:
             or _WEAK_OPENING_TAG_Q_RE.search(simplified)
             or _WEAK_SUDDEN_RESULT_RE.match(simplified)):
         return True
-    # 含明确量化硬核参数（微米/零下/厘米/穿20年/重纬）则不视作弱口水
-    if _GENERIC_NUM_UNIT_RE.search(simplified) or _HOOK_PUNCH_RE.search(simplified):
+    return False
+
+
+def _has_core_selling_signal(text: str) -> bool:
+    """判断短句是否携带实质卖点/工艺/版型/规格信号（而非空泛夸赞或口水过渡）。"""
+    simplified = to_simplified(str(text or "").strip())
+    if not simplified:
         return False
+    if (_GENERIC_NUM_UNIT_RE.search(simplified)
+            or _HOOK_PUNCH_RE.search(simplified)
+            or _extract_spec_topics(simplified)
+            or _extract_canonical_concepts(simplified, set())):
+        return True
+    return bool(re.search(
+        r"(?:细节|工艺|做工|走线|版型|板型|廓形|面料|料子|羊毛|鹅绒|羽绒|真丝|桑蚕丝|羊绒|宋锦|提花|刺绣|双面|单面|肩线|腰线|下摆|垂坠|抗皱|考究|精纺)",
+        simplified,
+    ))
+
+
+def _is_weak_micro_fragment(text: str) -> bool:
+    """判断 <=1.5s 孤立微碎段是否属于弱口水/悬空/无硬核卖点的碎句（应直接安全清理）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    if _is_explicit_filler_or_weak_micro(raw):
+        return True
+    if _has_core_selling_signal(raw):
+        return False
+    simplified = to_simplified(raw)
     cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", simplified))
     return len(cjk) <= 10
 
@@ -1414,7 +1442,8 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
                                      pool_ids: set[int] | None = None,
                                      removed_ids: set[int] | None = None
                                      ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
-    """三洗后确定性孤立微碎段清理兜底：仅允许桥接 Wash 1 干货池内、未被三洗/瘦身删除且安全合规的紧邻句；否则在总时长安全时直接剔除 <1.55s 孤立碎段。"""
+    """三洗后确定性孤立微碎段清理兜底：弱口水/过渡残句直接干净删除（不绑死时长下限）；仅当碎句本身携带核心卖点半句且 Wash 1 池内紧邻句同样为实质卖点时才桥接补全。"""
+    _ = target_seconds
     if not sections or not all_clauses:
         return copy.deepcopy(sections), [int(cid) for s in sections for cid in s["ids"]], []
 
@@ -1432,7 +1461,6 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
         return working, ordered, []
 
     merged_clips = merge_contiguous_clauses(ordered, sorted_all, max_gap=max_gap)
-    target_min = min(float(target_seconds[0]), float(target_seconds[1]))
     running_total = sum(_duration(by_id[cid]) for cid in ordered)
     used_ids = set(ordered)
     allowed_pool = {int(x) for x in pool_ids} if pool_ids is not None else None
@@ -1451,9 +1479,7 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
         txt = str(cand.get("text") or "").strip()
         if not txt or check_pro_cut_compliance(txt) is not None:
             return False
-        if (is_bloated_or_live_filler(txt) is not None
-                or _LIVE_ORDER_PUSH_RE.search(txt)
-                or _MEANINGLESS_FILLER_ONLY_RE.match(txt)
+        if (_is_weak_micro_fragment(txt)
                 or _STUMBLE_SELF_CORRECT_RE.search(txt)
                 or _QA_CHATTER_RE.search(txt)
                 or _CARE_INSTRUCTION_RE.search(txt)):
@@ -1481,11 +1507,28 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
                 continue
 
             clause = by_id[cid]
+            clause_txt = str(clause.get("text") or "").strip()
             dur = _duration(clause)
             rank = rank_by_id.get(cid)
-            bridged = False
+            remaining_count = len(used_ids) - 1
 
-            # 优先尝试与 Wash 1 池内未被删且安全合规的紧邻后句/前句（间隔 <= bridge_max_gap）自然桥接且合并后 <= max_merged_seconds
+            # 1) 明确属于弱过渡/口水/无卖点残句时，直接干净删除，绝不为了保时长强行桥接拉回邻句
+            if _is_weak_micro_fragment(clause_txt):
+                if remaining_count >= 1:
+                    used_ids.discard(cid)
+                    running_total -= dur
+                    actions.append({
+                        "action": "dropped_micro_fragment",
+                        "id": cid,
+                        "duration": round(dur, 2),
+                        "text": clause_txt[:24],
+                    })
+                else:
+                    new_ids.append(cid)
+                continue
+
+            # 2) 仅当该微碎句本身携带核心卖点信号，且 Wash 1 池内紧邻句同样为非口水实质卖点时才桥接补全
+            bridged = False
             if rank is not None:
                 if rank + 1 < len(sorted_all):
                     nxt = sorted_all[rank + 1]
@@ -1531,25 +1574,15 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
             if bridged:
                 continue
 
-            # 无法安全桥接：总时长剔除后仍 >= target_min - 4 时确定性直接剔除 <1.55s 孤立微碎段；
-            # 短素材时仅对弱口水微碎段且非唯一段执行安全剔除
-            remaining_count = len(used_ids) - 1
-            safe_to_drop = remaining_count >= 1 and (
-                (running_total - dur >= target_min - 4.0 - 1e-6)
-                or (
-                    running_total < target_min - 4.0
-                    and remaining_count >= 2
-                    and _is_weak_micro_fragment(str(clause.get("text") or ""))
-                )
-            )
-            if safe_to_drop:
+            # 3) 无法安全桥接时，解除 target_min 硬下限绑定：只要非唯一剩余句即可干净剔除孤立微碎段
+            if remaining_count >= 1:
                 used_ids.discard(cid)
                 running_total -= dur
                 actions.append({
                     "action": "dropped_micro_fragment",
                     "id": cid,
                     "duration": round(dur, 2),
-                    "text": str(clause.get("text") or "").strip()[:24],
+                    "text": clause_txt[:24],
                 })
             else:
                 new_ids.append(cid)
@@ -2168,9 +2201,8 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
     # 2) 模拟合并后检查超长段（>9.5s 标 P0 硬上限；>9.0s 或 >=5 句且 >8.5s 标 WARN 预警）
     merged_clips = merge_contiguous_clauses(ordered_ids, all_clauses, max_gap=max_gap)
 
-    # 2a) 长素材过碎/段数过多 P0 门禁（目标 >=90s 且 >24 段，或 >22 段且均长 <4.2s）
-    target_mid = (low_target + high_target) / 2.0
-    if target_mid >= 90.0 - 1e-6 and merged_clips:
+    # 2a) 长素材过碎/段数过多 P0 门禁（上限 >=90s 且 >24 段，或 >22 段且均长 <4.2s）
+    if high_target >= 90.0 - 1e-6 and merged_clips:
         avg_seg_dur = sum(_duration(c) for c in merged_clips) / len(merged_clips)
         if len(merged_clips) > 24 or (len(merged_clips) > 22 and avg_seg_dur < 4.2 - 1e-6):
             short_seg_ids = [int(c["id"]) for c in merged_clips if _duration(c) < 2.8][:8]
@@ -2180,7 +2212,7 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 "affected_ids": short_seg_ids or [int(c["id"]) for c in merged_clips[:6]],
                 "message": (
                     f"全片合并播放段多达 {len(merged_clips)} 段（均长 {avg_seg_dur:.1f}s），明显偏碎！"
-                    "请把零碎 1–2s 孤句替换/合并为干货池里更完整的 4–8.5s 连贯语段，压回 16–22 个扎实连贯段"
+                    "请删除零碎 1–2s 孤句或整合为干货池里更完整的 4–8.5s 连贯语段，压回 ≤22 个扎实连贯段"
                 ),
             })
     overlong_items = find_overlong_clips(
@@ -2320,7 +2352,7 @@ def build_wash3_precheck_hints(wash2_result: dict[str, Any],
                 "affected_ids": alert["clip_ids"],
                 "message": (
                     f"检测到全片多个段落跨段重复同一细分卖点「{alert['topic']}」（{seg_label}，共 {alert['total_seconds']:.1f}s），"
-                    f"请核查：① 若讲不同维度/互补新信息则归拢到相邻区块一次讲透；② 若属车轱辘复读则只留讲得最透的 1 段，并补入未覆盖的核心卖点保住 {low_target:g}–{high_target:g}s"
+                    f"请核查：① 若讲不同维度/互补新信息则归拢到相邻区块一次讲透；② 若属车轱辘复读则只留讲得最透的 1 段，直接删重瘦身（严禁为凑 {low_target:g}–{high_target:g}s 时长保留复读或塞水话）"
                 ),
             })
         else:

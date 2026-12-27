@@ -67,10 +67,10 @@ class VersionsTest(unittest.TestCase):
                     app.store.update_job(job['id'], pipeline_version='v2')
                 self.assertEqual(app.store.get_job(job['id'])['pipeline_version'], version)
             pro_cut_job = app.create_job({'source_path': str(source), 'pipeline_version': 'pro_cut'})
-            self.assertEqual(PRO_CUT_DEFAULT_TARGET, (110.0, 130.0))
-            self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, '110-130')
+            self.assertEqual(PRO_CUT_DEFAULT_TARGET, (55.0, 120.0))
+            self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, '55-120')
             self.assertEqual(pro_cut_job['pipeline_version'], 'pro_cut')
-            self.assertEqual(pro_cut_job['target_seconds'], '110-130')
+            self.assertEqual(pro_cut_job['target_seconds'], '55-120')
             for version in ('v2', 'v3'):
                 with self.assertRaises(ValueError):
                     app.create_job({'job_type': 'remix', 'pipeline_version': version})

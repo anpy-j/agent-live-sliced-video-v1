@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..pipeline_versions import PRO_CUT_DEFAULT_TARGET
+
 _LOCK = threading.RLock()
 
 
@@ -46,6 +48,17 @@ def filter_entries_by_schema(entries: list[dict[str, Any]],
     return [e for e in entries if str(e.get("schema_version") or "").strip() == target]
 
 
+def filter_entries_excluding_job(entries: list[dict[str, Any]],
+                               exclude_job_id: str | None) -> list[dict[str, Any]]:
+    """排除与当前 job_id 相同的历史条目，防止任务重启或重跑时触发自我防撞车。"""
+    if not entries:
+        return []
+    excluded = str(exclude_job_id or "").strip()
+    if not excluded:
+        return list(entries)
+    return [e for e in entries if str(e.get("job_id") or "").strip() != excluded]
+
+
 def record_edit_history(shared_dir: Path, *,
                         job_id: str,
                         angle: str,
@@ -54,9 +67,10 @@ def record_edit_history(shared_dir: Path, *,
                         hook_member_ids: list[int] | None = None,
                         ordered_member_ids: list[int] | None = None,
                         schema_version: str | None = None) -> dict[str, Any]:
-    """原子追加本次爆款精剪成片编排记录到 shared/edit_history.json（带 schema_version 隔离）。"""
+    """原子写入本次爆款精剪成片编排记录到 shared/edit_history.json（按 job_id 幂等覆盖 + schema_version 隔离）。"""
+    clean_job_id = str(job_id).strip()
     entry = {
-        "job_id": str(job_id),
+        "job_id": clean_job_id,
         "created_at": _utc_now(),
         "angle": str(angle),
         "hook_ids": [int(x) for x in hook_ids],
@@ -70,6 +84,8 @@ def record_edit_history(shared_dir: Path, *,
     path.parent.mkdir(parents=True, exist_ok=True)
     with _LOCK:
         entries = load_edit_history(shared_dir)
+        if clean_job_id:
+            entries = [e for e in entries if str(e.get("job_id") or "").strip() != clean_job_id]
         entries.append(entry)
         payload = {"version": 1, "entries": entries}
         tmp_name: str | None = None
@@ -126,10 +142,11 @@ def resolve_used_hook_ids(entries: list[dict[str, Any]],
                           pool_clauses: list[dict[str, Any]],
                           *,
                           schema_version: str | None = None,
-                          max_recent: int = 5
+                          max_recent: int = 5,
+                          exclude_job_id: str | None = None
                           ) -> tuple[list[int], dict[str, Any]]:
-    """提取本素材同 schema 最近最多 max_recent 次（默认 5 次）成片的开头 ID 防撞车；池子耗尽时优雅轮换。"""
-    scoped = filter_entries_by_schema(entries, schema_version)
+    """提取本素材同 schema 最近最多 max_recent 次（默认 5 次）成片的开头 ID 防撞车（自动排除当前 job_id）；池子耗尽时优雅轮换。"""
+    scoped = filter_entries_excluding_job(filter_entries_by_schema(entries, schema_version), exclude_job_id)
     if max_recent > 0 and len(scoped) > max_recent:
         scoped = scoped[-max_recent:]
     if not scoped or not pool_clauses:
@@ -161,12 +178,13 @@ def resolve_used_hook_ids(entries: list[dict[str, Any]],
 def resolve_used_clause_ids(entries: list[dict[str, Any]],
                             pool_clauses: list[dict[str, Any]],
                             *,
-                            target_min: float = 110.0,
+                            target_min: float = PRO_CUT_DEFAULT_TARGET[0],
                             fresh_ratio_threshold: float = 0.65,
-                            schema_version: str | None = None
+                            schema_version: str | None = None,
+                            exclude_job_id: str | None = None
                             ) -> tuple[list[int], dict[str, Any]]:
-    """提取同素材同 schema 最近 1 次已完成爆款精剪的正文已用子句集合（不取历史全量并集），供二剪标注 [历史已用] vs [新]。"""
-    scoped = filter_entries_by_schema(entries, schema_version)
+    """提取同素材同 schema 最近 1 次已完成爆款精剪的正文已用子句集合（自动排除当前 job_id），供二剪标注 [历史已用] vs [新]。"""
+    scoped = filter_entries_excluding_job(filter_entries_by_schema(entries, schema_version), exclude_job_id)
     if not scoped or not pool_clauses:
         return [], {
             "used_clause_ids": [],

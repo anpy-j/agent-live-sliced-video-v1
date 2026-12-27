@@ -360,15 +360,15 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
             3,
         )
 
-        # 低召回自动补捞：若首轮池子过窄且 S2 仍有充足未选素材，自动触发 1 次补捞 LLM（异常优雅降级）
+        # 极端低召回保底补捞：仅当首轮池子跌破极端保底线（<45s 且明显低于 S2 合规语音 30%）时才触发 1 次轻量补捞，绝不强行灌水凑大池
         s2_total_dur = round(
             sum(max(0.0, float(c["end"]) - float(c["start"])) for c in usable), 3,
         )
-        target_max = max(float(target_seconds[0]), float(target_seconds[1]))
-        refill_threshold = min(target_max * 1.65, s2_total_dur * 0.55)
+        target_min = min(float(target_seconds[0]), float(target_seconds[1]))
+        refill_threshold = min(45.0, max(25.0, target_min * 0.85), s2_total_dur * 0.30)
         refill_triggered = False
         refill_added_ids: list[int] = []
-        if pool_seconds < refill_threshold - 1e-6 and s2_total_dur > pool_seconds * 1.35 + 1e-6:
+        if pool_seconds < refill_threshold - 1e-6 and s2_total_dur > pool_seconds * 1.5 + 1e-6:
             remaining_s2 = [c for c in usable if int(c["id"]) not in seen_ids]
             if remaining_s2:
                 refill_triggered = True
@@ -379,7 +379,7 @@ def run_s3_wash1(clauses: list[dict[str, Any]],
                     overlap_clauses=0,
                 )
                 refill_candidates = refill_chunks[0] if refill_chunks else remaining_s2
-                needed_sec = max(40.0, refill_threshold - pool_seconds)
+                needed_sec = max(25.0, min(60.0, refill_threshold * 1.6 - pool_seconds))
                 emit(
                     on_stage, "judge", "start",
                     f"一洗首轮召回偏低（{pool_seconds:.1f}s / S2 {s2_total_dur:.1f}s），触发低召回自动补捞（{len(refill_candidates)} 句未选池）",

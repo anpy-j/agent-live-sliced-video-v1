@@ -17,14 +17,14 @@ WASH1_CHUNK_OVERLAP_CLAUSES = 6
 PAUSE_BREAK_SECONDS = 3.0
 NATURAL_BLOCK_GAP_SECONDS = 3.5
 MAX_HOOK_SECONDS = 7.0
-BREATH_COMP_LOW_ADD = 6.0
+BREATH_COMP_LOW_ADD = 0.0
 BREATH_COMP_HIGH_ADD = 4.0
 
 
 def resolve_selection_target(target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
                              *,
                              pool_seconds: float | None = None) -> tuple[float, float, bool]:
-    """计算气口/口头词精修补偿后的原始选句目标区间（池子充足时 +6s/+4s，确保终片稳落 target_seconds）。"""
+    """计算气口/口头词精修余量后的原始选句弹性区间（绝不强抬下限，仅在池子充足时给上限留轻微气口余量）。"""
     low = min(float(target_seconds[0]), float(target_seconds[1]))
     high = max(float(target_seconds[0]), float(target_seconds[1]))
     if pool_seconds is not None and float(pool_seconds) >= high + 8.0:
@@ -33,18 +33,16 @@ def resolve_selection_target(target_seconds: tuple[float, float] = PRO_CUT_DEFAU
 
 
 def resolve_wash1_pool_target(target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET) -> tuple[int, int]:
-    """按成片目标时长动态计算一洗干货池目标体量（默认 110–130s → 208–286s，约 210–280s）。"""
+    """按成片时长上限计算一洗干货池弹性建议上限区间（默认 55–120s → 最多捞至 160–200s，不设硬下限强凑）。"""
     low_target, high_target = float(target_seconds[0]), float(target_seconds[1])
     effective_max = max(low_target, high_target)
-    pool_low = max(180, int(round(effective_max * 1.6)))
-    pool_high = max(240, int(round(effective_max * 2.2)))
-    if pool_high < pool_low + 40:
-        pool_high = pool_low + 40
-    return (pool_low, pool_high)
+    pool_soft = max(100, int(round(effective_max * 1.33)))
+    pool_cap = max(pool_soft + 40, int(round(effective_max * 1.67)))
+    return (pool_soft, pool_cap)
 
 
 def estimate_punchy_clip_range(target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET) -> tuple[int, int]:
-    """按 2–8s 短平快金句节奏估算目标片长对应的理想合并段数区间（默认 110–130s → 20–35 段）。"""
+    """按 2–8s 短平快金句节奏估算目标片长对应的理想合并段数区间（如 55–120s → 10–32 段）。"""
     low, high = float(target_seconds[0]), float(target_seconds[1])
     effective_low = min(low, high)
     effective_high = max(low, high)
@@ -409,18 +407,18 @@ def build_wash1_prompt(clauses: list[dict[str, Any]],
     pool_low, pool_high = int(resolved_pool[0]), int(resolved_pool[1])
     target_min = float(resolved_target[0])
     if chunk_total > 1:
-        low_s = max(50, round(pool_low / chunk_total))
-        high_s = max(80, round(pool_high / chunk_total))
+        low_s = max(40, round(pool_low / chunk_total))
+        high_s = max(60, round(pool_high / chunk_total))
         chunk_note = (
             f"【超长场次分块说明】当前为全文第 {chunk_index + 1}/{chunk_total} 块"
-            f"（共 {len(clauses)} 句 / {total_dur}s）。请在本块内捞出约 {low_s}–{high_s} 秒高价值讲货句子"
-            "（若本块有效干货不足则宁缺毋滥、保留全部真干货，绝不塞垃圾凑数）。\n"
+            f"（共 {len(clauses)} 句 / {total_dur}s）。请在本块内最多捞至约 {low_s}–{high_s} 秒高价值讲货句子（上限封顶、不设硬下限："
+            "若本块不重复的真干货少于此数则宁缺毋滥、只留真干货，绝不塞水话或反复车轱辘凑数）。\n"
         )
     else:
         chunk_note = (
             f"【全场口播概况】共 {len(clauses)} 句 / 约 {total_dur} 秒。"
-            f"请捞出约 {pool_low}–{pool_high} 秒高价值讲货干货池"
-            f"（若源素材有效干货本身不足 {pool_low} 秒甚至不足 {target_min:g} 秒，则宁缺毋滥、保留全部真干货，绝不塞垃圾凑数）。\n"
+            f"请按弹性上限原则捞出高价值讲货干货池，**最多捞至约 {pool_low}–{pool_high} 秒，不设硬下限**"
+            f"（若源素材不重复的真干货只有 50–100 秒甚至不足 {target_min:g} 秒，则宁缺毋滥、只保留全部真干货，绝不塞水话或重复凑池子）。\n"
         )
 
     if product_name and str(product_name).strip():
@@ -455,10 +453,13 @@ def build_wash1_prompt(clauses: list[dict[str, Any]],
         "     ③ **震撼视觉/稀缺/硬核实测**（如「会发光的皇室婴驼大衣」「这款是红色卫衣(位移)里面真算天花板了」「如果蕾丝有等级，我这一件给到夯」「零下30度去哈尔滨都不冷」）。\n"
         "3. **不因口头禅误杀真卖点**：句子含「姐妹们/宝贝/宝宝/家人们/看到了吗/真的/其实」时，只要句中在讲实质卖点/情绪种草/工艺细节，必须保留。\n"
         "4. **先提炼主商品与 3–5 个合规核心王炸卖点**：`core_selling_points` 全部聚焦面料/原料/纹样/工艺/版型/显瘦体感/耐穿或场景价值，严禁包含任何大牌名、款号、价格或极限词。\n"
-        f"5. **连贯小段池导向（约 {pool_low}–{pool_high} 秒高密度干货池，长素材严禁每隔几分钟只抠 1 句孤立碎句！）**：\n"
-        "   - 选中一个核心卖点时，请尽量**顺带保留紧邻的 2–4 句完整讲解（小串 4–8 秒、绝不超 9.5 秒）**，不要每隔 2 分钟只抠 1 句 1.5–2s 的孤立残句；同时依然狠刀跳过中间绕弯废话和长独白，不要捞 `< 1.8s` 孤立无意义碎感叹句，确保留下的句子连贯可读。\n"
+        f"5. **连贯小段池导向（弹性上限约 {pool_low}–{pool_high} 秒，宁缺毋滥、严禁为撑大池子灌水！）**：\n"
+        "   - 选中一个核心卖点时，请尽量**顺带保留紧邻的 2–4 句完整讲解（小串 4–8 秒、绝不超 9.5 秒）**，不要每隔 2 分钟只抠 1 句 1.5–2s 的孤立残句；同时狠刀跳过中间绕弯废话和长独白，不要捞 `< 1.8s` 孤立无意义碎感叹句，确保留下的句子连贯可读。\n"
         "   - 务必重点捞回高促单硬核实测与穿搭句：保暖温标（如零下30-40度）、穿一年不起球、不粘毛顺滑实测、混搭/叠穿质感、细节工艺、显瘦遮小腹/藏胯等！\n"
-        "6. **坚决封杀以下直播调度/尺码自报/库存售罄与卖货废话**：\n"
+        "6. **坚决封杀以下空泛水话、重复车轱辘、直播调度/尺码自报与库存售罄废话**：\n"
+        "   - ❌ **空泛夸赞与纯氛围水话**：没有具体面料/工艺/版型/体感依据的纯情绪空夸与凑字氛围句（如只泛泛说「真的很漂亮」「极其高级」「走到你心里」「有氛围感好不好」却不讲具体原因）；\n"
+        "   - ❌ **直播间老客暖场与互动水话**：脱离商品干货的暖场提问、问老客是否收到、催观众自己感受、拉家常式互动口水；\n"
+        "   - ❌ **同卖点反复车轱辘**：主播在长直播里把同一个卖点换句式讲 5–10 遍时，只保留讲得最透、信息密度最高、表达最顺的 1–2 处代表段，其余高度同义复述果断跳过，绝不为了凑时长把同一卖点反复捞进池子；\n"
         "   - ❌ 直播间现场调度/元话术/催拍库存售罄（如「再给你穿一下反面」「来大衣给我一下」「给我拿一下」「我先说一遍啊」「看到了吗」独立无信息句、「卖完/卖网子/没货了/余量/上链接/最后几件/快去拍/领券/换账号」、串场白）；\n"
         "   - ❌ 尺码自报与挑色/身高答疑（如「我穿的是S的」「拍M码」「1米6以上穿长的」；注意放行真实商品参数如「1米5几小个子友好」「90几不超100厘米」「70桑蚕丝」「零下30度」）；\n"
         "   - ❌ 绕弯科普/废话铺垫（如「肯定是不多的对吧」「有白的灰的还有黄的它长的还有黄的」「一辈子只有那一个月」）；\n"
@@ -637,18 +638,22 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
     if angle and str(angle).strip():
         angle_block = f"\n【本轮指定切入方向】{str(angle).strip()}（请优先围绕该方向挑选合规王炸开头与起承转合主线）\n"
 
-    short_pool_note = ""
+    short_pool_note = (
+        f"- **宁缺毋滥铁律（全局生效，最高时长原则！）**：**{high:g} 秒是上限封顶、绝非必须凑满的指标**，不硬凑下限！"
+        "干货有多少就出多少秒（哪怕 55–80 秒，干净高密度远胜 120 秒灌水）；**同一核心卖点只讲最狠的 1 遍**，"
+        "严禁为了凑时长重复车轱辘，或保留空泛夸赞、直播间老客暖场、纯氛围口水句！\n"
+    )
     if pool_dur < low:
-        short_pool_note = (
-            f"注意：当前干货池总长仅 {pool_dur:.1f}s，低于目标下限 {low:g}s；"
-            "请宁缺毋滥，只输出全部高价值真干货，绝不重复拼凑或塞垃圾！\n"
+        short_pool_note += (
+            f"- 注意：当前干货池总长仅 {pool_dur:.1f}s，低于建议参考下限 {low:g}s；"
+            "请严格只输出高价值真干货，绝不重复拼凑或塞垃圾！\n"
         )
 
     duration_guide = (
-        f"- 终片目标时长：**{low:g}–{high:g} 秒**；因后续气口与口头词精修会扣减约 5–6 秒，"
-        f"本轮**原始选句总时长请落在 {sel_low:g}–{sel_high:g} 秒**（理想约 {sel_mid:g} 秒），用真干货把主线讲透，严禁塞垃圾或复读凑时长。\n"
+        f"- 终片弹性时长：**上限封顶 {high:g} 秒**（建议弹性参考 **{low:g}–{high:g} 秒**，计入气口精修余量原始选句请控制在 **{sel_low:g}–{sel_high:g} 秒** 以内、绝不超 {sel_high:g} 秒），"
+        "核心卖点讲透即收口，绝不为凑满上限或下限而注水复读。\n"
         if comp_applied
-        else f"- 目标总时长：**{low:g}–{high:g} 秒**（理想约 {sel_mid:g} 秒），用真干货卖点与实测把主线讲透，严禁塞垃圾或复读凑时长。\n"
+        else f"- 终片弹性时长：**上限封顶 {high:g} 秒**（建议弹性参考 **{low:g}–{high:g} 秒**），核心卖点讲透即收口，绝不为凑时长而注水复读。\n"
     )
 
     return (
@@ -663,8 +668,8 @@ def build_wash2_prompt(pool_clauses: list[dict[str, Any]],
         f"{anti_collision_block}"
         f"{angle_block}\n"
         f"{_DOUYIN_COMPLIANCE_BLOCK}\n"
-        "【核心编导结构：一条「起 → 承 → 转 → 合」种草主线（聚焦 3–4 个大卖点、16–22 个扎实连贯播放段）】\n"
-        "- **消灭碎片化东一句西一句**：优先挑 3.5–8.5 秒完整自然语段块（同块顺挑 2–4 句连贯金句），全片聚焦 **16–22 个扎实连贯播放段（均长 5–7s，严禁堆到 28–36 个碎段！）**，彻底消灭跨 20 多个时间点乱跳！\n"
+        "【核心编导结构：一条「起 → 承 → 转 → 合」种草主线（聚焦 3–4 个大卖点、上限 ≤ 22 个扎实连贯播放段）】\n"
+        "- **消灭碎片化东一句西一句**：优先挑 3.5–8.5 秒完整自然语段块（同块顺挑 2–4 句连贯金句），全片聚焦 **8–22 个扎实连贯播放段（按真干货体量自然收口，绝不为凑段数灌水，严禁堆到 28–36 个碎段！）**，彻底消灭跨 20 多个时间点乱跳！\n"
         "1. **起（`hook` 区块，严格只放开篇 1–2 个王炸抓手播放段，总时长严格 3–10 秒）**：挑全片最能让人 3 秒停滑的强痛点/反差/悬念/情绪王炸（不硬锁“身材痛点”，也不强制前 5 秒字面出现品类词）。\n"
         "   - 优先顺序：① 强痛点/反差击穿（如怕显老/怕显胖/难买高级款反差） > ② 情绪/场景画面冲击（如抢着穿/穿20年/节日贵气仪式感） > ③ 视觉稀缺/硬核实测（如会发光/零下30度不冷）。\n"
         "   - ❌ **严禁把 20–30 秒全塞进 `hook`**：`hook` 区块只留开篇 1–2 个播放段（3–10s），后面紧接的卖点展开必须归入 `selling_point`/`scene`/`proof` 区块！\n"
@@ -782,11 +787,10 @@ def build_wash3_prompt(wash2_result: dict[str, Any],
     points_line = "、".join(core_selling_points or []) or "（见成片上下文）"
 
     target_desc = (
-        f"终片目标 {low:g}–{high:g}s（计入气口精修扣减，原始选句请稳落在 {sel_low:g}–{sel_high:g}s）"
-        if comp_applied else f"目标区间 {low:g}–{high:g}s"
+        f"终片上限封顶 {high:g}s（建议弹性 {low:g}–{high:g}s，计入气口余量原始选句上限 {sel_high:g}s；干货有多少出多少，绝不硬凑下限）"
+        if comp_applied else f"终片上限封顶 {high:g}s（建议弹性 {low:g}–{high:g}s；干货有多少出多少，绝不硬凑下限）"
     )
-    replenish_target = f"{sel_low:g}–{sel_high:g}s" if comp_applied else f"{low:g}–{high:g}s"
-    replenish_min = sel_low if comp_applied else low
+    min_viable_floor = min(35, max(25, int(round(low * 0.65))))
 
     return (
         "直接分析，不调用外部工具或执行命令行。若平台要求通过 StructuredOutput "
@@ -804,15 +808,16 @@ def build_wash3_prompt(wash2_result: dict[str, Any],
         "   - 播放段 #1 够不够炸？绝不因缺字面品类词误杀真王炸；但首句命中承接残头、直播串场、说明书式伪 Hook、`<2.3s` 缺主语悬空反问或平淡泛指句属 P0 必改！\n"
         "   - **播放段 #2 有没有顺着 #1 往下接**？没接住必须立刻换成紧扣 #1 往下解释或放大痛点的顺接句！\n"
         "   - **`hook` 与 `cta` 边界铁律**：`hook` 区块只放开篇 1–2 个抓手播放段（3–10s，绝不塞 20–30s）；`cta` 必须在全片最后一个 section 且只放 1–2 个收口金句播放段（3–12s），绝不把正文塞进 `cta` 或在 `cta` 后面挂面料段！\n"
-        "2. **结构顺滑度与段数控制（消灭「东一句西一句」与 28–36 段过碎）**（`too_many_segments` / `fragmented_or_disordered` / `repetition` / `off_product_or_break`）：\n"
-        "   - 若全片超过 24 个播放段（或均长 <4.2s 且 >22 段），属 P0 过碎：请把零碎 1–2s 孤句替换/合并为干货池里更完整的 4–8.5s 连贯语段，压回 **16–22 个扎实连贯段**！\n"
-        "   - 从 #1 连读到尾，凡出现「突然换频道、非主语卖点散落全片 ≥3 处不相邻区间、相邻/近邻几乎复述同一卖点」的段落：不同维度归拢到相邻区块一次讲透，纯复读只留最强 1 句；同 section 内 ≤12s 倒序必须顺排。\n"
+        "2. **结构顺滑度、严删车轱辘复读与段数控制**（`too_many_segments` / `fragmented_or_disordered` / `repetition` / `off_product_or_break`）：\n"
+        "   - 若全片超过 24 个播放段（或均长 <4.2s 且 >22 段），属 P0 过碎：请删除零碎 1–2s 孤句或整合为更完整的 4–8.5s 连贯语段，压回 **≤ 22 个扎实连贯段**！\n"
+        "   - 从 #1 连读到尾，凡出现「突然换频道、同一核心卖点散落多处反复车轱辘、相邻/近邻几乎复述同一卖点」的段落：**同一卖点只留讲得最狠的 1 遍，其余同义复读直接狠删（不要只换个位置合并成一个大 section 却不删重复！）**；不同维度则归拢到相邻区块一次讲透，同 section 内 ≤12s 倒序必须顺排。\n"
         "   - 主语词（品类/颜色）多句出现 100% 保留。\n"
-        "3. **严禁长片段、微碎段、尺码库存与直播调度**（`overlong_segment` / `bloated_or_live_filler` / `fluff_or_qa` / `truncated_sentence`）：\n"
+        "3. **严禁长片段、微碎段、空泛口水/暖场、尺码库存与直播调度**（`overlong_segment` / `bloated_or_live_filler` / `fluff_or_qa` / `truncated_sentence`）：\n"
         "   - **凡合并播放段 > 9.5 秒**（带 `⚠超9.5s硬红线`），**必须实际删除段内**铺垫/绕弯/复述子句压到 **≤ 8.5s**（紧邻源子句即使拆到两个 section 仍会合并，不能只拆 section 而不删句！）。\n"
-        "   - **清理孤立微碎段与直播调度/尺码库存**：任意 `<= 1.45s` 或 `>= 2` 个 `< 1.8s` 孤立碎段必须删掉或换成 3.5–8.5s 完整金句；删除尺码自报（「我穿的是S的」「M码」）、库存售罄（「卖完/卖网子/没货了/最后几件/余量」）、直播调度/元话术（「再给你穿一下反面」「给我拿一下」「我先说一遍啊」「看到了吗」独立句）、报菜名、洗护说明、口误自纠与半截残句。\n"
-        "4. **合规与体量**（`compliance_violation`）：\n"
-        f"   - 保持 0 价格/券/大牌/极限词违规；原始选句总时长稳落在 **{replenish_target}**（确保气口精修后终片稳落 {low:g}–{high:g}s），若删改后低于 {replenish_min:g}s，从下方剩余干货池补入紧贴当前主题、不重复的 **3.5–8.5s 完整金句**。\n\n"
+        "   - **狠删空泛水话、孤立微碎段与直播调度/尺码库存**：任意 `<= 1.45s` 或 `>= 2` 个 `< 1.8s` 孤立碎段直接删除（或仅在缺核心卖点时替换为完整金句）；狠删空泛夸赞（只说好看/高级/有氛围却无依据）、直播间老客暖场提问、尺码自报（「我穿的是S的」「M码」）、库存售罄（「卖完/卖网子/没货了/最后几件/余量」）、直播调度/元话术（「再给你穿一下反面」「给我拿一下」「我先说一遍啊」「看到了吗」独立句）、报菜名、洗护说明、口误自纠与半截残句。\n"
+        "4. **合规与弹性时长（宁缺毋滥，严禁为凑时长补水话！）**（`compliance_violation`）：\n"
+        f"   - 保持 0 价格/券/大牌/极限词违规；**{high:g}s 为上限封顶、绝不硬凑下限**（删掉废话和复读后落到 55–85s 干净高密度完全正常且更优！）。\n"
+        f"   - **严禁为了凑满 {low:g}s 或 {high:g}s 从剩余池拉回废话或同义复读**；仅当大幅删改导致全片严重残缺（低于 {min_viable_floor}s）且剩池仍有**尚未讲过的全新维度硬核卖点**时，才按需补入 1–2 段不重复的 3.5–8.5s 完整金句。\n\n"
         "【防撒谎门禁与输出要求】\n"
         "- 只要需要任意删改/归拢，或存在未解决 P0 硬伤（残头连接词开头、合并段 > 9.5s、严重同义复读、合规违规），**必须返回 `approved: false` 并完整输出修订后的 `revised_sections` 与 `revised_ordered_ids`**！\n"
         "- 仅当确认 0 硬伤时，才返回 `approved: true`，`issues: []`，`revised_sections: []`，`revised_ordered_ids: []`。\n"
@@ -855,13 +860,13 @@ def build_overlong_slim_prompt(overlong_clips: list[dict[str, Any]],
         "直接分析，不调用外部工具或执行命令行。若平台要求通过 StructuredOutput "
         "提交结构化结果，必须调用该提交工具。\n"
         "你是抖音爆款女装切片精剪师，请对下方仍超过 9.5 秒的个别超长段做【聚焦段内削废】（不改动其他段落）。\n"
-        f"【主商品】{main_product} | 【当前全片时长】{current_total_seconds:.1f}s | 【目标区间】{low:g}–{high:g}s\n\n"
+        f"【主商品】{main_product} | 【当前全片时长】{current_total_seconds:.1f}s | 【弹性上限】≤ {high:g}s（建议 {low:g}–{high:g}s，宁缺毋滥、不硬凑下限）\n\n"
         "【硬规则】\n"
         "1. 对每个超长段，在 `replacements` 输出 `clip_index` 和要保留的 `keep_ids`（必须是该段原有子句 ID 的子集，按原先后顺序）：\n"
         "   - 狠刀删掉段内的绕弯铺垫、科普水话、自我复述、喊助理调度或报菜名子句；\n"
         "   - 仅保留最狠的 1–3 句刀锋金句，使该段合并后时长严格控制在 **2.5–8.5 秒（绝对 ≤ 9.5s）** 且语义完整不半截截断！\n"
-        "2. 若削瘦后全片总时长会低于 "
-        f"{low:g}s，请在 `replenish_ids` 从下方剩余池选入 1–4 句**与成片已有卖点绝不重复**的 3–8 秒高价值新维度短金句（如未覆盖的工艺/版型/保暖/抗起球/实测维度，严禁选已讲过的重复卖点）补回 {low:g}–{high:g}s 区间；若总时长仍 ≥ {low:g}s 则 `replenish_ids` 返回空数组 `[]`。\n"
+        "2. **严禁为了凑时长往回灌水**：削瘦后直接保持高密度干净片长即可，`replenish_ids` 默认返回空数组 `[]`；"
+        "仅当削瘦后全片严重残缺（低于 35–40s）且下方剩余池存在**与成片已有卖点绝不重复**的 3–8 秒全新维度硬核短金句时，才按需补充 1–2 句。\n"
         "3. 所有 ID 必须严格合规、来自下方原文，不编造、不重复；`reason` ≤ 20 字。\n\n"
         f"【需瘦身的超长段明细】：\n" + "\n\n".join(blocks) + "\n\n"
         f"【可选补时长短金句池（2–8s，不重复且合规）】：\n{rem_text}"

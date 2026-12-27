@@ -69,9 +69,9 @@ def _sample_clauses() -> list[dict]:
 
 
 class Module0VersionAndDefaultsTest(unittest.TestCase):
-    def test_pro_cut_defaults_110_130_and_v1_zero_regression(self):
-        self.assertEqual(PRO_CUT_DEFAULT_TARGET, (110.0, 130.0))
-        self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, "110-130")
+    def test_pro_cut_defaults_55_120_and_v1_zero_regression(self):
+        self.assertEqual(PRO_CUT_DEFAULT_TARGET, (55.0, 120.0))
+        self.assertEqual(PRO_CUT_DEFAULT_TARGET_STR, "55-120")
         self.assertEqual(normalize_version(), "v1")
         for raw in ("pro_cut", "PRO_CUT", "pro-cut"):
             self.assertEqual(normalize_version(raw), "pro_cut")
@@ -105,7 +105,15 @@ class Module0VersionAndDefaultsTest(unittest.TestCase):
                                  ["asr", "filter", "judge", "order", "render"])
 
                 self.assertEqual(pro_cut_job["pipeline_version"], "pro_cut")
-                self.assertEqual(pro_cut_job["target_seconds"], "110-130")
+                self.assertEqual(pro_cut_job["target_seconds"], "55-120")
+                # Custom target_seconds still honored without error
+                custom_pro = app.create_job({
+                    "source_path": str(source),
+                    "pipeline_version": "pro_cut",
+                    "target_min": 80,
+                    "target_max": 110,
+                })
+                self.assertEqual(custom_pro["target_seconds"], "80-110")
                 self.assertEqual([s["stage_id"] for s in pro_cut_job["stages"]],
                                  ["asr", "filter", "judge", "order", "render"])
                 self.assertEqual(json.loads(rules_path.read_text(encoding="utf-8")), original_rules)
@@ -170,20 +178,20 @@ class Module1Wash1FormatChunkCacheAndFilterTest(unittest.TestCase):
 
     def test_wash1_prompt_and_illegal_id_filtering_and_dedup(self):
         clauses = _sample_clauses()
-        # Dynamic Wash 1 pool sizing scales with target_seconds and defaults to ~210-280s (208-286s) for 110-130s
-        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((110.0, 130.0)), (208, 286))
-        self.assertEqual(pro_cut_prompts.WASH1_POOL_TARGET_SECONDS, (208, 286))
-        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((80.0, 100.0)), (180, 240))
-        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((150.0, 180.0)), (288, 396))
+        # Dynamic Wash 1 elastic pool cap scales cleanly (default 55-120s -> 160-200s, no inflated 208-286s!)
+        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((55.0, 120.0)), (160, 200))
+        self.assertEqual(pro_cut_prompts.WASH1_POOL_TARGET_SECONDS, (160, 200))
+        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((80.0, 100.0)), (133, 173))
+        self.assertEqual(pro_cut_prompts.resolve_wash1_pool_target((150.0, 180.0)), (239, 301))
         self.assertEqual(pro_cut_prompts.estimate_punchy_clip_range((110.0, 130.0)), (20, 35))
 
         prompt = pro_cut_prompts.build_wash1_prompt(clauses)
-        for phrase in ("皇室婴驼", "安第斯", "驼绒", "强捻", "宋锦", "208–286", "110 秒", "宁缺毋滥", "1米6以上穿长的"):
+        for phrase in ("皇室婴驼", "安第斯", "驼绒", "强捻", "宋锦", "160–200", "不设硬下限", "宁缺毋滥", "1米6以上穿长的", "空泛夸赞与纯氛围水话", "直播间老客暖场", "同卖点反复车轱辘"):
             self.assertIn(phrase, prompt)
-        self.assertNotIn("150–220", prompt)
+        self.assertNotIn("208–286", prompt)
 
         custom_prompt = pro_cut_prompts.build_wash1_prompt(clauses, target_seconds=(150.0, 180.0))
-        self.assertIn("288–396", custom_prompt)
+        self.assertIn("239–301", custom_prompt)
         self.assertIn("150 秒", custom_prompt)
 
         # Illegal IDs (999, -1, True, "bad") and duplicates (0, 2) must be stripped while preserving order
@@ -680,19 +688,58 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertTrue(rep1["fallback"])
         self.assertEqual(ids1, [100, 101, 102])
 
-        # Case 2: Valid IDs only [100, 101] shrinks 87s -> 47s (<65% and <target_min-10) -> falls back to Wash 2!
+        # Case 2: Catastrophic truncation (120s -> 24s < 30s disaster floor) -> falls back safely to Wash 2!
+        pool_disaster = {
+            100: {"id": 100, "start": 0.0, "end": 24.0, "text": "小A版型宋锦马甲遮小腹显瘦"},
+            101: {"id": 101, "start": 25.0, "end": 75.0, "text": "重锦四重纬织造丝光缎面细节"},
+            102: {"id": 102, "start": 80.0, "end": 126.0, "text": "百分百桑蚕丝聚宝盆如意刺绣"},
+        }
+        wash2_120 = {
+            "main_product": "国风宋锦小A马甲",
+            "sections": [
+                {"role": "hook", "topic": "小A遮小腹", "ids": [100]},
+                {"role": "selling_point", "topic": "重锦工艺", "ids": [101, 102]},
+            ],
+            "ordered_ids": [100, 101, 102],
+            "total_seconds": 120.0,
+            "hook_seconds": 24.0,
+        }
         secs2, ids2, rep2 = pro_cut_selection.apply_wash3_review(
             {
                 "approved": False,
-                "verdict_summary": "意外截断后半段",
+                "verdict_summary": "极端误删只剩24秒",
                 "issues": [],
-                "revised_sections": [{"role": "hook", "topic": "开头", "ids": [100, 101]}],
-                "revised_ordered_ids": [100, 101],
+                "revised_sections": [{"role": "hook", "topic": "开头", "ids": [100]}],
+                "revised_ordered_ids": [100],
             },
-            wash2, pool_by_id, target_seconds=(80.0, 100.0),
+            wash2_120, pool_disaster, target_seconds=(55.0, 120.0),
         )
         self.assertTrue(rep2["fallback"])
         self.assertEqual(ids2, [100, 101, 102])
+
+        # Case 3: Healthy de-fluffing (120s -> 60s) MUST be accepted, NOT reverted to bloated Wash 2!
+        pool_slim = {
+            100: {"id": 100, "start": 0.0, "end": 10.0, "text": "小A版型宋锦马甲遮小腹显瘦"},
+            101: {"id": 101, "start": 15.0, "end": 65.0, "text": "重锦四重纬织造丝光缎面细节"},
+            102: {"id": 102, "start": 70.0, "end": 130.0, "text": "重复车轱辘注水段落"},
+        }
+        secs3, ids3, rep3 = pro_cut_selection.apply_wash3_review(
+            {
+                "approved": False,
+                "verdict_summary": "删掉60秒重复水话保留高密度60秒",
+                "issues": [{"type": "repetition", "affected_ids": [102], "reason": "车轱辘复读"}],
+                "revised_sections": [
+                    {"role": "hook", "topic": "开头", "ids": [100]},
+                    {"role": "selling_point", "topic": "核心工艺", "ids": [101]},
+                ],
+                "revised_ordered_ids": [100, 101],
+            },
+            wash2_120, pool_slim, target_seconds=(55.0, 120.0),
+        )
+        self.assertFalse(rep3["fallback"])
+        self.assertEqual(rep3["status"], "revised")
+        self.assertEqual(ids3, [100, 101])
+        self.assertEqual(rep3["after_seconds"], 60.0)
 
     def test_category_keywords_and_local_chronology_restore(self):
         self.assertIn("大衣", pro_cut_selection.extract_category_keywords("皇室婴驼毛大衣"))
@@ -1073,7 +1120,8 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
         self.assertEqual(len(rep_hints), 1)
         self.assertEqual(rep_hints[0]["affected_ids"], [20, 40, 60])
         self.assertIn("跨段重复", rep_hints[0]["message"])
-        self.assertIn("110–130s", rep_hints[0]["message"])
+        self.assertIn("55–120s", rep_hints[0]["message"])
+        self.assertIn("严禁为凑", rep_hints[0]["message"])
         custom_hints = pro_cut_selection.build_wash3_precheck_hints(
             wash2, clauses, clauses, target_seconds=(90.0, 120.0),
         )
@@ -1320,8 +1368,10 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             self.assertEqual([c["id"] for c in judged_e], [0, 5, 10, 15, 20])
 
     def test_r2_wash2_time_blocks_breath_compensation_and_multicut_used_clause_diff(self):
-        # Natural time blocks (gap <=3.5s grouped) + breath compensation (116-134s when pool ample)
-        self.assertEqual(pro_cut_prompts.resolve_selection_target((110.0, 130.0), pool_seconds=180.0), (116.0, 134.0, True))
+        # Natural time blocks (gap <=3.5s grouped) + elastic upper headroom only (NEVER raises lower bound!)
+        self.assertEqual(pro_cut_prompts.BREATH_COMP_LOW_ADD, 0.0)
+        self.assertEqual(pro_cut_prompts.resolve_selection_target((55.0, 120.0), pool_seconds=180.0), (55.0, 124.0, True))
+        self.assertEqual(pro_cut_prompts.resolve_selection_target((110.0, 130.0), pool_seconds=180.0), (110.0, 134.0, True))
         self.assertEqual(pro_cut_prompts.resolve_selection_target((110.0, 130.0), pool_seconds=90.0), (110.0, 130.0, False))
 
         # Build an ample 180s pool (36 distinct 5.0s clauses) grouped into 6 natural time blocks (1.5s intra-block gap <= 3.5s)
@@ -1381,11 +1431,15 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
                     wash1_meta={"main_product": "羊毛大衣", "core_selling_points": ["面料", "版型"]},
                     job_id="cut1",
                 )
-            # Cut 1 sees natural time blocks + breath compensation 116-134s in Wash 2 & Wash 3
+            # Cut 1 sees natural time blocks + global anti-padding rules + upper headroom only (110-134s, NOT 116-134s!)
             self.assertIn("【自然语段块 @ 00:00-00:38】", w2_prompts[0])
-            self.assertIn("16–22 个扎实连贯播放段", w2_prompts[0])
-            self.assertIn("116–134 秒", w2_prompts[0])
-            self.assertIn("116–134s", w3_prompts[0])
+            self.assertIn("8–22 个扎实连贯播放段", w2_prompts[0])
+            self.assertIn("110–134 秒", w2_prompts[0])
+            self.assertNotIn("116–134 秒", w2_prompts[0])
+            self.assertIn("宁缺毋滥铁律", w2_prompts[0])
+            self.assertIn("同一核心卖点只讲最狠的 1 遍", w2_prompts[0])
+            self.assertIn("绝不硬凑下限", w3_prompts[0])
+            self.assertNotIn("若删改后低于 116s", w3_prompts[0])
 
             # Cut 2: sees [历史已用] vs [新] tags; attempt 1 copies too many used body IDs (>60%) -> auto-retries to fresh IDs!
             cut2_w2_calls = 0
@@ -1738,6 +1792,128 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
                 svc.close()
             applied = pro_cut_postprocess.apply_pro_cut_postprocess(base_out, ws, project_root=proj_root)
             self.assertEqual(applied["status"], "applied", applied)
+
+    def test_plan_a_elastic_cap_no_refill_bloat_weak_micro_drop_and_history_self_isolation(self):
+        # 1) Wash 1 low-recall refill MUST NOT bloat when pool is already >= 45s (e.g. 60s out of 300s S2)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ws = root / "edits" / "job_no_bloat"
+            ws.mkdir(parents=True)
+            clauses = [
+                {"id": i, "start": i * 6.0, "end": i * 6.0 + 5.0,
+                 "text": f"这件小香风羊毛鹅绒外套核心卖点句{i:02d}", "usable": True}
+                for i in range(60)  # 300s total S2
+            ]
+            w1_calls = 0
+
+            def fake_w1(model, prompt, schema, timeout):
+                nonlocal w1_calls
+                w1_calls += 1
+                # Returns 12 clean clauses = 60s (>= 45s floor) -> MUST NOT trigger refill!
+                return {
+                    "main_product": "小香风羊毛鹅绒外套",
+                    "core_selling_points": ["90白鹅绒", "30%羊毛单面呢"],
+                    "selected_ids": list(range(0, 24, 2)),
+                    "summary": "60秒精炼干货池",
+                }
+
+            judged, meta, calls, _ = pro_cut_prepare.run_s3_wash1(
+                clauses, str(ws), root / "shared", "live.mp4", 360.0, {"revision": "r1", "rules": []},
+                call_fn=fake_w1, model="test-model", target_seconds=(55.0, 120.0),
+            )
+            self.assertEqual(w1_calls, 1)
+            self.assertEqual(calls, 1)
+            self.assertFalse(meta["refill_triggered"])
+            self.assertEqual(meta["target_pool_seconds"], [160, 200])
+
+        # 2) Wash 2 / Wash 3 / Overlong slim prompts enforce elastic cap & ban padding even when pool is large (>150s)
+        big_pool = [
+            {"id": i, "start": i * 6.0, "end": i * 6.0 + 5.0,
+             "text": f"核心卖点{i:02d}面料工艺版型实测", "usable": True}
+            for i in range(36)  # 180s pool > 120s
+        ]
+        by_id = {c["id"]: c for c in big_pool}
+        w2_p = pro_cut_prompts.build_wash2_prompt(big_pool, target_seconds=(55.0, 120.0), main_product="羊毛外套")
+        self.assertIn("宁缺毋滥铁律", w2_p)
+        self.assertIn("上限封顶 120 秒", w2_p)
+        self.assertIn("同一核心卖点只讲最狠的 1 遍", w2_p)
+        w2_stub = {
+            "main_product": "羊毛外套",
+            "sections": [{"role": "hook", "topic": "开头", "ids": [0]}, {"role": "selling_point", "topic": "卖点", "ids": [1, 2]}],
+            "ordered_ids": [0, 1, 2],
+            "total_seconds": 15.0,
+            "hook_seconds": 5.0,
+        }
+        w3_p = pro_cut_prompts.build_wash3_prompt(w2_stub, by_id, big_pool[3:], target_seconds=(55.0, 120.0))
+        self.assertIn("绝不硬凑下限", w3_p)
+        self.assertIn("严禁为了凑满 55s 或 120s", w3_p)
+        slim_p = pro_cut_prompts.build_overlong_slim_prompt(
+            [{"clip_index": 2, "duration": 10.0, "members": [1, 2]}],
+            by_id, big_pool[3:], main_product="羊毛外套", current_total_seconds=80.0, target_seconds=(55.0, 120.0),
+        )
+        self.assertIn("严禁为了凑时长往回灌水", slim_p)
+        self.assertIn("默认返回空数组 `[]`", slim_p)
+
+        # 3) cleanup_isolated_micro_fragments drops weak filler micro-fragment directly (NEVER bridges weak neighbor!)
+        filler_neighbor_clauses = [
+            {"id": 1, "start": 0.0, "end": 4.0, "text": "不是羽绒服它是一件羊毛外套再加90白鹅绒", "usable": True},
+            {"id": 2, "start": 20.0, "end": 25.0, "text": "零下15度之内都能穿防风保暖不臃肿", "usable": True},
+            {"id": 611, "start": 100.0, "end": 101.0, "text": "是不是还觉得吗", "usable": True},          # weak neighbor in Wash 1!
+            {"id": 612, "start": 101.5, "end": 102.98, "text": "就是那种奶乖奶乖的感觉", "usable": True},  # 1.48s weak micro!
+        ]
+        secs = [
+            {"role": "hook", "topic": "开头", "ids": [1]},
+            {"role": "selling_point", "topic": "保暖", "ids": [2, 612]},
+        ]
+        # Total is only 10.48s (< target_min 55s), yet weak [612] MUST still be dropped cleanly and [611] NEVER pulled in!
+        fixed_secs, fixed_ids, acts = pro_cut_selection.cleanup_isolated_micro_fragments(
+            secs, filler_neighbor_clauses, target_seconds=(55.0, 120.0), pool_ids={1, 2, 611, 612},
+        )
+        self.assertEqual(fixed_ids, [1, 2])
+        self.assertNotIn(611, fixed_ids)
+        self.assertNotIn(612, fixed_ids)
+        self.assertEqual([a["action"] for a in acts], ["dropped_micro_fragment"])
+
+        # 4) edit_history excludes current job_id (prevents restart self-collision) and upserts idempotently by job_id
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp) / "shared"
+            pool = [{"id": i, "start": i * 5.0, "end": i * 5.0 + 4.0, "text": f"卖点{i}", "usable": True} for i in range(30)]
+            pro_cut_history.record_edit_history(
+                shared, job_id="job_A", angle="自动选优",
+                hook_ids=[0, 1], ordered_ids=[0, 1, 2, 3, 4], schema_version="pro-cut-wash1-v9",
+            )
+            entries = pro_cut_history.load_edit_history(shared)
+            # Restarting job_A MUST NOT treat job_A's own prior run as used!
+            self_hooks, _ = pro_cut_history.resolve_used_hook_ids(
+                entries, pool, schema_version="pro-cut-wash1-v9", exclude_job_id="job_A",
+            )
+            self_clauses, self_cinfo = pro_cut_history.resolve_used_clause_ids(
+                entries, pool, target_min=55.0, schema_version="pro-cut-wash1-v9", exclude_job_id="job_A",
+            )
+            self.assertEqual(self_hooks, [])
+            self.assertEqual(self_clauses, [])
+            self.assertFalse(self_cinfo["sufficient_fresh_pool"])
+
+            # A different job_B on the same source DOES see job_A's hooks & clauses!
+            other_hooks, _ = pro_cut_history.resolve_used_hook_ids(
+                entries, pool, schema_version="pro-cut-wash1-v9", exclude_job_id="job_B",
+            )
+            other_clauses, _ = pro_cut_history.resolve_used_clause_ids(
+                entries, pool, target_min=55.0, schema_version="pro-cut-wash1-v9", exclude_job_id="job_B",
+            )
+            self.assertEqual(other_hooks, [0, 1])
+            self.assertEqual(other_clauses, [0, 1, 2, 3, 4])
+
+            # Re-recording job_A replaces the previous job_A entry idempotently (no duplicate job_A entries!)
+            pro_cut_history.record_edit_history(
+                shared, job_id="job_A", angle="自动选优",
+                hook_ids=[5, 6], ordered_ids=[5, 6, 7, 8], schema_version="pro-cut-wash1-v9",
+            )
+            after_entries = pro_cut_history.load_edit_history(shared)
+            self.assertEqual(len(after_entries), 1)
+            self.assertEqual(after_entries[0]["job_id"], "job_A")
+            self.assertEqual(after_entries[0]["hook_ids"], [5, 6])
+            self.assertEqual(after_entries[0]["ordered_ids"], [5, 6, 7, 8])
 
 
 if __name__ == "__main__":

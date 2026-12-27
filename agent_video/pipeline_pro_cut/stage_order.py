@@ -236,18 +236,24 @@ def run_s4_order(clauses: list[dict[str, Any]],
         str(x).strip() for x in (resolved_wash1.get("core_selling_points") or []) if str(x).strip()
     ]
 
-    # 同素材多剪防撞车历史（按当前 Wash1 schema 隔离：used_hook_ids 取最近最多 5 次，used_clause_ids 仅取最近 1 次）
+    # 同素材多剪防撞车历史（按当前 Wash1 schema 隔离并排除当前 job_id 自身防重启自撞车）
+    current_job_id = str(job_id or Path(workdir).name).strip()
     active_schema = str(resolved_wash1.get("schema_version") or WASH1_SCHEMA_VERSION).strip() or WASH1_SCHEMA_VERSION
     entries = history.load_edit_history(shared_dir)
-    scoped_entries = history.filter_entries_by_schema(entries, active_schema)
+    scoped_entries = history.filter_entries_excluding_job(
+        history.filter_entries_by_schema(entries, active_schema),
+        current_job_id,
+    )
     used_hook_ids, history_info = history.resolve_used_hook_ids(
         entries, pool_clauses, schema_version=active_schema, max_recent=5,
+        exclude_job_id=current_job_id,
     )
     used_clause_ids, clause_history_info = history.resolve_used_clause_ids(
         entries,
         pool_clauses,
         target_min=min(float(target_seconds[0]), float(target_seconds[1])),
         schema_version=active_schema,
+        exclude_job_id=current_job_id,
     )
     active_used_clause_ids = used_clause_ids if clause_history_info.get("sufficient_fresh_pool") else []
     explicit_angle = str(angle).strip() if (angle and str(angle).strip()) else ""
@@ -546,10 +552,10 @@ def run_s4_order(clauses: list[dict[str, Any]],
         breath_report["total_seconds"] if breath_report is not None else cleanup["total_seconds"], 3,
     )
 
-    # 原子写入同素材防撞车历史 shared/edit_history.json（带当前 schema_version）
+    # 原子写入同素材防撞车历史 shared/edit_history.json（按 job_id 幂等覆盖 + 当前 schema_version）
     history_entry = history.record_edit_history(
         shared_dir,
-        job_id=job_id or Path(workdir).name,
+        job_id=current_job_id,
         angle=recorded_angle,
         hook_ids=hook_ids,
         ordered_ids=final_ordered_ids,
