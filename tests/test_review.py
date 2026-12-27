@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_video.review.jianying_rebuild import build_jianying_rebuild_draft
-from agent_video.review.prompt import normalize_rebuild_plan, parse_review_response
+from agent_video.review.prompt import build_review_prompt, normalize_rebuild_plan, parse_review_response
 from agent_video.review.service import (
     NO_SUBTITLE_ASR_DISABLED_MSG,
     ReviewService,
@@ -1020,6 +1020,208 @@ class JianyingRebuildDraftTest(unittest.TestCase):
         self.assertNotEqual(receipt2["draft_dir"], receipt1["draft_dir"])
         self.assertTrue(Path(receipt1["draft_dir"]).is_dir())
         self.assertTrue(Path(receipt2["draft_dir"]).is_dir())
+
+
+class ReviewPrincipledPromptAndModelTest(unittest.TestCase):
+    def test_build_review_prompt_removes_mechanical_precheck_and_uses_first_principles(self):
+        clauses = [
+            {
+                "id": 0,
+                "start_ms": 0,
+                "end_ms": 3000,
+                "duration_sec": 3.0,
+                "timecode": "00:00-00:03",
+                "text": "这件上身真的太显瘦了",
+                "is_long": False,
+                "compliance_hits": [],
+            },
+            {
+                "id": 1,
+                "start_ms": 3000,
+                "end_ms": 7000,
+                "duration_sec": 4.0,
+                "timecode": "00:03-00:07",
+                "text": "版型收腰不压个子",
+                "is_long": False,
+                "compliance_hits": [],
+            },
+        ]
+        # 即使调用方传入旧版 quality_signals，也必须被完全忽略，绝不拼入 Prompt
+        prompt = build_review_prompt(
+            file_name="demo.srt",
+            duration_sec=7.0,
+            clauses=clauses,
+            long_segments=[],
+            compliance_hits=[],
+            quality_signals={
+                "opening_score": 10,
+                "issues": [{"code": "dangling_reference", "detail": "开头悬空指代"}],
+            },
+            enable_compliance=True,
+        )
+        self.assertNotIn("dangling_reference", prompt)
+        self.assertNotIn("opening_score", prompt)
+        self.assertNotIn("质量预检辅助信号", prompt)
+        self.assertNotIn("把第12句痛点反差挪到开头", prompt)
+        self.assertIn("有主播实拍上身画面的抖音女装带货视频", prompt)
+        self.assertIn("优先做减法，谨慎调顺序", prompt)
+        self.assertIn("换开头的高门槛", prompt)
+        self.assertIn("语义块完整与因果保护", prompt)
+        self.assertIn("输出前强制观众视角自检", prompt)
+
+    def test_independent_model_config_priority_and_used_model_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srt = root / "clip.srt"
+            srt.write_text(
+                "1\n00:00:00,000 --> 00:00:03,000\n姐妹们看这件版型非常显瘦\n\n"
+                "2\n00:00:03,000 --> 00:00:06,500\n上身利落完全不压个子\n",
+                encoding="utf-8",
+            )
+            captured: list[dict[str, str]] = []
+
+            def fake_ai(model_arg: str, _prompt: str, _schema: dict, _timeout: int):
+                captured.append({
+                    "model_arg": model_arg,
+                    "env_provider": os.environ.get("PIPELINE_AI_PROVIDER", ""),
+                    "env_model": os.environ.get("PIPELINE_AI_MODEL", ""),
+                    "env_fallbacks": os.environ.get("PIPELINE_AI_FALLBACKS", ""),
+                })
+                return {
+                    "verdict": "pass",
+                    "overall_score": 90,
+                    "one_line_summary": "原开头顺畅，可直接发",
+                    "dimension_scores": {
+                        "structure": {"score": 90, "comment": "好"},
+                        "order": {"score": 90, "comment": "好"},
+                        "copywriting": {"score": 90, "comment": "好"},
+                        "compliance": {"score": 100, "comment": "合规"},
+                    },
+                    "hook_analysis": {
+                        "current_hook_comment": "开头自然抓人",
+                        "better_hook_candidate": {"timecode": "", "quote": "", "reason": ""},
+                    },
+                    "action_items": [],
+                    "reorder_suggestion": "当前顺序顺畅",
+                }
+
+            from contextlib import contextmanager
+
+            @contextmanager
+            def fake_env():
+                old_p = os.environ.get("PIPELINE_AI_PROVIDER")
+                old_m = os.environ.get("PIPELINE_AI_MODEL")
+                old_fb = os.environ.get("PIPELINE_AI_FALLBACKS")
+                os.environ["PIPELINE_AI_PROVIDER"] = "workbuddy"
+                os.environ["PIPELINE_AI_MODEL"] = "hy4.1-flash"
+                os.environ["PIPELINE_AI_FALLBACKS"] = "[]"
+                try:
+                    yield
+                finally:
+                    for k, v in (
+                        ("PIPELINE_AI_PROVIDER", old_p),
+                        ("PIPELINE_AI_MODEL", old_m),
+                        ("PIPELINE_AI_FALLBACKS", old_fb),
+                    ):
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+            svc = ReviewService(
+                root / "data",
+                ai_caller=fake_ai,
+                ai_env_factory=fake_env,
+                ai_models_provider=lambda: {
+                    "ai_provider": "workbuddy",
+                    "ai_model": "hy4.1-flash",
+                    "ai_fallbacks": [],
+                    "ai_models": {
+                        "workbuddy": [{"id": "hy4.1-flash", "name": "HY 4.1 Flash"}],
+                        "antigravity": [{"id": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash High"}],
+                    },
+                },
+                start_worker=True,
+                start_watcher=False,
+            )
+            try:
+                models_info = svc.get_available_models()
+                self.assertEqual(models_info["default_label"], "workbuddy / hy4.1-flash")
+                self.assertEqual(models_info["options"][0]["provider"], "")
+                self.assertIn("跟随系统设置", models_info["options"][0]["label"])
+
+                # 配置独立终审模型
+                updated = svc.update_config({
+                    "review_ai_provider": "antigravity",
+                    "review_ai_model": "gemini-3.8-flash-high",
+                })
+                self.assertEqual(updated["review_ai_provider"], "antigravity")
+                self.assertEqual(updated["review_ai_model"], "gemini-3.8-flash-high")
+
+                res = svc.submit([str(srt)])
+                item_id = res["submitted"][0]["id"]
+                self.assertTrue(svc.wait_idle(timeout=5.0))
+
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0]["env_provider"], "antigravity")
+                self.assertEqual(captured[0]["env_model"], "gemini-3.8-flash-high")
+                self.assertIn("workbuddy", captured[0]["env_fallbacks"])
+
+                detail = svc.get_detail(item_id)
+                self.assertEqual(detail["used_ai_provider"], "antigravity")
+                self.assertEqual(detail["used_ai_model"], "gemini-3.8-flash-high")
+                self.assertEqual(detail["used_ai_label"], "antigravity / gemini-3.8-flash-high")
+
+                listing = svc.list_reviews()
+                self.assertEqual(listing["items"][0]["used_ai_label"], "antigravity / gemini-3.8-flash-high")
+            finally:
+                svc.close()
+
+    def test_http_review_models_and_config_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = Application(root)
+            server = Server(("127.0.0.1", 0), app)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                def _req(path: str, method: str = "GET", payload: dict | None = None):
+                    headers = {"X-LiveCut-Desktop": os.environ.get("LIVECUT_DESKTOP_TOKEN", "")}
+                    data = None
+                    if payload is not None:
+                        data = json.dumps(payload).encode("utf-8")
+                        headers["Content-Type"] = "application/json"
+                    request = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+                    return urllib.request.urlopen(request)
+
+                with _req("/api/review/models") as resp:
+                    self.assertEqual(resp.status, 200)
+                    models_data = json.load(resp)
+                    self.assertIn("default_label", models_data)
+                    self.assertIn("options", models_data)
+                    self.assertGreaterEqual(len(models_data["options"]), 1)
+                    self.assertEqual(models_data["options"][0]["provider"], "")
+
+                with _req(
+                    "/api/review/config",
+                    method="POST",
+                    payload={
+                        "review_ai_provider": "antigravity",
+                        "review_ai_model": "gemini-3.8-flash-high",
+                    },
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    cfg = json.load(resp)
+                    self.assertEqual(cfg["review_ai_provider"], "antigravity")
+                    self.assertEqual(cfg["review_ai_model"], "gemini-3.8-flash-high")
+                    self.assertIn("available_models", cfg)
+            finally:
+                if app._review is not None:
+                    app._review.close()
+                server.shutdown()
+                thread.join(timeout=3)
+                server.server_close()
 
 
 if __name__ == "__main__":

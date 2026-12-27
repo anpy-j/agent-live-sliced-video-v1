@@ -41,6 +41,14 @@
       watch_only_new: true,
       enable_compliance: true,
       allow_asr_fallback: false,
+      review_ai_provider: '',
+      review_ai_model: '',
+    },
+    models: {
+      default_provider: 'auto',
+      default_model: 'auto',
+      default_label: 'auto',
+      options: [],
     },
     watcher: null,
     queueLength: 0,
@@ -106,6 +114,16 @@
       return '<span class="rv-ts-tag rv-ts-asr">语音转写</span>';
     }
     return '';
+  }
+
+  function modelBadgeHtml(item) {
+    const label = String(item?.used_ai_label || '').trim() || (
+      item?.used_ai_provider && item?.used_ai_model
+        ? `${item.used_ai_provider} / ${item.used_ai_model}`
+        : String(item?.used_ai_provider || item?.used_ai_model || '').trim()
+    );
+    if (!label) return '';
+    return `<span class="rv-cat-tag rv-model-tag" title="实际终审模型：${esc(label)}">模型：${esc(label)}</span>`;
   }
 
   function copyText(text, successMsg) {
@@ -404,6 +422,56 @@
     return lines.join('\n');
   }
 
+  function renderModelSelect() {
+    const sel = $('#rvModelSelect', root);
+    if (!sel) return;
+    const cfg = state.config || {};
+    const curProvider = String(cfg.review_ai_provider || '').trim().toLowerCase();
+    const curModel = String(cfg.review_ai_model || '').trim();
+    const currentVal = (curProvider || curModel) ? `${curProvider}::${curModel}` : '';
+
+    const opts = Array.isArray(state.models?.options) && state.models.options.length
+      ? state.models.options
+      : [{ provider: '', model: '', label: `跟随系统设置（${state.models?.default_label || '默认'}）`, group: '默认' }];
+
+    const groups = new Map();
+    let hasCurrent = currentVal === '';
+    opts.forEach((opt) => {
+      const p = String(opt.provider || '').trim().toLowerCase();
+      const m = String(opt.model || '').trim();
+      const val = (p || m) ? `${p}::${m}` : '';
+      if (val === currentVal) hasCurrent = true;
+      const grp = opt.group || '其他';
+      if (!groups.has(grp)) groups.set(grp, []);
+      groups.get(grp).push({ val, label: opt.label || (val ? `${p} / ${m}` : '跟随系统设置') });
+    });
+
+    if (!hasCurrent && currentVal) {
+      if (!groups.has('当前已选')) groups.set('当前已选', []);
+      groups.get('当前已选').push({ val: currentVal, label: `${curProvider} / ${curModel}` });
+    }
+
+    const htmlParts = [];
+    groups.forEach((items, grp) => {
+      if (grp === '默认') {
+        items.forEach((it) => {
+          htmlParts.push(`<option value="${esc(it.val)}">${esc(it.label)}</option>`);
+        });
+      } else {
+        htmlParts.push(`<optgroup label="${esc(grp)}">${items.map((it) => `<option value="${esc(it.val)}">${esc(it.label)}</option>`).join('')}</optgroup>`);
+      }
+    });
+
+    const nextHtml = htmlParts.join('');
+    if (sel.dataset.renderedHtml !== nextHtml) {
+      sel.innerHTML = nextHtml;
+      sel.dataset.renderedHtml = nextHtml;
+    }
+    if (document.activeElement !== sel) {
+      sel.value = currentVal;
+    }
+  }
+
   function renderWatcherBar() {
     const cfg = state.config || {};
     const w = state.watcher || {};
@@ -419,6 +487,7 @@
     if (chkComp) chkComp.checked = Boolean(cfg.enable_compliance);
     const chkAsr = $('#rvAllowAsrFallback', root);
     if (chkAsr) chkAsr.checked = Boolean(cfg.allow_asr_fallback);
+    renderModelSelect();
 
     const indicator = $('#rvWatcherIndicator', root);
     if (!indicator) return;
@@ -481,6 +550,7 @@
       const selected = item.id === state.selectedId;
       const srcLabel = SOURCE_LABELS[item.source] || '手动';
       const tsBadge = transcriptSourceBadgeHtml(item);
+      const modelBadge = modelBadgeHtml(item);
       const rebuiltBadge = item.rebuilt_draft ? '<span class="rv-rebuilt-pill">已重构草稿</span>' : '';
       const scoreHtml = item.overall_score != null ? `<span class="rv-score-pill">${item.overall_score}分</span>` : '';
       const compHtml = item.compliance_count > 0 ? `<span class="rv-comp-pill">违规 ${item.compliance_count}</span>` : '';
@@ -492,6 +562,7 @@
         <div class="rv-item-meta">
           <span class="rv-src-tag rv-src-${esc(item.source)}">${esc(srcLabel)}</span>
           ${tsBadge}
+          ${modelBadge}
           ${rebuiltBadge}
           ${scoreHtml}
           ${compHtml}
@@ -650,6 +721,7 @@
 
     const hasVideo = Boolean(item.video_path || (!item.subtitle_path && item.file_path));
     const tsBadge = transcriptSourceBadgeHtml(item);
+    const modelBadge = modelBadgeHtml(item);
     const rebuiltBadge = item.rebuilt_draft ? '<span class="rv-rebuilt-pill">已重构草稿</span>' : '';
 
     box.innerHTML = `
@@ -661,6 +733,7 @@
             ${res?.degraded ? '<span class="rv-cat-tag">规则兜底模式</span>' : ''}
             <span class="rv-src-tag rv-src-${esc(item.source)}">${esc(SOURCE_LABELS[item.source] || '手动')}</span>
             ${tsBadge}
+            ${modelBadge}
             ${rebuiltBadge}
           </div>
           <h2 title="${esc(item.file_path)}">${esc(item.file_name)}</h2>
@@ -703,12 +776,16 @@
   async function refreshAll() {
     if (!mounted) return;
     try {
-      const [statusData, listData] = await Promise.all([
+      const [statusData, listData, modelsData] = await Promise.all([
         req('/api/review/status'),
         req('/api/review/list'),
+        req('/api/review/models').catch(() => null),
       ]);
       if (!mounted) return;
       state.config = statusData.config || state.config;
+      if (modelsData && Array.isArray(modelsData.options)) {
+        state.models = modelsData;
+      }
       state.watcher = statusData.watcher || null;
       state.queueLength = Number(statusData.queue_length || 0);
       state.items = listData.items || [];
@@ -754,7 +831,12 @@
       enable_compliance: updated.enable_compliance,
       allow_asr_fallback: Boolean(updated.allow_asr_fallback),
       poll_interval_sec: updated.poll_interval_sec,
+      review_ai_provider: updated.review_ai_provider || '',
+      review_ai_model: updated.review_ai_model || '',
     };
+    if (updated.available_models && Array.isArray(updated.available_models.options)) {
+      state.models = updated.available_models;
+    }
     state.watcher = updated.watcher || state.watcher;
     renderWatcherBar();
     schedulePoll();
@@ -1145,6 +1227,24 @@
       }
     });
 
+    $('#rvModelSelect', root)?.addEventListener('change', async (e) => {
+      const raw = String(e.target.value || '');
+      let provider = '';
+      let model = '';
+      if (raw.includes('::')) {
+        const idx = raw.indexOf('::');
+        provider = raw.slice(0, idx).trim();
+        model = raw.slice(idx + 2).trim();
+      }
+      try {
+        await saveConfig({ review_ai_provider: provider, review_ai_model: model });
+        showToast(provider || model ? `已切换终审模型：${provider} / ${model}` : '终审模型已恢复跟随系统设置');
+      } catch (err) {
+        renderModelSelect();
+        showToast(err.message);
+      }
+    });
+
     $('#rvScanWatchDir', root)?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       const folder = $('#rvWatchDir', root).value.trim();
@@ -1211,6 +1311,10 @@
           <label class="rv-switch"><input type="checkbox" id="rvWatchOnlyNew" checked><span>仅监听新增文件</span></label>
           <label class="rv-switch"><input type="checkbox" id="rvEnableCompliance" checked><span>默认开启合规扫雷</span></label>
           <label class="rv-switch"><input type="checkbox" id="rvAllowAsrFallback"><span>无字幕时自动语音转写<small class="rv-switch-hint">（默认直读剪映字幕跳过转写）</small></span></label>
+          <label class="rv-switch rv-model-picker" for="rvModelSelect">
+            <span>终审模型</span>
+            <select id="rvModelSelect" aria-label="成品终审独立模型选择" style="margin-left:6px;max-width:260px;"></select>
+          </label>
         </div>
       </section>
 

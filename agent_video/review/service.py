@@ -5,13 +5,13 @@
   - ``agent_video.pipeline.asr`` (`transcribe`, `probe_duration`)
   - ``agent_video.pipeline.split`` (`split_clauses`)
   - ``agent_video.vocab_rules`` (`test_text_against_s2`)
-  - ``agent_video.pipeline_pro_cut.compliance`` (`check_pro_cut_compliance`, `is_livestream_transition_opening`)
-  - ``agent_video.engine.scripts.global_quality`` (`review_copy`)
+  - ``agent_video.pipeline_pro_cut.compliance`` (`check_pro_cut_compliance`)
   - ``agent_video.pipeline.ai`` (`ai_call`)
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import queue
 import subprocess
@@ -362,10 +362,25 @@ def run_quality_precheck(clauses: list[dict[str, Any]]) -> dict[str, Any]:
         return {"ok": True, "issues": []}
 
 
+def _format_model_label(provider: str, model: str) -> str:
+    p = str(provider or "").strip()
+    m = str(model or "").strip()
+    if p and m and m != "auto":
+        return f"{p} / {m}"
+    if p and m:
+        return f"{p} / {m}"
+    return p or m or "auto"
+
+
 def _summarize_item(item: dict[str, Any]) -> dict[str, Any]:
     result = item.get("result") if isinstance(item.get("result"), dict) else None
     action_items = (result.get("action_items") or []) if result else []
     critical_count = sum(1 for a in action_items if a.get("severity") == "critical")
+    used_provider = str(item.get("used_ai_provider") or "")
+    used_model = str(item.get("used_ai_model") or "")
+    used_label = str(item.get("used_ai_label") or "") or (
+        _format_model_label(used_provider, used_model) if (used_provider or used_model) else ""
+    )
     return {
         "id": item["id"],
         "file_path": item["file_path"],
@@ -389,6 +404,9 @@ def _summarize_item(item: dict[str, Any]) -> dict[str, Any]:
         "verdict": result.get("verdict") if result else None,
         "overall_score": result.get("overall_score") if result else None,
         "one_line_summary": result.get("one_line_summary") if result else "",
+        "used_ai_provider": used_provider,
+        "used_ai_model": used_model,
+        "used_ai_label": used_label,
         "created_at": item.get("created_at", ""),
         "updated_at": item.get("updated_at", ""),
         "error": item.get("error", ""),
@@ -406,6 +424,7 @@ class ReviewService:
         duration_prober: Callable[[str], float] | None = None,
         ai_caller: Callable[[str, str, dict[str, Any], int], Any] | None = None,
         ai_env_factory: Callable[[], Any] | None = None,
+        ai_models_provider: Callable[[], dict[str, Any]] | None = None,
         ai_timeout: int | None = None,
         start_worker: bool = True,
         start_watcher: bool = True,
@@ -416,6 +435,7 @@ class ReviewService:
         self._duration_prober = duration_prober or _default_probe_duration
         self._ai_caller = ai_caller or _default_ai_call
         self._ai_env_factory = ai_env_factory
+        self._ai_models_provider = ai_models_provider
         self._ai_timeout = ai_timeout
 
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -631,7 +651,7 @@ class ReviewService:
             if self._is_deleted(item_id):
                 return
 
-            # 2) 抖音严格合规扫雷 + 辅助质量预检
+            # 2) 抖音严格合规扫雷（彻底移除机械语义预检，只保留客观硬事实）
             enable_compliance = bool(item.get("enable_compliance", True))
             vocab_path = self.data_dir / "vocab_rules.json"
             pinyin_path = self.data_dir / "pinyin_rules.json"
@@ -646,8 +666,6 @@ class ReviewService:
                     clause["compliance_hits"] = []
                 compliance_hits = []
 
-            quality_signals = run_quality_precheck(clauses)
-
             self.store.update_item(
                 item_id,
                 status="reviewing",
@@ -659,36 +677,30 @@ class ReviewService:
                 clauses=clauses,
                 long_segments=long_segments,
                 compliance_hits=compliance_hits,
-                quality_signals=quality_signals,
+                quality_signals={},
             )
 
             if self._is_deleted(item_id):
                 return
 
-            # 3) AI 单次结构化终审
+            # 3) AI 单次结构化终审（仅传客观硬事实 + 支持独立模型配置与实际模型记录）
             prompt = build_review_prompt(
                 file_name=source_path.name,
                 duration_sec=duration_sec,
                 clauses=clauses,
                 long_segments=long_segments,
                 compliance_hits=compliance_hits,
-                quality_signals=quality_signals,
                 enable_compliance=enable_compliance,
             )
 
-            from agent_video.pipeline.ai import DEFAULT_TIMEOUT
-
-            timeout = self._ai_timeout or DEFAULT_TIMEOUT
-            env_ctx = self._ai_env_factory() if self._ai_env_factory else nullcontext()
-            with env_ctx:
-                raw_ai = self._ai_caller("", prompt, REVIEW_RESULT_SCHEMA, timeout)
+            config = self.store.load_config()
+            raw_ai, used_provider, used_model, used_label = self._call_review_llm(prompt, config)
 
             final_result = parse_review_response(
                 raw_ai,
                 clauses=clauses,
                 compliance_hits=compliance_hits,
                 long_segments=long_segments,
-                quality_signals=quality_signals,
                 enable_compliance=enable_compliance,
             )
             final_result["rebuild_plan"] = normalize_rebuild_plan(
@@ -705,6 +717,9 @@ class ReviewService:
                 item_id,
                 status="done",
                 result=final_result,
+                used_ai_provider=used_provider,
+                used_ai_model=used_model,
+                used_ai_label=used_label,
                 error="",
             )
         except Exception as exc:  # noqa: BLE001
@@ -714,6 +729,183 @@ class ReviewService:
                     status="failed",
                     error=str(exc) or exc.__class__.__name__,
                 )
+
+    # ------------------------------------------------------------------
+    # LLM Invocation & Available Models
+    # ------------------------------------------------------------------
+    def _call_review_llm(
+        self,
+        prompt: str,
+        config: dict[str, Any] | None = None,
+    ) -> tuple[Any, str, str, str]:
+        """执行单次终审 AI 调用，支持终审独立模型优先 + 安全回退，并记录实际成功的模型。"""
+        from agent_video import ai_fallback
+        from agent_video.pipeline.ai import DEFAULT_TIMEOUT
+
+        cfg = config if isinstance(config, dict) else self.store.load_config()
+        override_provider = str(cfg.get("review_ai_provider") or "").strip().lower()
+        override_model = str(cfg.get("review_ai_model") or "").strip()
+        timeout = self._ai_timeout or DEFAULT_TIMEOUT
+        env_ctx = self._ai_env_factory() if self._ai_env_factory else nullcontext()
+
+        with env_ctx:
+            sys_provider = (os.environ.get("PIPELINE_AI_PROVIDER") or "auto").strip().lower() or "auto"
+            sys_model = (os.environ.get("PIPELINE_AI_MODEL") or "auto").strip() or "auto"
+
+            env_keys = (
+                "PIPELINE_AI_ENGINE",
+                "PIPELINE_AI_PROVIDER",
+                "PIPELINE_AI_MODEL",
+                "PIPELINE_AI_FALLBACKS",
+            )
+            saved_env = {k: os.environ.get(k) for k in env_keys}
+            recovered_candidate: dict[str, Any] | None = None
+            prev_reporter = getattr(ai_fallback, "_reporter", None)
+
+            def _capture_reporter(event: dict[str, Any]) -> None:
+                nonlocal recovered_candidate
+                if isinstance(event, dict) and event.get("status") == "recovered":
+                    sel = event.get("selected")
+                    if isinstance(sel, dict):
+                        recovered_candidate = dict(sel)
+                if callable(prev_reporter):
+                    try:
+                        prev_reporter(event)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            eff_provider = sys_provider
+            eff_model = sys_model
+            model_arg = ""
+
+            try:
+                if override_provider or override_model:
+                    eff_provider = override_provider or sys_provider
+                    eff_model = override_model or "auto"
+                    model_arg = eff_model if eff_model != "auto" else ""
+                    os.environ["PIPELINE_AI_ENGINE"] = "llm"
+                    os.environ["PIPELINE_AI_PROVIDER"] = eff_provider
+                    os.environ["PIPELINE_AI_MODEL"] = eff_model
+
+                    # 将系统原主模型前置到回退链中（不改写数据库），保证独立模型失败时可安全兜底
+                    try:
+                        existing_fb = json.loads(os.environ.get("PIPELINE_AI_FALLBACKS") or "[]")
+                        if not isinstance(existing_fb, list):
+                            existing_fb = []
+                    except ValueError:
+                        existing_fb = []
+
+                    new_fb: list[dict[str, str]] = []
+                    if sys_provider in ai_fallback.PROVIDERS:
+                        sys_entry = {"provider": sys_provider, "model": sys_model or "auto"}
+                        if not (sys_provider == "api" and sys_entry["model"] == "auto"):
+                            if sys_entry != {"provider": eff_provider, "model": eff_model}:
+                                new_fb.append(sys_entry)
+                    for item in existing_fb:
+                        if isinstance(item, dict) and item not in new_fb:
+                            if item != {"provider": eff_provider, "model": eff_model}:
+                                new_fb.append(item)
+                    os.environ["PIPELINE_AI_FALLBACKS"] = json.dumps(new_fb, ensure_ascii=False)
+
+                ai_fallback.set_reporter(_capture_reporter)
+                raw_ai = self._ai_caller(model_arg, prompt, REVIEW_RESULT_SCHEMA, timeout)
+            finally:
+                ai_fallback.set_reporter(prev_reporter)
+                for k, old_val in saved_env.items():
+                    if old_val is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old_val
+
+            if recovered_candidate:
+                used_provider = str(recovered_candidate.get("provider") or eff_provider).strip().lower()
+                used_model = str(recovered_candidate.get("model") or eff_model).strip()
+            else:
+                used_provider = eff_provider
+                used_model = eff_model
+
+            used_label = _format_model_label(used_provider, used_model)
+            return raw_ai, used_provider, used_model, used_label
+
+    def get_available_models(self) -> dict[str, Any]:
+        """返回成品终审可选模型清单与当前系统默认模型信息。"""
+        info: dict[str, Any] = {}
+        if callable(self._ai_models_provider):
+            try:
+                info = self._ai_models_provider() or {}
+            except Exception:  # noqa: BLE001
+                info = {}
+
+        default_provider = str(info.get("ai_provider") or os.environ.get("PIPELINE_AI_PROVIDER") or "auto").strip().lower() or "auto"
+        default_model = str(info.get("ai_model") or os.environ.get("PIPELINE_AI_MODEL") or "auto").strip() or "auto"
+        default_label = _format_model_label(default_provider, default_model)
+
+        options: list[dict[str, str]] = [
+            {
+                "provider": "",
+                "model": "",
+                "label": f"跟随系统设置（{default_label}）",
+                "group": "默认",
+            }
+        ]
+        seen: set[tuple[str, str]] = {("", "")}
+
+        def _add_opt(provider: str, model: str, label: str, group: str) -> None:
+            p = str(provider or "").strip().lower()
+            m = str(model or "").strip()
+            if not p or not m:
+                return
+            key = (p, m)
+            if key in seen:
+                return
+            seen.add(key)
+            options.append({
+                "provider": p,
+                "model": m,
+                "label": label or _format_model_label(p, m),
+                "group": group,
+            })
+
+        # 1) 系统当前主模型与备用模型
+        if default_provider != "auto":
+            _add_opt(default_provider, default_model, f"{default_provider} / {default_model}", "已配置")
+        for fb in info.get("ai_fallbacks") or []:
+            if isinstance(fb, dict):
+                fb_p = str(fb.get("provider") or "").strip().lower()
+                fb_m = str(fb.get("model") or "").strip()
+                if fb_p and fb_m:
+                    _add_opt(fb_p, fb_m, f"{fb_p} / {fb_m}", "已配置")
+
+        # 2) 各提供方目录中的可用模型
+        provider_group_names = {
+            "workbuddy": "WorkBuddy",
+            "antigravity": "Antigravity",
+            "codex": "Codex",
+            "opencode": "OpenCode",
+            "api": "自定义 API",
+        }
+        ai_models = info.get("ai_models") if isinstance(info.get("ai_models"), dict) else {}
+        for prov in ("workbuddy", "antigravity", "codex", "opencode", "api"):
+            entries = ai_models.get(prov) or []
+            group = provider_group_names.get(prov, prov)
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                mid = str(entry.get("id") or "").strip()
+                mname = str(entry.get("name") or "").strip()
+                if not mid:
+                    continue
+                if prov == "api" and not mid:
+                    continue
+                label = f"{prov} / {mid}" if (not mname or mname == mid) else f"{prov} / {mid}（{mname}）"
+                _add_opt(prov, mid, label, group)
+
+        return {
+            "default_provider": default_provider,
+            "default_model": default_model,
+            "default_label": default_label,
+            "options": options,
+        }
 
     # ------------------------------------------------------------------
     # Public API

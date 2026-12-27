@@ -219,6 +219,15 @@ class Application:
                 self._postprocess = PostprocessService(self.root)
         return self._postprocess
 
+    def get_review_ai_models(self) -> dict[str, Any]:
+        settings = self.get_settings(include_models=True)
+        return {
+            "ai_provider": settings.get("ai_provider") or "auto",
+            "ai_model": settings.get("ai_model") or "auto",
+            "ai_fallbacks": settings.get("ai_fallbacks") or [],
+            "ai_models": settings.get("ai_models") or {},
+        }
+
     @property
     def review(self):
         from .review import ReviewService
@@ -227,6 +236,7 @@ class Application:
                 self._review = ReviewService(
                     self.data_dir,
                     ai_env_factory=self.runner._ai_environment,
+                    ai_models_provider=self.get_review_ai_models,
                 )
         return self._review
 
@@ -1304,10 +1314,18 @@ class Handler(BaseHTTPRequestHandler):
             payload = payload or {}
             result = None
             status_code = 200
-            if parts == ["config"] and method == "GET":
-                result = service.get_config()
+            if parts == ["models"] and method == "GET":
+                result = service.get_available_models()
+            elif parts == ["config"] and method == "GET":
+                result = {
+                    **service.get_config(),
+                    "available_models": service.get_available_models(),
+                }
             elif parts == ["config"] and method == "POST":
-                result = service.update_config(payload)
+                result = {
+                    **service.update_config(payload),
+                    "available_models": service.get_available_models(),
+                }
             elif parts == ["status"] and method == "GET":
                 result = service.status()
             elif parts == ["list"] and method == "GET":

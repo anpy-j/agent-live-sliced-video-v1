@@ -246,10 +246,16 @@ def build_review_prompt(
     clauses: list[dict[str, Any]],
     long_segments: list[dict[str, Any]],
     compliance_hits: list[dict[str, Any]],
-    quality_signals: dict[str, Any] | None,
-    enable_compliance: bool,
+    quality_signals: dict[str, Any] | None = None,
+    enable_compliance: bool = True,
 ) -> str:
-    """构建贴合抖音女装直播切片实战标准的一次性终审 Prompt。"""
+    """构建基于第一性原理的抖音女装成品终审 Prompt（仅传入客观硬事实，绝不注入机械语义预检信号）。"""
+    _ = quality_signals  # 保留参数仅用于向下兼容，严禁拼入 Prompt 干扰 AI 语义判断
+    total_duration_ms = max(
+        int(round(max(0.0, float(duration_sec or 0.0)) * 1000)),
+        max((int(c.get("end_ms") or 0) for c in clauses), default=0),
+    )
+
     transcript_lines: list[str] = []
     for idx, clause in enumerate(clauses, start=1):
         tc = clause.get("timecode") or format_timecode(clause.get("start_ms", 0), clause.get("end_ms", 0))
@@ -271,7 +277,7 @@ def build_review_prompt(
             for seg in long_segments
         )
         if long_segments
-        else "无 >10s 连续超长唠嗑段。"
+        else "无 >10s 连续超长单句。"
     )
 
     if enable_compliance:
@@ -283,32 +289,34 @@ def build_review_prompt(
                 for hit in compliance_hits
             )
         else:
-            compliance_block = "已开启抖音严格合规扫雷：规则引擎暂未命中硬违规词（请继续人工语义复核是否有擦边价格/极限词/仿大牌暗示）。"
+            compliance_block = "已开启抖音严格合规扫雷：规则引擎暂未命中硬违规词（请继续结合语境复核是否有擦边价格/极限词/仿大牌暗示）。"
     else:
         compliance_block = "本次终审关闭了规则扫雷，仅按常规话术质量评估；若仍发现明显抖音违规隐患可在 tip/warning 中提醒。"
 
-    signal_items = (quality_signals or {}).get("issues") or []
-    if signal_items:
-        signal_block = "\n".join(
-            f"- [{item.get('timecode') or '整片'}] {item.get('code')}: {item.get('detail')}"
-            for item in signal_items[:12]
-        )
-    else:
-        signal_block = "无明显预检异常信号。"
+    return f"""你是资深抖音女装直播切片终审主编，负责在人工精修成品发布前做最后一道上线把关。
+请严格基于下方成品视频的带时间戳逐句台词、客观时长统计与系统合规扫雷结果，独立运用专业视听判断输出结构化终审报告 JSON。
 
-    return f"""你是资深抖音女装直播切片终审主编，负责在人工剪辑成品发布前做最后一道上线把关。
-请严格基于下方成品视频的带时间戳逐句台词、超长段预警、合规扫雷结果与质量预检信号，输出结构化终审报告 JSON。
+【第一性原理一：抖音女装带货视听常识】
+- 输入台词来自**有主播实拍上身画面的抖音女装带货视频**，观众从第 0 秒起就直观看见主播身上的衣服、版型、颜色、面料与演示动作。
+- 凡是观众结合实拍画面瞬间就能看懂的自然口播，都是地道且高转化的带货话术，**绝不是语病或指代不明**。
+- 只有脱离上下文连画面都救不了的残缺语境（例如没头没尾的半截动作演示、莫名承接未知前文的结论句、突然跳回无关款式的断层），才属于真实的结构或衔接问题。
 
-【审片核心标准（抖音女装直播切片实战）】
+【第一性原理二：人工成品「不折腾」重排原则】
+1. **尊重人工精修成品**：输入是人工已经剪辑精修过的成品，不是零散的原始直播素材池。
+2. **优先做减法，谨慎调顺序**：如果原版开头和主线已经顺畅、自然、能留人，**默认保留原开头与原主线顺序**，只剔除真正的口水废话、同义复读、直播间串场和违规词；严禁为了显得“AI 做了重排”而强行换开头或打乱顺序。
+3. **换开头的高门槛**：只有当原开头明显平淡无效、跑题或触碰合规红线，且中后段存在**独立完整、无需前文铺垫、听感明显更炸**的真实钩子段时，才建议前置；严禁把依赖画面上下文或前文铺垫的半截动作演示句、过渡句硬拔到 00:00。
+4. **语义块完整与因果保护**：若确需移动内容，必须以**完整语义因果块**为单位整体移动，严禁拦腰拆散原本紧连的“演示→原理解释”或“痛点→证明”句链，严禁 1 秒级碎句来回跳剪洗牌。
+5. **输出前强制观众视角自检**：生成 `rebuild_plan` 前，把排出来的 `reordered_script` 从第 1 秒开始当成刷抖音的路人默读一遍——尤其是前 10 秒：如果听起来生硬、割裂、不如原开头自然抓人，就必须放弃换开头、恢复原开头！
+
+【审片四维标准】
 1. 整体结构（structure）：
-   - 前 3 秒钩子冲击力：看是否具备痛点反差、情绪/画面强冲击、直观上身/面料实测或悬念感；严禁死板要求开头必须出现字面品类词（如“大衣”“毛衣”），重点看能不能 3 秒留住抖音划屏路人。
-   - 起承转合顺畅度：钩子→痛点/场景/版型→面料工艺实测→穿搭/上身证明→自然收口，是否连贯有牵引力。
-   - 短平快节奏：重点揪出 >10s 的超长唠嗑段、段内铺垫废话、拖沓无信息量的口水句，给出精准裁剪区间。
+   - 前 3 秒留存力：从刷抖音路人视角看，结合主播上身画面能否快速建立好奇、痛点共鸣、质感冲击或场景代入；不机械要求字面品类词。
+   - 起承转合与节奏：主线是否连贯有牵引力；揪出 >10s 超长唠嗑段与拖沓铺垫，给出精准裁剪区间。
 2. 段落顺序（order）：
    - 检查有无跳题、前后矛盾、颜色/款式交叉跳回、逻辑断层或因果倒置。
-   - 重点排查成品中后段是否存在比当前 00:00 开头更具冲击力的强钩子句；若有，必须在 `hook_analysis.better_hook_candidate` 指出精确 `timecode`、`quote`、`reason`，并在 `reorder_suggestion` 给出具体调序方案；若当前顺序已顺畅，则 `better_hook_candidate` 三个字段填 `""`，`reorder_suggestion` 填 `"当前顺序顺畅"`。
+   - 严格遵循「换开头的高门槛」：仅当原开头确有明显短板且中后段有独立完整的更强钩子时，才在 `hook_analysis.better_hook_candidate` 指出精确 `timecode`、`quote`、`reason` 并在 `reorder_suggestion` 给出块级调序方案；若原顺序已顺畅，则 `better_hook_candidate` 三个字段填 `""`，`reorder_suggestion` 填 `"当前顺序顺畅"`。
 3. 话术质量（copywriting）：
-   - 评估卖点密度与信息增量；揪出同义复读（反复车轱辘话讲同一个卖点）、口水废话、喊助理/看屏幕/直播间串场、悬空指代（突然说“这个/它”但观众听不懂指什么）。
+   - 评估卖点密度与信息增量；揪出同义复读（反复车轱辘话讲同一个卖点）、口水废话、喊助理/看屏幕/直播间串场，以及连画面都无法补全的残缺衔接。
 4. 合规安全（compliance）：
    - 抖音女装严禁：价格/券/折扣/满减/数字报价、大牌名/谐音/专柜款号/平替高仿、广告法极限词、直播间场控/库存/催单/自报尺码（注意：“万元级别”“穿进专柜毫无压力”“百分百羊毛/羊绒/桑蚕丝”等合法面料与质感描述属于放行表达，不要误判）。
    - 如果规则扫雷已命中严重合规项，`verdict` 绝对不能给 `pass`，并在 `action_items` 中给出明确裁剪/替换建议。
@@ -317,33 +325,30 @@ def build_review_prompt(
 - `verdict` 只能是 `"pass"`（可直接发）、`"minor_fix"`（微调后发）、`"rework"`（建议返工）。
 - `overall_score` 与四维 `score` 为 0-100 整数；评语简洁尖锐、直指剪辑动作，不要空泛套话。
 - `action_items` 按时间轴升序排列，每条必须可执行、可定位：
-  - `severity`: `"critical"`（必改/合规红线/致命开头或断层） / `"warning"`（建议改/超长拖沓/复读/跳题） / `"tip"`（锦上添花优化）
+  - `severity`: `"critical"`（必改/合规红线/致命断层） / `"warning"`（建议改/超长拖沓/复读/跳题） / `"tip"`（锦上添花优化）
   - `category`: `"结构"` / `"顺序"` / `"话术"` / `"合规"` / `"节奏"`
   - `start_ms` / `end_ms`: 严格对应台词毫秒时间戳（整数）
   - `timecode`: `"mm:ss-mm:ss"`
   - `quote`: 原话摘录
   - `issue`: 问题一句话说透
-  - `suggestion`: 剪映里具体怎么改（删哪句、把哪段提前、保留哪半句）
-- 若没有比当前开头更强的钩子候选，`hook_analysis.better_hook_candidate` 必须返回 `{{"timecode": "", "quote": "", "reason": ""}}`。
+  - `suggestion`: 剪映里具体怎么改（删哪句、保留哪半句、或必要时整块调整哪段）
+- 若没有比当前开头更强的独立钩子候选，`hook_analysis.better_hook_candidate` 必须返回 `{{"timecode": "", "quote": "", "reason": ""}}`。
 - 必须返回 `rebuild_plan`（可直接用于新建剪映时间线的重排方案，基于下方 `[1]..[N]` 的 1-based 句号）：
-  - `summary`: 一句话概括怎么重排（例如“把第12句痛点反差挪到开头当钩子，删掉第4/5句复读与第9句违规词，保留主干重排”；若原顺序已最优则说明“当前顺序已顺畅，仅剔除冗余/违规句”）。
-  - `clips`: 按推荐播放顺序排列的保留句数组，每项包含 `clause_index`（1-based 整数）、`role`（如 `"钩子开头"` / `"痛点场景"` / `"卖点承接"` / `"面料实测"` / `"收口转化"`）、`note`（简短说明）。**严禁将任何命中严重违规词的句子放入 `clips`**，同一 `clause_index` 不得重复。
-  - `dropped`: 建议删除的句子数组，每项包含 `clause_index`（1-based 整数）与 `reason`（如 `"命中违规词"` / `"同义复读"` / `"超长铺垫废话"`）。
+  - `summary`: 一句话概括方案（例如“原开头顺畅自然，保留原开头与主线顺序，仅删除第4/5句同义复读与第9句违规词”；只有确实满足换开头高门槛时才说明整块前置方案）。
+  - `clips`: 按推荐播放顺序排列的保留句数组，每项包含 `clause_index`（1-based 整数）、`role`（如 `"原开头保留"` / `"痛点场景"` / `"卖点承接"` / `"面料实测"` / `"收口转化"`）、`note`（简短说明）。**严禁将任何命中严重违规词的句子放入 `clips`**，同一 `clause_index` 不得重复。
+  - `dropped`: 建议删除的句子数组，每项包含 `clause_index`（1-based 整数）与 `reason`（如 `"命中违规词"` / `"同义复读"` / `"直播间串场"` / `"铺垫废话"`）。
 
-【成品基础信息】
+【客观基础事实】
 - 文件名：{file_name}
-- 成片总时长：{duration_sec:.1f} 秒（{format_ms(duration_sec * 1000)}）
+- 成片总时长：{duration_sec:.1f} 秒（{total_duration_ms}ms，{format_ms(total_duration_ms)}）
 - 有效子句数：{len(clauses)} 句
 - 抖音严格合规扫雷：{"开启" if enable_compliance else "关闭"}
 
-【超长唠嗑段预警（>10s）】
+【>10s 超长单句列表】
 {long_block}
 
 【系统合规扫雷结果】
 {compliance_block}
-
-【质量预检辅助信号】
-{signal_block}
 
 【完整带时间戳逐句台词】
 {chr(10).join(transcript_lines) if transcript_lines else "（无可用转写文本）"}
@@ -466,9 +471,10 @@ def build_fallback_review_result(
     long_segments: list[dict[str, Any]],
     quality_signals: dict[str, Any] | None = None,
     enable_compliance: bool = True,
-    note: str = "AI 返回格式异常，已降级为规则引擎与预检信号生成的兜底终审报告",
+    note: str = "AI 返回格式异常，已降级为规则引擎生成的兜底终审报告",
 ) -> dict[str, Any]:
-    """当 AI 返回完全无法解析为有效 JSON 时，基于规则扫雷与预检信号生成可用兜底报告。"""
+    """当 AI 返回完全无法解析为有效 JSON 时，基于规则扫雷与客观时长生成可用兜底报告。"""
+    _ = quality_signals
     action_items: list[dict[str, Any]] = []
     for seg in long_segments:
         action_items.append({
@@ -482,24 +488,9 @@ def build_fallback_review_result(
             "suggestion": "拆掉铺垫废话，只保留核心卖点句并控制单段在 6-8 秒内",
         })
 
-    for sig in (quality_signals or {}).get("issues") or []:
-        if sig.get("code") in {"dangling_reference", "repeated_conclusion", "weak_opening_reason"}:
-            s_ms = int(sig.get("start_ms") or 0)
-            e_ms = int(sig.get("end_ms") or s_ms)
-            action_items.append({
-                "severity": "warning",
-                "category": "结构" if sig["code"] == "weak_opening_reason" else "话术",
-                "start_ms": s_ms,
-                "end_ms": e_ms,
-                "timecode": format_timecode(s_ms, e_ms),
-                "quote": str(sig.get("quote") or ""),
-                "issue": str(sig.get("detail") or sig["code"]),
-                "suggestion": "建议人工复核上下文衔接或删减重复表达",
-            })
-
     struct_score = max(45, 80 - len(long_segments) * 8)
     order_score = 75
-    copy_score = max(45, 80 - len([i for i in (quality_signals or {}).get("issues") or [] if i.get("code") == "repeated_conclusion"]) * 8)
+    copy_score = 75
     comp_score = 100 if not compliance_hits else max(20, 65 - 15 * len(compliance_hits))
     overall = round((struct_score + order_score + copy_score + comp_score) / 4)
 
