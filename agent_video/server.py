@@ -69,6 +69,8 @@ class Application:
         self._editor_init_lock = threading.Lock()
         self._postprocess = None
         self._postprocess_init_lock = threading.Lock()
+        self._review = None
+        self._review_init_lock = threading.Lock()
         from .breath_trial import BreathTrials
         self.breath_trials = BreathTrials(self)
         from .filler_trial import FillerTrials
@@ -80,6 +82,16 @@ class Application:
         # Resume persisted folder monitoring even when the postprocess page is closed.
         if (self.data_dir / "postprocess" / "editor.db").exists():
             self.postprocess
+        # Resume persisted final-review folder watcher when watch_enabled is True and watch_dir exists.
+        review_cfg_path = self.data_dir / "review_config.json"
+        if review_cfg_path.is_file():
+            try:
+                review_cfg = json.loads(review_cfg_path.read_text(encoding="utf-8"))
+                watch_dir = str(review_cfg.get("watch_dir") or "").strip()
+                if review_cfg.get("watch_enabled") and watch_dir and Path(watch_dir).expanduser().is_dir():
+                    self.review
+            except (OSError, ValueError):
+                pass
 
     def pinyin_test_jobs(self):
         jobs = [{"id": j["id"], "title": j["title"], "version": j.get("pipeline_version", "v1"),
@@ -206,6 +218,17 @@ class Application:
             if self._postprocess is None:
                 self._postprocess = PostprocessService(self.root)
         return self._postprocess
+
+    @property
+    def review(self):
+        from .review import ReviewService
+        with self._review_init_lock:
+            if self._review is None:
+                self._review = ReviewService(
+                    self.data_dir,
+                    ai_env_factory=self.runner._ai_environment,
+                )
+        return self._review
 
     @property
     def smart(self) -> SmartService:
@@ -1241,6 +1264,78 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[http] {self.address_string()} {fmt % args}")
 
+    def review_route(self, method, path, payload=None):
+        if not path.startswith("/api/review/"):
+            return False
+        try:
+            service = self.app.review
+            parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/")[2:]]
+            payload = payload or {}
+            result = None
+            status_code = 200
+            if parts == ["config"] and method == "GET":
+                result = service.get_config()
+            elif parts == ["config"] and method == "POST":
+                result = service.update_config(payload)
+            elif parts == ["status"] and method == "GET":
+                result = service.status()
+            elif parts == ["list"] and method == "GET":
+                result = service.list_reviews()
+            elif len(parts) == 2 and parts[0] == "detail" and method == "GET":
+                result = service.get_detail(parts[1])
+            elif parts == ["submit"] and method == "POST":
+                raw_paths = payload.get("paths") if "paths" in payload else payload.get("path")
+                result = service.submit(
+                    raw_paths,
+                    source=str(payload.get("source") or "manual"),
+                    enable_compliance=(
+                        payload.get("enable_compliance")
+                        if "enable_compliance" in payload and payload.get("enable_compliance") is not None
+                        else None
+                    ),
+                    force=bool(payload.get("force", False)),
+                )
+                status_code = 201
+            elif parts == ["scan-folder"] and method == "POST":
+                result = service.scan_folder(
+                    folder=payload.get("folder") or payload.get("path"),
+                    auto_enqueue=bool(payload.get("auto_enqueue", False)),
+                    enable_compliance=(
+                        payload.get("enable_compliance")
+                        if "enable_compliance" in payload and payload.get("enable_compliance") is not None
+                        else None
+                    ),
+                    force=bool(payload.get("force", False)),
+                )
+            elif len(parts) == 2 and parts[0] == "retry" and method == "POST":
+                result = service.retry(
+                    parts[1],
+                    enable_compliance=(
+                        payload.get("enable_compliance")
+                        if "enable_compliance" in payload and payload.get("enable_compliance") is not None
+                        else None
+                    ),
+                )
+            elif len(parts) == 2 and parts[0] == "item" and method == "DELETE":
+                result = service.delete(parts[1])
+            elif len(parts) == 2 and parts[0] == "open-folder" and method == "POST":
+                result = service.open_folder(parts[1])
+            elif len(parts) == 2 and parts[0] == "video" and method == "GET":
+                video_path = service.get_video_path(parts[1])
+                self.send_media(video_path)
+                return True
+            if result is None:
+                self.json_response({"error": "成品终审接口不存在"}, 404)
+            else:
+                self.json_response(result, status_code)
+        except KeyError as exc:
+            self.json_response({"error": str(exc).strip("'")}, 404)
+        except (ValueError, FileNotFoundError) as exc:
+            self.json_response({"error": str(exc)}, 400)
+        except Exception as exc:
+            self.json_response({"error": str(exc)}, 500)
+        return True
+
     def postprocess_route(self, method, path, payload=None):
         if not path.startswith("/api/postprocess/"):
             return False
@@ -1416,7 +1511,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_media(output_file(self.app.root, path.split("/")[4]))
                 except KeyError as exc:
                     return self.json_response({"error": str(exc)}, 404)
-            if self.postprocess_route("GET", path) or self.editor_route("GET", path):
+            if self.postprocess_route("GET", path) or self.editor_route("GET", path) or self.review_route("GET", path):
                 return
             if path == "/api/smart-v3/jobs":
                 return self.json_response(self.app.smart.list_jobs())
@@ -1617,7 +1712,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response({"stopping": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
-            if self.postprocess_route("POST", path, payload) or self.editor_route("POST", path, payload):
+            if self.postprocess_route("POST", path, payload) or self.editor_route("POST", path, payload) or self.review_route("POST", path, payload):
                 return
             if path == "/api/smart-v3/drafts/timelines":
                 return self.json_response(self.app.smart.list_draft_timelines(payload))
@@ -1735,6 +1830,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.desktop_authorized():
                 return self.json_response({"error": "桌面会话验证失败"}, 403)
             path, _, query = self.path.partition("?")
+            if self.review_route("DELETE", path):
+                return
             if path == "/api/rules/vocab/block" or path.startswith("/api/rules/vocab/block/"):
                 from . import vocab_rules
                 args = urllib.parse.parse_qs(query)
@@ -1929,6 +2026,8 @@ class ServiceSession:
                 self.app._editor.close()
             if self.app._postprocess is not None:
                 self.app._postprocess.close()
+            if self.app._review is not None:
+                self.app._review.close()
         if self.server:
             if self.thread:
                 self.server.shutdown()

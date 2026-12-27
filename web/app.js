@@ -1104,8 +1104,10 @@ async function route(){
   document.body.classList.toggle('draft-library-page',hash==='#/jianying');
   document.body.classList.toggle('queue-page',hash==='#/queue');
   document.body.classList.toggle('job-detail-page',hash.startsWith('#/jobs/'));
+  document.body.classList.toggle('review-page',hash.startsWith('#/review'));
   if(!hash.startsWith('#/jobs/'))$('#jobControls').innerHTML='';
   if(!hash.startsWith('#/jianying')&&state.jianyingAbort){state.jianyingAbort.abort();state.jianyingAbort=null;}
+  if(!hash.startsWith('#/review'))window.LiveCutReview?.unmount?.();
   try{
     if(hash==='#/cloud'){
       setCrumb('云端管理');
@@ -1124,6 +1126,7 @@ async function route(){
     if(hash==='#/vocab'){location.replace('#/settings/vocab');return;}
     if(hash.startsWith('#/settings'))return await renderSettingsPage(hash.split('/')[2]||'ai');
     if(hash.startsWith('#/editor'))return await window.LiveCutEditor.mount(app);
+    if(hash.startsWith('#/review')){setCrumb('成品终审');return await window.LiveCutReview.mount(app);}
     if(hash==='#/postprocess'){setCrumb('视频后处理');return await window.LiveCutPostprocess.mount(app);}
     return await renderDashboard();
   }catch(e){app.innerHTML=`<div class="danger-box">${escapeHtml(e.message)}</div>`;}

@@ -1,0 +1,842 @@
+# -*- coding: utf-8 -*-
+"""人工剪辑成品 AI 终审引擎与串行队列服务。
+
+严格遵循零侵入红线：仅只读复用现有模块
+  - ``agent_video.pipeline.asr`` (`transcribe`, `probe_duration`)
+  - ``agent_video.pipeline.split`` (`split_clauses`)
+  - ``agent_video.vocab_rules`` (`test_text_against_s2`)
+  - ``agent_video.pipeline_pro_cut.compliance`` (`check_pro_cut_compliance`, `is_livestream_transition_opening`)
+  - ``agent_video.engine.scripts.global_quality`` (`review_copy`)
+  - ``agent_video.pipeline.ai`` (`ai_call`)
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import queue
+import subprocess
+import sys
+import threading
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any, Callable
+
+from .prompt import (
+    REVIEW_RESULT_SCHEMA,
+    build_review_prompt,
+    format_timecode,
+    parse_review_response,
+)
+from .store import (
+    ReviewStore,
+    compute_file_fingerprint,
+    normalize_path_key,
+)
+from .watcher import ReviewFolderWatcher, is_supported_video
+
+LONG_SEGMENT_THRESHOLD_SEC = 10.0
+
+_S2_COMPLIANCE_REASONS = frozenset({
+    "hard_vocab",
+    "custom_blocked",
+    "pinyin_rule",
+    "stage_chatter",
+})
+
+
+def _default_transcribe(media: str, workdir: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    from agent_video.pipeline.asr import transcribe
+    return transcribe(media, workdir)
+
+
+def _default_probe_duration(media: str) -> float:
+    from agent_video.pipeline.asr import probe_duration
+    return probe_duration(media)
+
+
+def _default_ai_call(model: str, prompt: str, json_schema: dict[str, Any], timeout: int) -> dict[str, Any]:
+    from agent_video.pipeline.ai import ai_call
+    return ai_call(model=model, prompt=prompt, json_schema=json_schema, timeout=timeout)
+
+
+def _build_clauses_and_long_segments(
+    sentences: list[dict[str, Any]],
+    words: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """复用 ``split_clauses`` 产出带毫秒时间戳的逐句文本，并识别所有 ``>10s`` 超长唠嗑段。"""
+    from agent_video.pipeline.split import split_clauses
+
+    raw_clauses = split_clauses(words, sentences=sentences or None)
+    clauses: list[dict[str, Any]] = []
+    for raw in raw_clauses:
+        start_sec = max(0.0, float(raw.get("start") or 0.0))
+        end_sec = max(start_sec, float(raw.get("end") or start_sec))
+        start_ms = int(round(start_sec * 1000))
+        end_ms = int(round(end_sec * 1000))
+        dur_sec = round(max(0.0, end_sec - start_sec), 2)
+        clauses.append({
+            "id": int(raw.get("id", len(clauses))),
+            "start": round(start_sec, 3),
+            "end": round(end_sec, 3),
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "duration_sec": dur_sec,
+            "timecode": format_timecode(start_ms, end_ms),
+            "text": str(raw.get("text") or "").strip(),
+            "split_from": raw.get("split_from"),
+            "is_long": False,
+            "compliance_hits": [],
+        })
+
+    long_segments: list[dict[str, Any]] = []
+    covered_spans: list[tuple[int, int]] = []
+
+    def _add_long_segment(start_ms: int, end_ms: int, text: str, clause_ids: list[int]) -> None:
+        dur = round((end_ms - start_ms) / 1000.0, 2)
+        if dur <= LONG_SEGMENT_THRESHOLD_SEC:
+            return
+        for c_start, c_end in covered_spans:
+            if abs(c_start - start_ms) <= 500 and abs(c_end - end_ms) <= 500:
+                return
+        covered_spans.append((start_ms, end_ms))
+        long_segments.append({
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "duration_sec": dur,
+            "timecode": format_timecode(start_ms, end_ms),
+            "text": text,
+            "clause_ids": clause_ids,
+        })
+
+    # 1) 单条被切分的超长原句（相同 split_from）
+    by_parent: dict[int, list[dict[str, Any]]] = {}
+    for clause in clauses:
+        parent = clause.get("split_from")
+        if parent is not None:
+            by_parent.setdefault(int(parent), []).append(clause)
+    for group in by_parent.values():
+        s_ms = min(c["start_ms"] for c in group)
+        e_ms = max(c["end_ms"] for c in group)
+        if (e_ms - s_ms) / 1000.0 > LONG_SEGMENT_THRESHOLD_SEC:
+            for c in group:
+                c["is_long"] = True
+            _add_long_segment(
+                s_ms,
+                e_ms,
+                "".join(c["text"] for c in group),
+                [c["id"] for c in group],
+            )
+
+    # 2) 单条子句自身超过 10s
+    for clause in clauses:
+        if clause["duration_sec"] > LONG_SEGMENT_THRESHOLD_SEC:
+            clause["is_long"] = True
+            _add_long_segment(
+                clause["start_ms"],
+                clause["end_ms"],
+                clause["text"],
+                [clause["id"]],
+            )
+
+    # 3) 原始 ASR sentences 中超过 10s 的整段（兜底未被 split_from 捕获的情况）
+    for sent in sentences or []:
+        try:
+            s_sec = float(sent.get("start", 0))
+            e_sec = float(sent.get("end", 0))
+        except (TypeError, ValueError):
+            continue
+        if e_sec - s_sec <= LONG_SEGMENT_THRESHOLD_SEC:
+            continue
+        s_ms = int(round(max(0.0, s_sec) * 1000))
+        e_ms = int(round(max(s_sec, e_sec) * 1000))
+        matched_ids: list[int] = []
+        for clause in clauses:
+            mid = (clause["start_ms"] + clause["end_ms"]) // 2
+            if s_ms - 100 <= mid <= e_ms + 100:
+                clause["is_long"] = True
+                matched_ids.append(clause["id"])
+        sent_text = str(sent.get("text") or "").strip() or "".join(
+            c["text"] for c in clauses if c["id"] in matched_ids
+        )
+        _add_long_segment(s_ms, e_ms, sent_text, matched_ids)
+
+    long_segments.sort(key=lambda seg: (seg["start_ms"], seg["end_ms"]))
+    return clauses, long_segments
+
+
+def run_compliance_sweep(
+    clauses: list[dict[str, Any]],
+    *,
+    vocab_path: Path | None = None,
+    pinyin_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """逐句执行抖音严格合规扫雷（S2 词表+拼音+场控 与 pro_cut 二次合规）。"""
+    from agent_video.pipeline_pro_cut.compliance import check_pro_cut_compliance
+    from agent_video.vocab_rules import test_text_against_s2
+
+    hits: list[dict[str, Any]] = []
+    for clause in clauses:
+        text = str(clause.get("text") or "").strip()
+        clause["compliance_hits"] = []
+        if not text:
+            continue
+
+        matched_rules: list[str] = []
+        words: list[str] = []
+
+        # 1) S2 词表 / 拼音 / 场控
+        try:
+            s2_res = test_text_against_s2(text, vocab_path=vocab_path, pinyin_path=pinyin_path)
+        except ValueError:
+            s2_res = None
+        except Exception:  # noqa: BLE001
+            s2_res = None
+
+        if isinstance(s2_res, dict):
+            reason = str(s2_res.get("reason") or "")
+            for item in s2_res.get("matched_blocked") or []:
+                term = str(item.get("term") or "").strip()
+                src = item.get("source")
+                if term and term not in words:
+                    words.append(term)
+                label = "自定义禁用词" if src == "custom_blocked" else "S2 禁用词"
+                if label not in matched_rules:
+                    matched_rules.append(label)
+            for p_hit in s2_res.get("matched_pinyin") or []:
+                p_text = str(p_hit.get("text") or p_hit.get("name") or "").strip()
+                if p_text and p_text not in words:
+                    words.append(p_text)
+                if "拼音禁语规则" not in matched_rules:
+                    matched_rules.append("拼音禁语规则")
+            if reason in _S2_COMPLIANCE_REASONS and not matched_rules:
+                matched_rules.append(str(s2_res.get("reason_label") or reason))
+
+        # 2) pro_cut 抖音严格二次合规（大牌谐音/款号、同音券、价格、广告法极限词、库存场控、自报尺码）
+        pro_reason = check_pro_cut_compliance(text)
+        if pro_reason and pro_reason not in matched_rules:
+            matched_rules.append(pro_reason)
+
+        if matched_rules:
+            start_ms = int(clause.get("start_ms") or 0)
+            end_ms = max(start_ms, int(clause.get("end_ms") or start_ms))
+            tc = clause.get("timecode") or format_timecode(start_ms, end_ms)
+            suggestion = (
+                f"在剪映中删除或消音「{'、'.join(words)}」所在片段，避免抖音限流或判罚"
+                if words
+                else f"在剪映中裁剪该违规句（{matched_rules[0]}），避免抖音违规限流"
+            )
+            hit_record = {
+                "clause_id": int(clause.get("id", 0)),
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "timecode": tc,
+                "text": text,
+                "matched_rules": matched_rules,
+                "words": words,
+                "severity": "critical",
+                "suggestion": suggestion,
+            }
+            clause["compliance_hits"] = matched_rules
+            hits.append(hit_record)
+
+    return hits
+
+
+def run_quality_precheck(clauses: list[dict[str, Any]]) -> dict[str, Any]:
+    """辅助复用 ``global_quality.review_copy`` 生成悬空指代/重复/弱开头信号；异常严格兜底。"""
+    if not clauses:
+        return {"ok": True, "issues": []}
+    try:
+        from agent_video.engine.scripts.global_quality import review_copy
+        from agent_video.pipeline_pro_cut.compliance import is_livestream_transition_opening
+
+        rows = [
+            {
+                "text": str(c.get("text") or ""),
+                "start": float(c.get("start") or 0.0),
+                "end": float(c.get("end") or 0.0),
+                "product": "当前成品",
+            }
+            for c in clauses
+        ]
+        report = review_copy(rows)
+        enriched_issues: list[dict[str, Any]] = []
+        for raw_issue in report.get("issues") or []:
+            code = str(raw_issue.get("code") or "")
+            if code == "unclear_main_product":
+                continue
+            seg_idx = raw_issue.get("segment")
+            if seg_idx is None and isinstance(raw_issue.get("segments"), list) and raw_issue["segments"]:
+                seg_idx = raw_issue["segments"][-1]
+            start_ms, end_ms, quote = 0, 0, ""
+            if isinstance(seg_idx, int) and 0 <= seg_idx < len(clauses):
+                c = clauses[seg_idx]
+                start_ms = int(c["start_ms"])
+                end_ms = int(c["end_ms"])
+                quote = str(c["text"])
+            enriched_issues.append({
+                "code": code,
+                "level": str(raw_issue.get("level") or "warning"),
+                "detail": str(raw_issue.get("detail") or code),
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "timecode": format_timecode(start_ms, end_ms),
+                "quote": quote,
+            })
+
+        if clauses and is_livestream_transition_opening(str(clauses[0].get("text") or "")):
+            c0 = clauses[0]
+            enriched_issues.insert(0, {
+                "code": "livestream_transition_opening",
+                "level": "warning",
+                "detail": "开头疑似直播间串场句，抖音路人缺乏上下文容易划走",
+                "start_ms": int(c0["start_ms"]),
+                "end_ms": int(c0["end_ms"]),
+                "timecode": c0["timecode"],
+                "quote": str(c0["text"]),
+            })
+
+        return {
+            "ok": bool(report.get("ok", True)),
+            "opening_score": int(report.get("opening_score", 0)),
+            "information_density": float(report.get("information_density", 0.0)),
+            "issues": enriched_issues,
+        }
+    except Exception:  # noqa: BLE001 - 辅助信号绝不阻塞主流程
+        return {"ok": True, "issues": []}
+
+
+def _summarize_item(item: dict[str, Any]) -> dict[str, Any]:
+    result = item.get("result") if isinstance(item.get("result"), dict) else None
+    action_items = (result.get("action_items") or []) if result else []
+    critical_count = sum(1 for a in action_items if a.get("severity") == "critical")
+    return {
+        "id": item["id"],
+        "file_path": item["file_path"],
+        "file_name": item["file_name"],
+        "fingerprint": item["fingerprint"],
+        "source": item["source"],
+        "status": item["status"],
+        "enable_compliance": bool(item.get("enable_compliance", True)),
+        "duration_sec": float(item.get("duration_sec") or 0.0),
+        "clause_count": int(item.get("clause_count") or 0),
+        "long_segment_count": len(item.get("long_segments") or []),
+        "compliance_count": len(item.get("compliance_hits") or []),
+        "action_count": len(action_items),
+        "critical_count": critical_count,
+        "verdict": result.get("verdict") if result else None,
+        "overall_score": result.get("overall_score") if result else None,
+        "one_line_summary": result.get("one_line_summary") if result else "",
+        "created_at": item.get("created_at", ""),
+        "updated_at": item.get("updated_at", ""),
+        "error": item.get("error", ""),
+    }
+
+
+class ReviewService:
+    """人工剪辑成品 AI 终审主服务（单 Worker 串行队列 + 自动目录监听）。"""
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        *,
+        transcriber: Callable[[str, str], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+        duration_prober: Callable[[str], float] | None = None,
+        ai_caller: Callable[[str, str, dict[str, Any], int], Any] | None = None,
+        ai_env_factory: Callable[[], Any] | None = None,
+        ai_timeout: int | None = None,
+        start_worker: bool = True,
+        start_watcher: bool = True,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.store = ReviewStore(self.data_dir)
+        self._transcriber = transcriber or _default_transcribe
+        self._duration_prober = duration_prober or _default_probe_duration
+        self._ai_caller = ai_caller or _default_ai_call
+        self._ai_env_factory = ai_env_factory
+        self._ai_timeout = ai_timeout
+
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._state_lock = threading.RLock()
+        self._queued_ids: list[str] = []
+        self._active_id: str | None = None
+        self._deleted_ids: set[str] = set()
+        self._stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+
+        self.watcher = ReviewFolderWatcher(
+            self.store,
+            on_ready_file=self._on_watcher_file_ready,
+        )
+
+        if start_worker:
+            self._start_worker()
+
+        config = self.store.load_config()
+        if start_watcher and config.get("watch_enabled") and config.get("watch_dir"):
+            watch_path = Path(str(config["watch_dir"])).expanduser()
+            if watch_path.is_dir():
+                self.watcher.apply_config(config, start_thread=True)
+
+    # ------------------------------------------------------------------
+    # Lifecycle & Worker
+    # ------------------------------------------------------------------
+    def _start_worker(self) -> None:
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop,
+            name="review-serial-worker",
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+    def close(self) -> None:
+        self.watcher.stop()
+        self._stop_event.set()
+        self._queue.put(None)
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=3.0)
+
+    def _enqueue_id(self, item_id: str) -> None:
+        with self._state_lock:
+            self._deleted_ids.discard(item_id)
+            if item_id == self._active_id or item_id in self._queued_ids:
+                return
+            self._queued_ids.append(item_id)
+        self._queue.put(item_id)
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                item_id = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item_id is None:
+                self._queue.task_done()
+                break
+            try:
+                with self._state_lock:
+                    if item_id in self._queued_ids:
+                        self._queued_ids.remove(item_id)
+                    if item_id in self._deleted_ids:
+                        continue
+                    self._active_id = item_id
+                self._process_item(item_id)
+            finally:
+                with self._state_lock:
+                    if self._active_id == item_id:
+                        self._active_id = None
+                self._queue.task_done()
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        """等待队列中的全部任务执行完毕（供测试及同步调用使用）。"""
+        import time
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._state_lock:
+                busy = self._active_id is not None or bool(self._queued_ids)
+            if not busy and self._queue.empty():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def _on_watcher_file_ready(self, file_path: str) -> None:
+        config = self.store.load_config()
+        self.submit(
+            [file_path],
+            source="watcher",
+            enable_compliance=bool(config.get("enable_compliance", True)),
+            force=False,
+        )
+
+    # ------------------------------------------------------------------
+    # Core Review Pipeline
+    # ------------------------------------------------------------------
+    def _is_deleted(self, item_id: str) -> bool:
+        with self._state_lock:
+            return item_id in self._deleted_ids
+
+    def _process_item(self, item_id: str) -> None:
+        item = self.store.get_item(item_id)
+        if not item or self._is_deleted(item_id):
+            return
+
+        file_path = Path(item["file_path"])
+        if not file_path.is_file():
+            self.store.update_item(item_id, status="failed", error=f"视频文件不存在：{file_path}")
+            return
+
+        try:
+            size, mtime_ns, fingerprint = compute_file_fingerprint(file_path)
+            self.store.update_item(
+                item_id,
+                status="transcribing",
+                file_size=size,
+                file_mtime_ns=mtime_ns,
+                fingerprint=fingerprint,
+                error="",
+            )
+
+            # 1) ASR 转写与分句（按文件指纹缓存，重审免重复跑 whisper）
+            cached = self.store.get_asr_cache(file_path, fingerprint)
+            if cached is None and item.get("fingerprint") == fingerprint and item.get("clauses"):
+                cached = {
+                    "duration_sec": float(item.get("duration_sec") or 0.0),
+                    "clauses": item["clauses"],
+                    "long_segments": item.get("long_segments") or [],
+                }
+
+            if cached is not None:
+                duration_sec = float(cached.get("duration_sec") or 0.0)
+                clauses = [dict(c) for c in cached.get("clauses") or []]
+                long_segments = [dict(s) for s in cached.get("long_segments") or []]
+            else:
+                work_hash = hashlib.sha256(
+                    f"{normalize_path_key(file_path)}|{fingerprint}".encode("utf-8")
+                ).hexdigest()[:16]
+                workdir = self.data_dir / "review_work" / work_hash
+                workdir.mkdir(parents=True, exist_ok=True)
+                sentences, words = self._transcriber(str(file_path), str(workdir))
+                clauses, long_segments = _build_clauses_and_long_segments(sentences, words)
+                try:
+                    duration_sec = float(self._duration_prober(str(file_path)))
+                except Exception:  # noqa: BLE001
+                    duration_sec = max((float(c["end"]) for c in clauses), default=0.0)
+                duration_sec = round(max(0.0, duration_sec), 2)
+                self.store.save_asr_cache(
+                    file_path,
+                    fingerprint,
+                    duration_sec=duration_sec,
+                    clauses=clauses,
+                    long_segments=long_segments,
+                    sentences=sentences,
+                )
+
+            if self._is_deleted(item_id):
+                return
+
+            # 2) 抖音严格合规扫雷 + 辅助质量预检
+            enable_compliance = bool(item.get("enable_compliance", True))
+            vocab_path = self.data_dir / "vocab_rules.json"
+            pinyin_path = self.data_dir / "pinyin_rules.json"
+            if enable_compliance:
+                compliance_hits = run_compliance_sweep(
+                    clauses,
+                    vocab_path=vocab_path if vocab_path.is_file() else None,
+                    pinyin_path=pinyin_path if pinyin_path.is_file() else None,
+                )
+            else:
+                for clause in clauses:
+                    clause["compliance_hits"] = []
+                compliance_hits = []
+
+            quality_signals = run_quality_precheck(clauses)
+
+            self.store.update_item(
+                item_id,
+                status="reviewing",
+                duration_sec=duration_sec,
+                clause_count=len(clauses),
+                clauses=clauses,
+                long_segments=long_segments,
+                compliance_hits=compliance_hits,
+                quality_signals=quality_signals,
+            )
+
+            if self._is_deleted(item_id):
+                return
+
+            # 3) AI 单次结构化终审
+            prompt = build_review_prompt(
+                file_name=file_path.name,
+                duration_sec=duration_sec,
+                clauses=clauses,
+                long_segments=long_segments,
+                compliance_hits=compliance_hits,
+                quality_signals=quality_signals,
+                enable_compliance=enable_compliance,
+            )
+
+            from agent_video.pipeline.ai import DEFAULT_TIMEOUT
+
+            timeout = self._ai_timeout or DEFAULT_TIMEOUT
+            env_ctx = self._ai_env_factory() if self._ai_env_factory else nullcontext()
+            with env_ctx:
+                raw_ai = self._ai_caller("", prompt, REVIEW_RESULT_SCHEMA, timeout)
+
+            final_result = parse_review_response(
+                raw_ai,
+                clauses=clauses,
+                compliance_hits=compliance_hits,
+                long_segments=long_segments,
+                quality_signals=quality_signals,
+                enable_compliance=enable_compliance,
+            )
+
+            if self._is_deleted(item_id):
+                return
+
+            self.store.update_item(
+                item_id,
+                status="done",
+                result=final_result,
+                error="",
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not self._is_deleted(item_id):
+                self.store.update_item(
+                    item_id,
+                    status="failed",
+                    error=str(exc) or exc.__class__.__name__,
+                )
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    def get_config(self) -> dict[str, Any]:
+        return self.store.load_config()
+
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        updated = self.store.save_config(patch)
+        watcher_status = self.watcher.apply_config(updated, start_thread=True)
+        return {**updated, "watcher": watcher_status}
+
+    def status(self) -> dict[str, Any]:
+        with self._state_lock:
+            active_id = self._active_id
+            queued_ids = list(self._queued_ids)
+        active_item = self.store.get_item(active_id) if active_id else None
+        items = self.store.list_items()
+        counts = {
+            "total": len(items),
+            "done": sum(1 for i in items if i.get("status") == "done"),
+            "failed": sum(1 for i in items if i.get("status") == "failed"),
+            "running": sum(1 for i in items if i.get("status") in {"stabilizing", "transcribing", "reviewing"}),
+            "pass": sum(1 for i in items if (i.get("result") or {}).get("verdict") == "pass"),
+            "minor_fix": sum(1 for i in items if (i.get("result") or {}).get("verdict") == "minor_fix"),
+            "rework": sum(1 for i in items if (i.get("result") or {}).get("verdict") == "rework"),
+        }
+        return {
+            "config": self.store.load_config(),
+            "watcher": self.watcher.status(),
+            "queue_length": len(queued_ids),
+            "queued_ids": queued_ids,
+            "active_task": _summarize_item(active_item) if active_item else None,
+            "counts": counts,
+        }
+
+    def list_reviews(self) -> dict[str, Any]:
+        items = self.store.list_items()
+        summaries = [_summarize_item(item) for item in items]
+        counts = {
+            "all": len(summaries),
+            "rework": sum(1 for s in summaries if s.get("verdict") == "rework"),
+            "minor_fix": sum(1 for s in summaries if s.get("verdict") == "minor_fix"),
+            "pass": sum(1 for s in summaries if s.get("verdict") == "pass"),
+            "running": sum(1 for s in summaries if s.get("status") in {"stabilizing", "transcribing", "reviewing"}),
+            "failed": sum(1 for s in summaries if s.get("status") == "failed"),
+        }
+        return {"items": summaries, "counts": counts}
+
+    def get_detail(self, item_id: str) -> dict[str, Any]:
+        item = self.store.get_item(item_id)
+        if item is None:
+            raise KeyError(f"终审记录不存在：{item_id}")
+        return item
+
+    def submit(
+        self,
+        paths: str | list[str] | tuple[str, ...],
+        *,
+        source: str = "manual",
+        enable_compliance: bool | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        raw_list = [paths] if isinstance(paths, str) else list(paths or [])
+        cleaned = [str(p or "").strip() for p in raw_list if str(p or "").strip()]
+        if not cleaned:
+            raise ValueError("请提供至少一个本地视频路径")
+
+        config = self.store.load_config()
+        use_compliance = bool(config.get("enable_compliance", True)) if enable_compliance is None else bool(enable_compliance)
+
+        submitted: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+
+        for raw_path in cleaned:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_file():
+                errors.append({"path": raw_path, "error": "文件不存在"})
+                continue
+            if not is_supported_video(candidate):
+                errors.append({"path": raw_path, "error": "仅支持 .mp4 / .mov / .mkv 视频文件"})
+                continue
+            try:
+                size, mtime_ns, fingerprint = compute_file_fingerprint(candidate)
+            except OSError as exc:
+                errors.append({"path": raw_path, "error": f"无法读取文件信息：{exc}"})
+                continue
+
+            if not force:
+                existing = self.store.find_by_fingerprint(candidate, fingerprint, include_failed=False)
+                if existing is not None:
+                    skipped.append({
+                        "path": str(candidate.resolve()),
+                        "reason": "该版本文件已终审或正在队列中",
+                        "existing_id": existing["id"],
+                        "status": existing["status"],
+                    })
+                    continue
+
+            record = self.store.create_item(
+                file_path=candidate,
+                fingerprint=fingerprint,
+                file_size=size,
+                file_mtime_ns=mtime_ns,
+                source=source,
+                enable_compliance=use_compliance,
+                status="stabilizing",
+            )
+            self._enqueue_id(record["id"])
+            submitted.append(_summarize_item(record))
+
+        if not submitted and not skipped and errors:
+            raise ValueError("；".join(f"{Path(e['path']).name}: {e['error']}" for e in errors))
+
+        return {
+            "submitted": submitted,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    def scan_folder(
+        self,
+        folder: str | None = None,
+        *,
+        auto_enqueue: bool = False,
+        enable_compliance: bool | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        config = self.store.load_config()
+        target_str = str(folder or config.get("watch_dir") or "").strip()
+        if not target_str:
+            raise ValueError("请先选择或配置要扫描的目录")
+        target = Path(target_str).expanduser()
+        if not target.is_dir():
+            raise FileNotFoundError(f"目录不存在：{target_str}")
+
+        files: list[dict[str, Any]] = []
+        to_enqueue: list[str] = []
+
+        for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+            if not is_supported_video(entry):
+                continue
+            try:
+                size, mtime_ns, fingerprint = compute_file_fingerprint(entry)
+            except OSError:
+                continue
+            existing = self.store.find_by_fingerprint(entry, fingerprint, include_failed=False)
+            reviewed = existing is not None
+            resolved = str(entry.resolve())
+            files.append({
+                "path": resolved,
+                "name": entry.name,
+                "size": size,
+                "fingerprint": fingerprint,
+                "reviewed": reviewed,
+                "existing_id": existing["id"] if existing else None,
+                "existing_verdict": (existing.get("result") or {}).get("verdict") if existing else None,
+            })
+            if auto_enqueue and (force or not reviewed):
+                to_enqueue.append(resolved)
+
+        enqueued: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        if auto_enqueue and to_enqueue:
+            res = self.submit(
+                to_enqueue,
+                source="folder",
+                enable_compliance=enable_compliance,
+                force=force,
+            )
+            enqueued = res["submitted"]
+            skipped = res["skipped"]
+
+        return {
+            "folder": str(target.resolve()),
+            "total": len(files),
+            "unreviewed": sum(1 for f in files if not f["reviewed"]),
+            "files": files,
+            "enqueued": enqueued,
+            "skipped": skipped,
+        }
+
+    def retry(self, item_id: str, *, enable_compliance: bool | None = None) -> dict[str, Any]:
+        item = self.store.get_item(item_id)
+        if item is None:
+            raise KeyError(f"终审记录不存在：{item_id}")
+        file_path = Path(item["file_path"])
+        if not file_path.is_file():
+            raise FileNotFoundError(f"视频文件不存在：{file_path}")
+
+        use_compliance = (
+            bool(item.get("enable_compliance", True))
+            if enable_compliance is None
+            else bool(enable_compliance)
+        )
+        updated = self.store.update_item(
+            item_id,
+            status="stabilizing",
+            enable_compliance=use_compliance,
+            error="",
+        )
+        self._enqueue_id(item_id)
+        return _summarize_item(updated or item)
+
+    def delete(self, item_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            self._deleted_ids.add(item_id)
+            if item_id in self._queued_ids:
+                self._queued_ids.remove(item_id)
+        deleted = self.store.delete_item(item_id)
+        if not deleted:
+            raise KeyError(f"终审记录不存在：{item_id}")
+        return {"deleted": True, "id": item_id}
+
+    def get_video_path(self, item_id: str) -> Path:
+        item = self.store.get_item(item_id)
+        if item is None:
+            raise KeyError(f"终审记录不存在：{item_id}")
+        path = Path(item["file_path"])
+        if not path.is_file():
+            raise FileNotFoundError(f"视频文件不存在：{path}")
+        return path
+
+    def open_folder(self, item_id: str) -> dict[str, Any]:
+        """仅针对已记录的成品视频，在系统资源管理器中定位文件。"""
+        item = self.store.get_item(item_id)
+        if item is None:
+            raise KeyError(f"终审记录不存在：{item_id}")
+        file_path = Path(item["file_path"])
+        folder = file_path.parent
+        if not file_path.exists() and not folder.is_dir():
+            raise FileNotFoundError(f"视频文件及其目录不存在：{file_path}")
+
+        if sys.platform == "win32":
+            if file_path.is_file():
+                subprocess.Popen(["explorer", "/select,", str(file_path)])
+            else:
+                os.startfile(str(folder))  # type: ignore[attr-defined]  # noqa: S606
+        elif sys.platform == "darwin":
+            if file_path.is_file():
+                subprocess.run(["open", "-R", str(file_path)], check=False, timeout=30)
+            else:
+                subprocess.run(["open", str(folder)], check=False, timeout=30)
+        else:
+            subprocess.run(["xdg-open", str(folder)], check=False, timeout=30)
+
+        return {"opened": True, "path": str(file_path), "folder": str(folder)}
