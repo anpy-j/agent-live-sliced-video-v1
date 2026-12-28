@@ -2,6 +2,7 @@
 """爆款精剪（pro_cut）二洗校验、三洗终审应用、半截残句修补与连续子句自然合并（<=1.0s）。"""
 from __future__ import annotations
 
+from collections.abc import Collection
 import copy
 import re
 from typing import Any
@@ -1402,7 +1403,7 @@ def _is_explicit_filler_or_weak_micro(text: str) -> bool:
 
 
 def _has_core_selling_signal(text: str) -> bool:
-    """判断短句是否携带实质卖点/工艺/版型/规格信号（而非空泛夸赞或口水过渡）。"""
+    """判断短句是否携带实质卖点/工艺/版型/体感/适配人群/规格信号（而非空泛夸赞或口水过渡）。"""
     simplified = to_simplified(str(text or "").strip())
     if not simplified:
         return False
@@ -1412,9 +1413,40 @@ def _has_core_selling_signal(text: str) -> bool:
             or _extract_canonical_concepts(simplified, set())):
         return True
     return bool(re.search(
-        r"(?:细节|工艺|做工|走线|版型|板型|廓形|面料|料子|羊毛|鹅绒|羽绒|真丝|桑蚕丝|羊绒|宋锦|提花|刺绣|双面|单面|肩线|腰线|下摆|垂坠|抗皱|考究|精纺)",
+        r"(?:细节|工艺|做工|走线|版型|板型|廓形|剪裁|裁剪|面料|料子|羊毛|鹅绒|羽绒|真丝|桑蚕丝|羊绒|宋锦|提花|刺绣|双面|单面|"
+        r"肩线|腰线|高腰|收腰|下摆|垂坠|垂顺|抗皱|考究|精纺|头层|进口|原生态|高支|重磅|手工|定制|专柜|高定|压褶|包边|内衬|里布|"
+        r"轻盈|轻薄|轻便|零负担|厚实|挺括|有型|亲肤|柔软|软糯|细腻|防风|透气|不扎|不臃肿|不显胖|不显壮|有筋骨|"
+        r"小个子|高个子|微胖|梨形|苹果形|大码|不挑身材|不挑身形|不挑年龄|不挑肤色|不压个|不压身|"
+        r"随便(?:去)?穿|都能穿|闭眼穿|百搭|单穿|叠穿|内搭|外穿|藏肉|遮肉|修饰|拉长)",
         simplified,
     ))
+
+
+def _count_effective_cjk(text: str) -> int:
+    """统计有效汉字个数（用于识别过短碎片与完整独立短句）。"""
+    simplified = to_simplified(str(text or "").strip())
+    return len(re.findall(r"[\u4e00-\u9fff]", simplified))
+
+
+def _is_complete_standalone_short_clause(text: str,
+                                         duration: float,
+                                         *,
+                                         min_seconds: float = 0.9,
+                                         min_cjk: int = 6) -> bool:
+    """判断孤立短句是否为语义完整、无半截截断且非弱口水/场控的独立短句。"""
+    raw = str(text or "").strip()
+    if not raw or duration < min_seconds - 1e-6:
+        return False
+    if _count_effective_cjk(raw) < min_cjk:
+        return False
+    if has_truncated_ending(raw) is not None:
+        return False
+    if (_is_explicit_filler_or_weak_micro(raw)
+            or _STUMBLE_SELF_CORRECT_RE.search(raw)
+            or _QA_CHATTER_RE.search(raw)
+            or _CARE_INSTRUCTION_RE.search(raw)):
+        return False
+    return True
 
 
 def _is_weak_micro_fragment(text: str) -> bool:
@@ -1436,13 +1468,16 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
                                      *,
                                      target_seconds: tuple[float, float] = PRO_CUT_DEFAULT_TARGET,
                                      max_micro_seconds: float = 1.55,
+                                     min_standalone_seconds: float = 0.9,
+                                     min_standalone_cjk: int = 6,
                                      bridge_max_gap: float = 1.2,
                                      max_merged_seconds: float = 9.0,
                                      max_gap: float = DEFAULT_CONTIGUOUS_MERGE_GAP,
                                      pool_ids: set[int] | None = None,
-                                     removed_ids: set[int] | None = None
+                                     removed_ids: set[int] | None = None,
+                                     protected_ids: set[int] | Collection[int] | None = None
                                      ) -> tuple[list[dict[str, Any]], list[int], list[dict[str, Any]]]:
-    """三洗后确定性孤立微碎段清理兜底：弱口水/过渡残句直接干净删除（不绑死时长下限）；仅当碎句本身携带核心卖点半句且 Wash 1 池内紧邻句同样为实质卖点时才桥接补全。"""
+    """三洗后确定性孤立微碎段清理兜底：弱口水/过渡残句与过短残缺碎片坚决清理；三洗主动补回句或完整独立短金句放行保留；仅当碎句携带卖点信号且 Wash 1 池内紧邻句同样为实质卖点时才桥接补全。"""
     _ = target_seconds
     if not sections or not all_clauses:
         return copy.deepcopy(sections), [int(cid) for s in sections for cid in s["ids"]], []
@@ -1465,6 +1500,7 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
     used_ids = set(ordered)
     allowed_pool = {int(x) for x in pool_ids} if pool_ids is not None else None
     blocked_removed = {int(x) for x in removed_ids} if removed_ids is not None else set()
+    protected_set = {int(x) for x in protected_ids} if protected_ids is not None else set()
 
     def _neighbor_ok(cand: dict[str, Any]) -> bool:
         cid = int(cand["id"])
@@ -1511,6 +1547,18 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
             dur = _duration(clause)
             rank = rank_by_id.get(cid)
             remaining_count = len(used_ids) - 1
+            is_protected = cid in protected_set
+            is_complete_standalone = _is_complete_standalone_short_clause(
+                clause_txt,
+                dur,
+                min_seconds=min_standalone_seconds,
+                min_cjk=min_standalone_cjk,
+            )
+
+            # 0) 三洗主动补回且语义完整的非口水短句（>=0.9s 且有效汉字 >=6）：尊重三洗选择，直接放行保留
+            if is_protected and is_complete_standalone:
+                new_ids.append(cid)
+                continue
 
             # 1) 明确属于弱过渡/口水/无卖点残句时，直接干净删除，绝不为了保时长强行桥接拉回邻句
             if _is_weak_micro_fragment(clause_txt):
@@ -1574,7 +1622,12 @@ def cleanup_isolated_micro_fragments(sections: list[dict[str, Any]],
             if bridged:
                 continue
 
-            # 3) 无法安全桥接时，解除 target_min 硬下限绑定：只要非唯一剩余句即可干净剔除孤立微碎段
+            # 3) 无法桥接但属于意思完整的独立短金句（非弱口水、>=0.9s、有效汉字 >=6、无半截截断）时放行保留
+            if is_complete_standalone:
+                new_ids.append(cid)
+                continue
+
+            # 4) 过短碎片（<0.9s 或有效汉字 <6）或半截残句且无法桥接时，解除 target_min 硬下限绑定直接干净剔除
             if remaining_count >= 1:
                 used_ids.discard(cid)
                 running_total -= dur

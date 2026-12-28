@@ -1915,6 +1915,113 @@ class Module3ContiguousMergeAndRenderTest(unittest.TestCase):
             self.assertEqual(after_entries[0]["hook_ids"], [5, 6])
             self.assertEqual(after_entries[0]["ordered_ids"], [5, 6, 7, 8])
 
+    def test_micro_fragment_allows_standalone_short_punchline_and_protected_wash3_additions_and_dedup_prompts(self):
+        # 1) cleanup_isolated_micro_fragments preserves complete standalone short punchlines & protected_ids,
+        #    while still dropping weak filler, ultra-short (<0.9s or <6 CJK), and truncated fragments.
+        clauses = [
+            {"id": 1, "start": 0.0, "end": 4.0, "text": "这件外套穿上身瞬间显瘦不压身高", "usable": True},
+            {"id": 2, "start": 20.0, "end": 25.0, "text": "高支精纺面料垂顺抗皱穿十年都不变形", "usable": True},
+            # Standalone complete short punchline (1.30s, 9 CJK, strong fit/audience signal, no close neighbor) -> KEEP!
+            {"id": 10, "start": 50.0, "end": 51.30, "text": "皮衣小个子随便去穿", "usable": True},
+            # Standalone complete short tactile/weight punchline (1.25s, 10 CJK, no close neighbor) -> KEEP!
+            {"id": 11, "start": 70.0, "end": 71.25, "text": "整件拿在手里特别轻盈", "usable": True},
+            # Wash 3 protected_ids complete short sentence (1.20s, 9 CJK, even without explicit selling keyword) -> KEEP!
+            {"id": 12, "start": 90.0, "end": 91.20, "text": "过年穿喜庆又显气质", "usable": True},
+            # Weak filler / empty praise (1.10s, 6 CJK, NOT protected) -> DROP!
+            {"id": 20, "start": 110.0, "end": 111.10, "text": "穿上去很舒服", "usable": True},
+            # Explicit live filler / tag question even if in protected_ids -> DROP!
+            {"id": 21, "start": 130.0, "end": 131.20, "text": "它是仿雕荣看到了吗", "usable": True},
+            # Ultra-short <0.9s fragment (0.80s) -> DROP!
+            {"id": 22, "start": 150.0, "end": 150.80, "text": "小个子随便去穿", "usable": True},
+            # Too few effective CJK chars (<6) -> DROP!
+            {"id": 23, "start": 170.0, "end": 171.20, "text": "手工工艺", "usable": True},
+            # Truncated dangling connector ending (1.30s) -> DROP!
+            {"id": 24, "start": 190.0, "end": 191.30, "text": "小个子随便去穿因为", "usable": True},
+        ]
+        secs = [
+            {"role": "hook", "topic": "开头", "ids": [1]},
+            {"role": "selling_point", "topic": "核心卖点", "ids": [2, 10, 11, 12, 20, 21, 22, 23, 24]},
+        ]
+        fixed_secs, fixed_ids, acts = pro_cut_selection.cleanup_isolated_micro_fragments(
+            secs,
+            clauses,
+            target_seconds=(55.0, 120.0),
+            pool_ids={c["id"] for c in clauses},
+            protected_ids={12, 21},
+        )
+        self.assertEqual(fixed_ids, [1, 2, 10, 11, 12])
+        self.assertEqual([a["id"] for a in acts], [20, 21, 22, 23, 24])
+        self.assertTrue(all(a["action"] == "dropped_micro_fragment" for a in acts))
+
+        # 2) End-to-end run_s4_order wires wash3 added_ids into protected_ids so Wash 3's added short sentence survives!
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ws = root / "edits" / "job_protected"
+            shared = root / "shared"
+            ws.mkdir(parents=True)
+            s4_clauses = [
+                {"id": 1, "start": 0.0, "end": 4.0, "text": "这件外套穿上身瞬间显瘦不压身高", "usable": True},
+                {"id": 2, "start": 20.0, "end": 25.0, "text": "高支精纺面料垂顺抗皱穿十年都不变形", "usable": True},
+                {"id": 3, "start": 45.0, "end": 50.0, "text": "经典廓形藏胯遮小腹单穿叠穿都很体面", "usable": True},
+                # 1.25s Wash 3 added short sentence (complete, non-filler, isolated) -> protected by wash3 added_ids!
+                {"id": 4, "start": 80.0, "end": 81.25, "text": "过年穿喜庆又显气质", "usable": True},
+                # 1.30s standalone short punchline from Wash 2 -> preserved too!
+                {"id": 5, "start": 100.0, "end": 101.30, "text": "皮衣小个子随便去穿", "usable": True},
+            ]
+            wash1_meta = {"main_product": "精纺外套", "core_selling_points": ["高支精纺", "显瘦廓形"]}
+
+            def fake_ai(model, prompt, schema, timeout):
+                if schema is pro_cut_prompts.WASH2_SCHEMA:
+                    return {
+                        "main_product": "精纺外套",
+                        "hook_reason": "显瘦痛点",
+                        "sections": [
+                            {"role": "hook", "topic": "开头", "ids": [1]},
+                            {"role": "selling_point", "topic": "面料版型", "ids": [2, 3, 5]},
+                        ],
+                        "ordered_ids": [1, 2, 3, 5],
+                    }
+                return {
+                    "approved": False,
+                    "verdict_summary": "补回独立场景短句完善收口",
+                    "issues": [{"type": "fragmented_or_disordered", "affected_ids": [4], "reason": "补入独立场景句"}],
+                    "revised_sections": [
+                        {"role": "hook", "topic": "开头", "ids": [1]},
+                        {"role": "selling_point", "topic": "面料版型", "ids": [2, 3, 5]},
+                        {"role": "cta", "topic": "场景收口", "ids": [4]},
+                    ],
+                    "revised_ordered_ids": [1, 2, 3, 5, 4],
+                }
+
+            with patch.dict(os.environ, {"LIVECUT_FILLER_RULES": str(root / "empty_filler.json")}):
+                res = pro_cut_order.run_s4_order(
+                    [dict(c) for c in s4_clauses], str(ws), shared, str(root / "dummy.mp4"), "dummy.mp4", 120.0,
+                    call_fn=fake_ai, model="test-model", target_seconds=(55.0, 120.0),
+                    plugins={"filler": False, "breath": False}, wash1_meta=wash1_meta, job_id="job_protected",
+                )
+            self.assertEqual(res["wash3"]["added_ids"], [4])
+            self.assertIn(4, res["ordered_ids"])
+            self.assertIn(5, res["ordered_ids"])
+            self.assertEqual(res["micro_fragment_repairs"], [])
+
+        # 3) Wash 2 & Wash 3 prompts both state the dedup principle protecting new selling-point dimensions
+        by_id = {c["id"]: c for c in clauses[:5]}
+        w2_prompt = pro_cut_prompts.build_wash2_prompt(clauses[:5], target_seconds=(55.0, 120.0), main_product="精纺外套")
+        w2_stub = {
+            "main_product": "精纺外套",
+            "sections": [{"role": "hook", "topic": "开头", "ids": [1]}, {"role": "selling_point", "topic": "卖点", "ids": [2]}],
+            "ordered_ids": [1, 2],
+            "total_seconds": 9.0,
+            "hook_seconds": 4.0,
+        }
+        w3_prompt = pro_cut_prompts.build_wash3_prompt(w2_stub, by_id, clauses[2:5], target_seconds=(55.0, 120.0))
+        for prompt_text in (w2_prompt, w3_prompt):
+            self.assertIn("去重不误杀新卖点维度", prompt_text)
+            self.assertIn("没有新信息增量", prompt_text)
+            self.assertIn("原料级别、穿着体感/轻重、适配人群、新工艺细节", prompt_text)
+            self.assertIn("<60s", prompt_text)
+            self.assertIn("绝不误杀唯一卖点", prompt_text)
+
 
 if __name__ == "__main__":
     unittest.main()
