@@ -180,16 +180,90 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _slices_lossless_contiguous(prev: dict[str, Any], curr: dict[str, Any]) -> bool:
+    """判断相邻两段切片是否仅为无损切刀（同源、同速、时间线 <=5ms、源时间 <=60ms）。"""
+    if _norm_source_path(str(prev.get("source_path") or "")) != _norm_source_path(str(curr.get("source_path") or "")):
+        return False
+    if abs(float(prev.get("speed") or 1.0) - float(curr.get("speed") or 1.0)) > SPEED_TOL:
+        return False
+    t_cont = abs(float(curr.get("timeline_start") or 0.0) - float(prev.get("timeline_end") or 0.0)) <= TIMELINE_CONTIGUOUS_TOL
+    s_cont = abs(float(curr.get("source_start") or 0.0) - float(prev.get("source_end") or 0.0)) <= SOURCE_CONTIGUOUS_TOL
+    return t_cont and s_cont
+
+
+def merge_lossless_slices(slices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """将无损连续切刀产生的相邻切片归一化为逻辑连续源区间，防止跨切刀子句被截断。"""
+    if not slices:
+        return []
+    ordered = sorted(
+        (dict(s) for s in slices),
+        key=lambda s: (float(s.get("timeline_start") or 0.0), float(s.get("timeline_end") or 0.0)),
+    )
+    merged: list[dict[str, Any]] = [ordered[0]]
+    for sl in ordered[1:]:
+        prev = merged[-1]
+        if _slices_lossless_contiguous(prev, sl):
+            prev_dur = max(0.0, float(prev.get("timeline_end") or 0.0) - float(prev.get("timeline_start") or 0.0))
+            curr_dur = max(0.0, float(sl.get("timeline_end") or 0.0) - float(sl.get("timeline_start") or 0.0))
+            prev["timeline_end"] = round(max(float(prev.get("timeline_end") or 0.0), float(sl.get("timeline_end") or 0.0)), 3)
+            prev["source_end"] = round(max(float(prev.get("source_end") or 0.0), float(sl.get("source_end") or 0.0)), 3)
+            # 若后半段明显更长，更新主 segment_id 便于追溯，但不丢起点坐标
+            if curr_dur > prev_dur and sl.get("segment_id"):
+                prev["segment_id"] = sl["segment_id"]
+        else:
+            merged.append(sl)
+    return merged
+
+
+def normalize_contiguous_timeline(timeline: VirtualTimeline) -> VirtualTimeline:
+    """将时间线上物理连续的无损切刀合并为逻辑连续片段，用于跨切刀投影校验。"""
+    spans = canonical_audio_spans(timeline)
+    segments = [
+        TimelineSegment(
+            segment_id=f"logical_{idx + 1}",
+            timeline_start=sp["timeline_start"],
+            timeline_end=sp["timeline_end"],
+            source_path=sp["source_path"],
+            source_start=sp["source_start"],
+            source_end=sp["source_end"],
+            speed=sp["speed"],
+        )
+        for idx, sp in enumerate(spans)
+    ]
+    return VirtualTimeline(
+        timeline_id=timeline.timeline_id,
+        title=timeline.title,
+        segments=segments,
+    )
+
+
 def _reproject_clauses(
     raw_clauses: list[dict[str, Any]],
     timeline: VirtualTimeline,
 ) -> list[LiteClause]:
-    """将缓存子句重新投影到当前 timeline，刷新 segment_id 与源坐标。"""
+    """将缓存子句重新投影到当前 timeline，先把无损切刀归一化为逻辑连续区间再映射。"""
     projected: list[LiteClause] = []
     for idx, item in enumerate(raw_clauses):
         cloned = copy.deepcopy(item)
         cloned["id"] = idx
         mapped = timeline.map_clause(cloned)
+        raw_slices = mapped.get("timeline_slices") or []
+        if len(raw_slices) > 1:
+            merged_slices = merge_lossless_slices(raw_slices)
+            primary = max(
+                merged_slices,
+                key=lambda s: max(0.0, float(s.get("timeline_end") or 0.0) - float(s.get("timeline_start") or 0.0)),
+            )
+            mapped["timeline_id"] = primary.get("timeline_id", mapped.get("timeline_id", timeline.timeline_id))
+            mapped["timeline_start"] = primary["timeline_start"]
+            mapped["timeline_end"] = primary["timeline_end"]
+            mapped["segment_id"] = primary.get("segment_id", mapped.get("segment_id", ""))
+            mapped["segment_offset"] = primary.get("segment_offset", mapped.get("segment_offset", 0.0))
+            mapped["source_path"] = primary["source_path"]
+            mapped["source_start"] = primary["source_start"]
+            mapped["source_end"] = primary["source_end"]
+            mapped["speed"] = primary["speed"]
+            mapped["timeline_slices"] = merged_slices
         projected.append(LiteClause.from_dict(mapped))
     return projected
 

@@ -191,6 +191,7 @@ class QualityGateReport:
     blockers: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     checks: dict[str, Any] = field(default_factory=dict)
+    blocker_clause_ids: list[int] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -203,6 +204,7 @@ class QualityGateReport:
             "score": int(self.score),
             "blockers": list(self.blockers),
             "warnings": list(self.warnings),
+            "blocker_clause_ids": list(self.blocker_clause_ids),
             "checks": dict(self.checks),
         }
 

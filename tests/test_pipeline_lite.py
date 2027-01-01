@@ -23,13 +23,15 @@ from agent_video.pipeline_lite import (
 )
 from agent_video.pipeline_lite.acoustic import build_aligned_spans
 from agent_video.pipeline_lite.audio_cache import (
+    _reproject_clauses,
     canonical_audio_spans,
     compute_audio_key,
     load_or_transcribe,
+    merge_lossless_slices,
 )
 from agent_video.pipeline_lite.draft_writer import write_jianying_draft
-from agent_video.pipeline_lite.publish_gate import evaluate_publish_gate, run_deterministic_gate
-from agent_video.pipeline_lite.render import render_direct_publish
+from agent_video.pipeline_lite.publish_gate import evaluate_publish_gate, run_deterministic_gate, to_simplified
+from agent_video.pipeline_lite.render import export_srt_and_txt, render_direct_publish, write_ass_subtitles
 from agent_video.pipeline_lite.semantic import (
     proofread_subtitles,
     run_semantic_clean,
@@ -41,6 +43,8 @@ from agent_video.pipeline_lite.vision_broll import (
     build_ab_collage,
     build_workbuddy_vision_command,
     build_workbuddy_vision_env,
+    remap_overlays_for_healed_spans,
+    select_stratified_broll_intervals,
     validate_and_build_overlays,
 )
 from agent_video.timeline import TimelineSegment, VirtualTimeline
@@ -423,3 +427,288 @@ def test_render_and_run_lite_pipeline_modes(tmp_path: Path):
     assert res_yellow.status == "yellow_blocked" and res_yellow.output_mp4 is None
     assert res_yellow.draft_info and Path(res_yellow.draft_info["draft_dir"]).is_dir()
     assert res_yellow.qc_report_path and Path(res_yellow.qc_report_path).is_file()
+
+
+# 8. 无损切刀跨界子句不截断 + 异常语速硬拦截
+def test_lossless_cut_boundary_no_truncation_and_abnormal_speech_gate(tmp_path: Path):
+    src = str(tmp_path / "live.mp4")
+    # 复现《塞纳回忆》seg4/seg5 无损切刀（source 仅差 13ms）
+    vt = VirtualTimeline(
+        timeline_id="saina_cut",
+        title="塞纳回忆",
+        segments=[
+            TimelineSegment("片段4", 293.633, 296.367, src, 14054.533, 14057.813, 1.2),
+            TimelineSegment("片段5", 296.367, 375.433, src, 14057.800, 14152.680, 1.2),
+        ],
+    )
+    raw_clauses = [
+        {"id": 0, "start": 294.0, "end": 295.7, "text": "你看这个手的感觉"},
+        {"id": 1, "start": 296.18, "end": 299.45, "text": "整个这一件蕾丝衫上身能把你整个人穿得巨显瘦"},
+        {"id": 2, "start": 299.80, "end": 303.70, "text": "它的整个插肩设计就会显你整个人的背很薄"},
+    ]
+    projected = _reproject_clauses(raw_clauses, vt)
+    c1 = projected[1]
+    assert (c1.source_end - c1.source_start) > 3.5, f"跨无损切刀子句不应被截断: {c1.source_start}-{c1.source_end}"
+    assert len(c1.timeline_slices) == 1
+
+    spans = build_aligned_spans(projected, projected, align_audio=False)
+    assert len(spans) == 1  # 3 条物理连续子句合并为同一逻辑 span
+    mapped_c1 = spans[0].clauses[1]
+    assert mapped_c1.target_start is not None and mapped_c1.target_end is not None
+    assert (mapped_c1.target_end - mapped_c1.target_start) > 2.8
+
+    # 确定性层异常语速硬拦截：有效汉字 >= 8 且时长 < 0.45s 直接判 blocker
+    truncated = LiteClause(
+        id=127,
+        start=296.18,
+        end=296.368,
+        text="整个这一件蕾丝衫上身能把你整个人穿得巨显瘦",
+        target_start=52.858,
+        target_end=53.046,
+    )
+    det = run_deterministic_gate([truncated])
+    assert not det["passed"]
+    assert 127 in det["blocker_clause_ids"]
+    assert any("异常语速" in b for b in det["blockers"])
+
+
+# 9. 全链路字幕统一简体化
+def test_full_chain_simplified_chinese_normalization(tmp_path: Path):
+    assert to_simplified("一個女人你把自己穿得漂亮，顯白又顯貴") == "一个女人你把自己穿得漂亮，显白又显贵"
+    assert to_simplified("我現在兩邊這樣拿著，著名設計師都喜歡") == "我现在两边这样拿着，著名设计师都喜欢"
+    assert to_simplified("我就把這件戴著去拍照，淡米色調的長裙") == "我就把这件戴着去拍照，淡米色调的长裙"
+
+    c1 = LiteClause(
+        id=10,
+        start=0.0,
+        end=2.0,
+        text="一個女人把自己穿得顯貴來的重要",
+        target_start=0.0,
+        target_end=2.0,
+    )
+    c2 = LiteClause(
+        id=11,
+        start=2.0,
+        end=4.0,
+        text="我現在兩邊這樣拿著",
+        target_start=2.0,
+        target_end=4.0,
+    )
+    applied = proofread_subtitles(
+        [c1, c2],
+        product_name="羊毛短袖",
+        llm_fn=lambda p, s: {"corrections": [{"id": 10, "corrected": "一個女人把自己穿得顯貴來得重要"}]},
+    )
+    assert applied == {10: "一个女人把自己穿得显贵来得重要"}
+    assert c1.display_text == "一个女人把自己穿得显贵来得重要"
+    assert c2.display_text == "我现在两边这样拿着"
+
+    mp4 = tmp_path / "src.mp4"
+    mp4.write_bytes(b"0" * 1024)
+    spans = [VideoSpan("A1", str(mp4), 0.0, 4.0, speed=1.0, target_start=0.0, target_end=4.0, clauses=[c1, c2])]
+    srt_p, txt_p = export_srt_and_txt(spans, tmp_path, "simp_out")
+    ass_p = write_ass_subtitles(spans, tmp_path / "simp_out.ass", width=1080, height=1920)
+    for out_file in (srt_p, txt_p, ass_p):
+        content = out_file.read_text(encoding="utf-8-sig")
+        for trad in ("個", "顯", "貴", "現", "兩", "邊", "樣", "著"):
+            assert trad not in content
+
+    draft_info = write_jianying_draft(
+        spans,
+        draft_name="简体检查草稿",
+        draft_root=tmp_path / "drafts",
+        video_meta_map={str(mp4): {"width": 1080, "height": 1920, "fps": 21.999, "duration_us": 10_000_000}},
+    )
+    dc = json.loads((Path(draft_info["draft_dir"]) / "draft_content.json").read_text(encoding="utf-8"))
+    # 验证第 6 项：VFR fps < 25 自动规范为 30.0
+    assert dc["fps"] == 30.0
+    texts_dump = json.dumps(dc["materials"]["texts"], ensure_ascii=False)
+    for trad in ("個", "顯", "貴", "現", "兩", "邊", "樣", "著"):
+        assert trad not in texts_dump
+
+
+# 10. 全时间线均匀分层采样 B-Roll + >15s 单调静态纯口播空镜 + 双铁律硬拒
+def test_stratified_broll_sampling_and_long_static_showcase_slot():
+    # 构造覆盖 0s..3200s（53 分钟）的 160 条未选片段
+    all_clauses = [
+        LiteClause(
+            id=i,
+            start=i * 20.0,
+            end=i * 20.0 + 5.0,
+            text=f"未选展示片段{i}",
+            source_path="live.mp4",
+            source_start=i * 20.0,
+            source_end=i * 20.0 + 5.0,
+        )
+        for i in range(160)
+    ]
+    selected_spans = [
+        VideoSpan("A1", "live.mp4", 1000.0, 1020.0, timeline_start=1000.0, timeline_end=1020.0, target_start=0.0, target_end=20.0, clauses=[]),
+    ]
+    buckets = select_stratified_broll_intervals(all_clauses, selected_spans, num_buckets=16)
+    assert len(buckets) == 16
+    assert all(len(b) > 0 for b in buckets)
+    # 覆盖全时间线：第 1 个桶在前 250s，最后 1 个桶在 2900s 之后（绝不全挤在开头前 77 秒）
+    assert buckets[0][0][3] < 250.0
+    assert buckets[-1][0][3] > 2900.0
+
+    # 验证单调静态纯口播 >15s 且讲版型/面料/上身效果时允许安排安全空镜，同时保持 clear/串品硬拒
+    long_clause = LiteClause(id=99, start=0.0, end=20.0, text="这件蕾丝面料密度极高，上身版型巨显瘦", target_start=0.0, target_end=20.0)
+    a_spans = [
+        VideoSpan("A1", "live.mp4", 100.0, 120.0, target_start=0.0, target_end=20.0, clauses=[long_clause]),
+    ]
+    b_cands = [
+        {"id": "B1", "source_path": "live.mp4", "source_start": 500.0, "source_end": 505.5},
+        {"id": "B2", "source_path": "live.mp4", "source_start": 800.0, "source_end": 805.0},
+    ]
+    vr = {
+        "a_slots": [{"id": "A1", "quality": "good", "reason": "正常正脸口播"}],
+        "b_candidates": [
+            {"id": "B1", "same_product_same_color": True, "mouth_visibility": "none", "visual_tag": "面料特写"},
+            {"id": "B2", "same_product_same_color": True, "mouth_visibility": "clear", "visual_tag": "正脸说话"},
+        ],
+        "assignments": [
+            {"a_id": "A1", "b_id": "B1", "reason": "超15s静态口播插入面料特写"},
+        ],
+    }
+    overlays, warns = validate_and_build_overlays(vr, a_spans, b_cands)
+    assert len(overlays) == 1
+    assert overlays[0].a_slot_id == "A1" and overlays[0].b_candidate_id == "B1"
+    assert overlays[0].target_start > 0.0 and overlays[0].target_end <= 20.0
+    assert any("嘴部清晰可见" in w for w in warns)
+
+
+# 11. 上游合规预筛 + 去杂大分批 + 行业合法词不误杀
+def test_upstream_compliance_prefilter_and_clean_batching():
+    clauses = [
+        LiteClause(id=0, start=0.0, end=2.0, text="这件小香风羊毛外套质感非常高奢"),
+        LiteClause(id=1, start=2.0, end=4.0, text="出口级别面料搭配奥地利钻非常高亮"),
+        LiteClause(id=2, start=4.0, end=6.0, text="你们可以看一下这是原版的克重"),
+        LiteClause(id=3, start=6.0, end=8.0, text="你能分清哪个是原哪个是大货吗宝宝"),
+        LiteClause(id=4, start=8.0, end=10.0, text="全部都是品牌定制蕾丝"),
+        LiteClause(id=5, start=10.0, end=12.0, text="你这个你要慎拍"),
+        LiteClause(id=6, start=12.0, end=14.0, text="我身高1米6臀围92穿起来巨显瘦"),
+    ]
+    # 行业通用合法词 + 身材描述必须全部通过确定性层
+    det_ok = run_deterministic_gate([clauses[0], clauses[1], clauses[6]])
+    assert det_ok["passed"], f"合法行业词被误杀: {det_ok['blockers']}"
+
+    # 违规句必须在进入 story LLM 前被上游预筛剔除
+    seen_prompts: list[str] = []
+
+    def mock_story(prompt: str, schema: dict):
+        seen_prompts.append(prompt)
+        return {
+            "main_product": "小香风羊毛外套",
+            "sections": [{"role": "hook", "ids": [0, 1, 6]}],
+            "ordered_ids": [0, 1, 2, 3, 4, 5, 6],  # 即使模型强行返回违规 id 也要被拦截
+        }
+
+    sres = run_semantic_story(clauses, llm_fn=mock_story)
+    assert [c.id for c in sres["selected_clauses"]] == [0, 1, 6]
+    clause_section = seen_prompts[0].split("子句清单：", 1)[1]
+    assert "原版的克重" not in clause_section
+    assert "品牌定制蕾丝" not in clause_section
+    assert "慎拍" not in clause_section
+
+    # 去杂大分批：520 条子句按 batch_size=240 分 3 批，保持严格顺序
+    many = [
+        LiteClause(id=i, start=i * 2.0, end=i * 2.0 + 1.8, text=f"核心版型卖点句{i}")
+        for i in range(520)
+    ]
+    batch_calls = 0
+
+    def mock_batch_clean(prompt: str, schema: dict):
+        nonlocal batch_calls
+        batch_calls += 1
+        ids = [int(tok[1:-1]) for tok in prompt.split() if tok.startswith("[") and tok.endswith("]") and tok[1:-1].isdigit()]
+        return {
+            "main_product": "羊绒开衫",
+            "decisions": [{"id": cid, "keep": cid % 2 == 0, "reason": "ok"} for cid in ids],
+        }
+
+    cres = run_semantic_clean(many, batch_size=240, llm_fn=mock_batch_clean)
+    assert batch_calls == 3 and cres["batch_count"] == 3
+    kept_ids = [c.id for c in cres["kept_clauses"]]
+    assert kept_ids == [i for i in range(0, 520, 2)]
+
+
+# 12. 1 轮自动自愈精修闭环：首轮黄灯 -> 剔除 blocker_clause_ids -> 复检转绿灯并出 MP4
+def test_direct_publish_self_healing_loop_recovers_to_green(tmp_path: Path):
+    mp4 = _make_test_mp4(tmp_path / "heal.mp4", duration_s=4.0)
+
+    def mock_asr(wav_path: str, workdir: str):
+        sentences = [
+            {"start": 0.0, "end": 1.2, "text": "这件羊毛短袖显贵又显瘦。"},
+            {"start": 1.2, "end": 2.2, "text": "是不是要用两米九要用两米九要用两米九。"},
+            {"start": 2.2, "end": 3.6, "text": "日常搭牛仔裤非常高级耐看。"},
+        ]
+        words = [
+            {"s": 0.0, "e": 1.2, "w": "这件羊毛短袖显贵又显瘦。"},
+            {"s": 1.2, "e": 2.2, "w": "是不是要用两米九要用两米九要用两米九。"},
+            {"s": 2.2, "e": 3.6, "w": "日常搭牛仔裤非常高级耐看。"},
+        ]
+        return sentences, words
+
+    gate_calls = 0
+
+    def heal_llm(prompt: str, schema: dict):
+        nonlocal gate_calls
+        props = schema.get("properties", {})
+        if "ordered_ids" in props:
+            return {
+                "main_product": "羊毛短袖",
+                "sections": [
+                    {"role": "hook", "ids": [0]},
+                    {"role": "selling_point", "ids": [1]},
+                    {"role": "closing", "ids": [2]},
+                ],
+                "ordered_ids": [0, 1, 2],
+            }
+        if "corrections" in props:
+            return {"corrections": []}
+        gate_calls += 1
+        if gate_calls == 1:
+            return {
+                "score": 74,
+                "hook_ok": True,
+                "single_product_ok": True,
+                "fluency_ok": False,
+                "compliance_ok": True,
+                "blockers": ["[句1] 连续三遍车轱辘复读"],
+                "blocker_clause_ids": [1],
+                "warnings": [],
+            }
+        assert "[1]" not in prompt
+        return {
+            "score": 93,
+            "hook_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "warnings": [],
+        }
+
+    res = run_lite_pipeline(
+        mp4,
+        tmp_path / "ws_heal",
+        mode=VERSION_DIRECT_PUBLISH,
+        draft_root=tmp_path / "drafts",
+        shared_dir=tmp_path / "shared",
+        asr_fn=mock_asr,
+        llm_fn=heal_llm,
+        skip_vision=True,
+        align_audio=False,
+        min_heal_duration=1.5,
+    )
+    assert gate_calls == 2
+    assert res.status == "succeeded"
+    assert res.quality_gate and res.quality_gate.status == "green" and res.quality_gate.score == 93
+    assert res.metadata["self_heal"]["triggered"] is True
+    assert res.metadata["self_heal"]["removed_clause_ids"] == [1]
+    assert res.metadata["self_heal"]["healed_to_green"] is True
+    assert res.output_mp4 and Path(res.output_mp4).is_file()
+    final_ids = [c.id for sp in res.spans for c in sp.clauses]
+    assert final_ids == [0, 2]

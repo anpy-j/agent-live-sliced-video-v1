@@ -16,12 +16,28 @@ from .models import (
     VERSION_DIRECT_PUBLISH,
     VERSION_DRAFT_CLEAN,
 )
-from .publish_gate import evaluate_publish_gate
+from .publish_gate import evaluate_publish_gate, run_deterministic_gate
 from .render import export_srt_and_txt, render_direct_publish
 from .semantic import LlmJsonFn, proofread_subtitles, run_semantic_clean, run_semantic_story
-from .vision_broll import VisionFn, plan_broll_overlays
+from .vision_broll import VisionFn, plan_broll_overlays, remap_overlays_for_healed_spans
 
 StageCallback = Callable[[str, str, str], None]
+MIN_SELF_HEAL_DURATION = 30.0
+
+
+def _expand_drop_ids_with_groups(drop_ids: set[int], clauses: list[Any]) -> set[int]:
+    """删除违规/复读子句时联动删除同 split_from 句组，防止产生残缺半句。"""
+    if not drop_ids:
+        return set()
+    expanded = set(drop_ids)
+    groups: dict[int, list[int]] = {}
+    for c in clauses:
+        if c.split_from is not None:
+            groups.setdefault(c.split_from, []).append(c.id)
+    for members in groups.values():
+        if any(cid in expanded for cid in members):
+            expanded.update(members)
+    return expanded
 
 
 def _emit(on_stage: StageCallback | None, stage: str, status: str, detail: str = "") -> None:
@@ -51,6 +67,7 @@ def run_lite_pipeline(
     model: str | None = None,
     skip_vision: bool = False,
     skip_ai_gate: bool = False,
+    min_heal_duration: float = MIN_SELF_HEAL_DURATION,
 ) -> LiteRunResult:
     """运行 pipeline_lite 流水线。
 
@@ -148,6 +165,14 @@ def run_lite_pipeline(
         model=model,
         cwd=ws,
     )
+    # 校对后复核确定性硬合规（防止错字纠回原字后暴露原版/大货等硬禁词）
+    post_det = run_deterministic_gate(selected)
+    if not post_det["passed"]:
+        post_drop = _expand_drop_ids_with_groups(set(post_det.get("blocker_clause_ids") or []), selected)
+        if post_drop:
+            selected = [c for c in selected if c.id not in post_drop]
+            for idx, c in enumerate(selected):
+                c.order = idx
     spans = build_aligned_spans(selected, all_clauses, align_audio=align_audio)
     _emit(on_stage, "story", "done", f"精选 {len(selected)} 条，纠错 {len(corrections)} 处，合并 {len(spans)} 段")
 
@@ -176,6 +201,72 @@ def run_lite_pipeline(
         cwd=ws,
         skip_ai_review=skip_ai_gate,
     )
+
+    self_heal_meta: dict[str, Any] = {"triggered": False}
+    # 1 轮自动自愈精修闭环：首轮黄灯且定位到具体 blocker_clause_ids，剔除后剩余 >= 30s 则自动重对齐、同步 B-Roll 并重检 1 次
+    if gate.status == "yellow" and gate.blocker_clause_ids:
+        selected_ids_set = {c.id for c in selected}
+        candidate_drop = _expand_drop_ids_with_groups(
+            {cid for cid in gate.blocker_clause_ids if cid in selected_ids_set},
+            selected,
+        )
+        if candidate_drop:
+            healed_selected = [c for c in selected if c.id not in candidate_drop]
+            for idx, c in enumerate(healed_selected):
+                c.order = idx
+            healed_spans = build_aligned_spans(healed_selected, all_clauses, align_audio=align_audio)
+            healed_dur = max((sp.target_end for sp in healed_spans), default=0.0)
+            if healed_spans and healed_dur >= float(min_heal_duration):
+                removed_ids = sorted(candidate_drop & selected_ids_set)
+                _emit(
+                    on_stage,
+                    "gate",
+                    "running",
+                    f"触发 1 轮自动自愈精修：剔除 {len(removed_ids)} 条违规/复读句（剩余 {healed_dur:.1f}s），重新对齐并复检",
+                )
+                old_spans = spans
+                selected = healed_selected
+                spans = healed_spans
+                if not skip_vision:
+                    overlays = remap_overlays_for_healed_spans(old_spans, spans, overlays, vision_meta)
+                gate_r1_dict = gate.to_dict()
+                aligned_clauses = [c for sp in spans for c in sp.clauses]
+                gate = evaluate_publish_gate(
+                    aligned_clauses,
+                    main_product=main_product,
+                    llm_fn=llm_fn,
+                    provider=provider,
+                    model=model,
+                    cwd=ws,
+                    skip_ai_review=skip_ai_gate,
+                )
+                self_heal_meta = {
+                    "triggered": True,
+                    "removed_clause_ids": removed_ids,
+                    "healed_duration_seconds": round(healed_dur, 3),
+                    "round1_status": gate_r1_dict["status"],
+                    "round1_score": gate_r1_dict["score"],
+                    "round1_blockers": gate_r1_dict["blockers"],
+                    "round2_status": gate.status,
+                    "round2_score": gate.score,
+                    "healed_to_green": gate.status == "green",
+                }
+                gate.checks["self_heal"] = self_heal_meta
+                if gate.status == "green":
+                    warnings.append(
+                        f"已触发 1 轮自动自愈精修（剔除子句 {removed_ids}），复检转绿灯（{gate.score} 分）"
+                    )
+                else:
+                    warnings.append(
+                        f"已触发 1 轮自动自愈精修（剔除子句 {removed_ids}），复检仍为黄灯（{gate.score} 分）"
+                    )
+            else:
+                self_heal_meta = {
+                    "triggered": False,
+                    "skipped_reason": f"剔除后剩余时长 {healed_dur:.1f}s < {float(min_heal_duration):.1f}s 最低阈值",
+                    "candidate_drop_ids": sorted(candidate_drop & selected_ids_set),
+                }
+
     qc_path = ws / "qc_gate.json"
     qc_path.write_text(json.dumps(gate.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     _emit(on_stage, "gate", "done", f"质检结果：{gate.status}（{gate.score} 分，阻塞 {len(gate.blockers)} 项）")
@@ -230,6 +321,7 @@ def run_lite_pipeline(
             "cache": cache_meta,
             "corrections": corrections,
             "vision": vision_meta,
+            "self_heal": self_heal_meta,
             "render": render_meta,
         },
     )

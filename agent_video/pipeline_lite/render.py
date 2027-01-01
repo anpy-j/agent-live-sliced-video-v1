@@ -14,6 +14,7 @@ from agent_video.engine.scripts.render_multi import dedup_visual_filter, output_
 from agent_video.postprocess.service import PostprocessService
 
 from .models import BRollOverlay, LiteClause, VideoSpan
+from .publish_gate import to_simplified
 
 
 def _srt_time(seconds: float) -> str:
@@ -55,7 +56,9 @@ def export_srt_and_txt(
     for idx, c in enumerate(clauses, start=1):
         t0 = c.target_start if c.target_start is not None else 0.0
         t1 = c.target_end if c.target_end is not None else (t0 + max(0.1, c.duration))
-        text = c.display_text
+        text = to_simplified(c.display_text).strip()
+        if not text:
+            continue
         srt_blocks.append(f"{idx}\n{_srt_time(t0)} --> {_srt_time(t1)}\n{text}")
         txt_lines.append(text)
 
@@ -96,7 +99,7 @@ def write_ass_subtitles(
     ]
     for sp in spans:
         for c in sp.clauses:
-            txt = c.display_text
+            txt = to_simplified(c.display_text).strip()
             if not txt or c.target_start is None or c.target_end is None:
                 continue
             if c.target_end <= c.target_start + 0.03:
@@ -160,7 +163,8 @@ def render_direct_publish(
 
     first_src = spans[0].source_path
     width, height = output_size(first_src, None, None)
-    fps = source_fps(first_src)
+    raw_fps = source_fps(first_src)
+    fps = 30.0 if raw_fps < 25.0 else raw_fps
     total_duration = max(sp.target_end for sp in spans)
 
     srt_path, txt_path = export_srt_and_txt(spans, out_path.parent, out_path.stem)

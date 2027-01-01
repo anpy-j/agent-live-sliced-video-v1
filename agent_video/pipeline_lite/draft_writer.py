@@ -18,11 +18,24 @@ from typing import Any
 from agent_video.jianying import default_draft_root
 
 from .models import BRollOverlay, LiteClause, VideoSpan
+from .publish_gate import to_simplified
 
 DEFAULT_WIDTH = 1080
 DEFAULT_HEIGHT = 1920
 DEFAULT_FPS = 30.0
+MIN_DRAFT_FPS = 25.0
 MIN_SEGMENT_US = 40_000
+
+
+def _normalize_draft_fps(raw_fps: float | None) -> float:
+    """当源视频为 VFR 导致探测 fps < 25（如 21.999）时，统一规范为 30.0。"""
+    try:
+        val = float(raw_fps or 0.0)
+    except (TypeError, ValueError):
+        return DEFAULT_FPS
+    if val < MIN_DRAFT_FPS:
+        return DEFAULT_FPS
+    return round(val, 3)
 
 
 def _new_uuid() -> str:
@@ -105,7 +118,7 @@ def _probe_video_meta(path: Path) -> dict[str, Any]:
 
 
 def _build_subtitle_material(text_id: str, text: str) -> dict[str, Any]:
-    clean_text = str(text or "").strip()
+    clean_text = to_simplified(str(text or "")).strip()
     rich_content = json.dumps(
         {
             "styles": [
@@ -281,7 +294,7 @@ def write_jianying_draft(
     first_src, first_meta = _get_meta(spans[0].source_path)
     width = int(first_meta.get("width") or DEFAULT_WIDTH)
     height = int(first_meta.get("height") or DEFAULT_HEIGHT)
-    fps = float(first_meta.get("fps") or DEFAULT_FPS)
+    fps = _normalize_draft_fps(first_meta.get("fps"))
 
     video_materials: list[dict[str, Any]] = []
     speed_materials: list[dict[str, Any]] = []
@@ -357,7 +370,7 @@ def write_jianying_draft(
     # 3. 纠错字幕轨 (render_index=14000, track_render_index=2 或 1)
     prev_sub_end_us = 0
     for clause in all_clauses:
-        txt = clause.display_text
+        txt = to_simplified(clause.display_text).strip()
         if not txt or clause.target_start is None or clause.target_end is None:
             continue
         s_us = max(prev_sub_end_us, int(round(clause.target_start * 1_000_000)))

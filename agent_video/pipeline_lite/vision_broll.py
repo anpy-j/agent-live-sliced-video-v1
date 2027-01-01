@@ -30,12 +30,17 @@ VisionFn = Callable[[Path, str, list[dict[str, Any]], list[dict[str, Any]]], dic
 
 DEFAULT_VISION_MODELS = ("hy4.1-flash", "glm-5.3-flash")
 MIN_BROLL_DURATION = 1.2
+PREFERRED_BROLL_MIN_DURATION = 3.0
 MAX_BROLL_DURATION = 8.0
 MAX_A_SLOTS = 12
-MAX_B_CANDIDATES = 12
+MAX_B_CANDIDATES = 16
 MIN_BROLL_SPEED = 0.90
 MAX_BROLL_SPEED = 1.15
 MIN_OVERLAY_COVER = 0.50
+LONG_STATIC_TALK_SECONDS = 15.0
+_SHOWCASE_TOPIC_RE = re.compile(
+    r"(?:版型|面料|材质|质感|显瘦|上身|垂感|工艺|细节|蕾丝|羊毛|插肩|肩|领|袖|腰|背|侧面|走动|搭配|穿|内搭|外套|颜色|克重|密度|门幅|纱线|钻|显白|显贵|修身|宽松|线条|廓形)"
+)
 
 _STRIPPED_OVERLAY_ENV_KEYS = (
     "ACC_PRODUCT_CONFIG_PATH",
@@ -53,6 +58,8 @@ class _BCandidate:
     source_end: float
     frames: list[Image.Image]
     signature: np.ndarray
+    timeline_start: float = 0.0
+    timeline_end: float = 0.0
 
 
 def _extract_frames_pyav(video_path: str, timestamps: list[float]) -> list[Image.Image] | None:
@@ -201,6 +208,103 @@ def _is_usable_broll_frames(
     return True, mid_sig
 
 
+def _interval_priority(
+    interval: tuple[str, float, float, float, float],
+    selected_timeline_ranges: list[tuple[float, float]],
+    total_timeline_span: float,
+) -> float:
+    """为未选区间打分：优先 3.0-8.0s、靠近高光口播时段，避免全挤在开头开场串品区。"""
+    _, s0, s1, t0, t1 = interval
+    dur = max(0.0, s1 - s0)
+    t_mid = 0.5 * (t0 + t1)
+
+    if PREFERRED_BROLL_MIN_DURATION <= dur <= MAX_BROLL_DURATION:
+        dur_score = 3.0 - abs(dur - 5.2) * 0.12
+    elif 2.0 <= dur < PREFERRED_BROLL_MIN_DURATION:
+        dur_score = 1.5
+    else:
+        dur_score = 0.5
+
+    prox_score = 0.0
+    if selected_timeline_ranges:
+        min_dist = min(
+            0.0 if a <= t_mid <= b else min(abs(t_mid - a), abs(t_mid - b))
+            for a, b in selected_timeline_ranges
+        )
+        prox_score = 2.0 / (1.0 + min_dist / 45.0)
+
+    # 长素材（> 3 分钟）开头 20 秒常含切品/暖场，略降优先级（若靠近高光则无碍）
+    intro_penalty = -0.8 if (total_timeline_span > 180.0 and t0 < 20.0 and prox_score < 1.2) else 0.0
+    return dur_score + prox_score + intro_penalty
+
+
+def select_stratified_broll_intervals(
+    all_clauses: list[LiteClause],
+    selected_spans: list[VideoSpan],
+    *,
+    num_buckets: int = MAX_B_CANDIDATES,
+) -> list[list[tuple[str, float, float, float, float]]]:
+    """将全时间线未入选片段合并并按全长均匀分层到 N 个时间桶，桶内按优先级排序。"""
+    selected_ids = {c.id for sp in selected_spans for c in sp.clauses}
+    unselected = [c for c in sorted(all_clauses, key=lambda x: (x.start, x.id)) if c.id not in selected_ids]
+
+    raw_intervals: list[tuple[str, float, float, float, float]] = []
+    for c in unselected:
+        if not c.source_path or c.source_end <= c.source_start:
+            continue
+        if (
+            raw_intervals
+            and os.path.normcase(raw_intervals[-1][0]) == os.path.normcase(c.source_path)
+            and -0.06 <= c.source_start - raw_intervals[-1][2] <= 0.4
+            and (max(raw_intervals[-1][2], c.source_end) - raw_intervals[-1][1]) <= MAX_BROLL_DURATION
+        ):
+            raw_intervals[-1] = (
+                raw_intervals[-1][0],
+                raw_intervals[-1][1],
+                max(raw_intervals[-1][2], c.source_end),
+                raw_intervals[-1][3],
+                max(raw_intervals[-1][4], c.end),
+            )
+        else:
+            raw_intervals.append((c.source_path, c.source_start, c.source_end, c.start, c.end))
+
+    valid_intervals: list[tuple[str, float, float, float, float]] = []
+    for src, s0, s1, t0, t1 in raw_intervals:
+        dur = s1 - s0
+        if dur < MIN_BROLL_DURATION:
+            continue
+        if dur > MAX_BROLL_DURATION:
+            s1 = s0 + MAX_BROLL_DURATION
+            t1 = min(t1, t0 + MAX_BROLL_DURATION)
+        valid_intervals.append((src, s0, s1, t0, t1))
+
+    if not valid_intervals:
+        return []
+
+    selected_tl_ranges = [(sp.timeline_start, sp.timeline_end) for sp in selected_spans]
+    t_min = min(iv[3] for iv in valid_intervals)
+    t_max = max(iv[4] for iv in valid_intervals)
+    total_span = max(0.0, t_max - t_min)
+
+    n_buckets = max(1, min(int(num_buckets), len(valid_intervals)))
+    buckets: list[list[tuple[str, float, float, float, float]]] = [[] for _ in range(n_buckets)]
+    if total_span <= 1e-3 or n_buckets == 1:
+        buckets[0].extend(valid_intervals)
+    else:
+        for iv in valid_intervals:
+            t_mid = 0.5 * (iv[3] + iv[4])
+            b_idx = int(((t_mid - t_min) / total_span) * n_buckets)
+            b_idx = max(0, min(n_buckets - 1, b_idx))
+            buckets[b_idx].append(iv)
+
+    for bucket in buckets:
+        bucket.sort(
+            key=lambda iv: _interval_priority(iv, selected_tl_ranges, total_span),
+            reverse=True,
+        )
+    return buckets
+
+
 def collect_broll_candidates(
     all_clauses: list[LiteClause],
     selected_spans: list[VideoSpan],
@@ -208,49 +312,80 @@ def collect_broll_candidates(
     *,
     max_candidates: int = MAX_B_CANDIDATES,
 ) -> list[_BCandidate]:
-    """从未入选子句中合并连续片段并抽取高质量 B-Roll 候选池。"""
-    selected_ids = {c.id for sp in selected_spans for c in sp.clauses}
-    unselected = [c for c in sorted(all_clauses, key=lambda x: (x.start, x.id)) if c.id not in selected_ids]
+    """全时间线均匀分层采样未入选片段并抽取高质量 B-Roll 候选池（B1..B16）。"""
+    buckets = select_stratified_broll_intervals(
+        all_clauses,
+        selected_spans,
+        num_buckets=max_candidates,
+    )
+    if not buckets:
+        return []
 
-    raw_intervals: list[tuple[str, float, float]] = []
-    for c in unselected:
-        if not c.source_path or c.source_end <= c.source_start:
-            continue
-        if (
-            raw_intervals
-            and os.path.normcase(raw_intervals[-1][0]) == os.path.normcase(c.source_path)
-            and 0.0 <= c.source_start - raw_intervals[-1][2] <= 0.4
-            and (c.source_end - raw_intervals[-1][1]) <= MAX_BROLL_DURATION
-        ):
-            raw_intervals[-1] = (raw_intervals[-1][0], raw_intervals[-1][1], c.source_end)
-        else:
-            raw_intervals.append((c.source_path, c.source_start, c.source_end))
-
-    candidates: list[_BCandidate] = []
+    picked_raw: list[tuple[tuple[str, float, float, float, float], list[Image.Image], np.ndarray]] = []
     seen_sigs: list[np.ndarray] = []
-    for src, s0, s1 in raw_intervals:
-        if len(candidates) >= max_candidates:
-            break
-        dur = s1 - s0
-        if dur < MIN_BROLL_DURATION:
-            continue
-        if dur > MAX_BROLL_DURATION:
-            s1 = s0 + MAX_BROLL_DURATION
+    tried_keys: set[tuple[str, float, float]] = set()
+    max_tries_per_bucket_pass1 = 5
+
+    def _try_interval(iv: tuple[str, float, float, float, float]) -> bool:
+        src, s0, s1, _, _ = iv
+        key = (os.path.normcase(src), round(s0, 3), round(s1, 3))
+        if key in tried_keys:
+            return False
+        tried_keys.add(key)
         frames = extract_three_frames(src, s0, s1, workdir)
         if not frames:
-            continue
+            return False
         ok, sig = _is_usable_broll_frames(frames, seen_sigs)
         if not ok or sig is None:
-            continue
+            return False
         seen_sigs.append(sig)
+        picked_raw.append((iv, frames, sig))
+        return True
+
+    # Pass 1：每个时间桶均匀抽 1 条最优清晰候选，保证覆盖 35-57 分钟全长
+    for bucket in buckets:
+        if len(picked_raw) >= max_candidates:
+            break
+        tries = 0
+        for iv in bucket:
+            if tries >= max_tries_per_bucket_pass1:
+                break
+            tries += 1
+            if _try_interval(iv):
+                break
+
+    # Pass 2：若部分桶为空或未通过画质筛查，按时间桶轮询补齐至 max_candidates
+    if len(picked_raw) < max_candidates:
+        bucket_ptrs = [0] * len(buckets)
+        while len(picked_raw) < max_candidates:
+            progressed = False
+            for b_idx, bucket in enumerate(buckets):
+                if len(picked_raw) >= max_candidates:
+                    break
+                while bucket_ptrs[b_idx] < len(bucket):
+                    iv = bucket[bucket_ptrs[b_idx]]
+                    bucket_ptrs[b_idx] += 1
+                    progressed = True
+                    if _try_interval(iv):
+                        break
+            if not progressed:
+                break
+
+    # 按时间线顺序编号 B1..Bm，方便模型与人工审查
+    picked_raw.sort(key=lambda item: (item[0][3], item[0][1]))
+    candidates: list[_BCandidate] = []
+    for idx, (iv, frames, sig) in enumerate(picked_raw, start=1):
+        src, s0, s1, t0, t1 = iv
         candidates.append(
             _BCandidate(
-                bid=f"B{len(candidates) + 1}",
+                bid=f"B{idx}",
                 source_path=src,
                 source_start=round(s0, 3),
                 source_end=round(s1, 3),
                 frames=frames,
                 signature=sig,
+                timeline_start=round(t0, 3),
+                timeline_end=round(t1, 3),
             )
         )
     return candidates
@@ -450,6 +585,52 @@ def _call_codex_vision(collage_path: Path, prompt: str, *, timeout: int = 180) -
         return None, f"codex 异常: {exc}"
 
 
+def _span_talks_about_showcase(sp: VideoSpan) -> bool:
+    text = "".join(c.display_text for c in sp.clauses)
+    return bool(_SHOWCASE_TOPIC_RE.search(text))
+
+
+def _find_long_static_showcase_slots(
+    a_spans: list[VideoSpan],
+    bad_a: dict[str, str],
+) -> dict[str, str]:
+    """识别单调静态纯口播 >15s 且正在讲版型/面料/上身效果的可垫镜槽位。"""
+    eligible: dict[str, str] = {}
+    run_dur = 0.0
+    run_spans: list[VideoSpan] = []
+
+    def _flush_run() -> None:
+        nonlocal run_dur, run_spans
+        if run_dur > LONG_STATIC_TALK_SECONDS and run_spans:
+            # 优先挑单段 >15s 的讲版型/面料/上身效果槽位；否则挑该长连续口播中最长且讲展示卖点的槽位（>=4s）
+            direct_long = [
+                sp for sp in run_spans
+                if sp.target_duration > LONG_STATIC_TALK_SECONDS and _span_talks_about_showcase(sp)
+            ]
+            if direct_long:
+                for sp in direct_long:
+                    eligible[sp.span_id] = f"单调静态纯口播超{sp.target_duration:.1f}s，插入同款无口型展示空镜提节奏"
+            else:
+                showcase_cands = [
+                    sp for sp in run_spans
+                    if sp.target_duration >= 4.0 and _span_talks_about_showcase(sp)
+                ]
+                if showcase_cands:
+                    best = max(showcase_cands, key=lambda sp: sp.target_duration)
+                    eligible[best.span_id] = f"连续静态口播超{run_dur:.1f}s，于卖点展示段插入同款无口型空镜"
+        run_dur = 0.0
+        run_spans = []
+
+    for sp in a_spans:
+        if sp.span_id in bad_a:
+            _flush_run()
+            continue
+        run_dur += sp.target_duration
+        run_spans.append(sp)
+    _flush_run()
+    return eligible
+
+
 def validate_and_build_overlays(
     vision_result: dict[str, Any],
     a_spans: list[VideoSpan],
@@ -460,7 +641,7 @@ def validate_and_build_overlays(
     span_by_id = {sp.span_id: sp for sp in a_spans}
     b_by_id = {b["id"]: b for b in b_candidates}
 
-    # 1. 解析并硬校验 B-Roll 候选
+    # 1. 解析并硬校验 B-Roll 候选（双铁律硬拒：clear 必拒、非同款同色必拒）
     approved_b: dict[str, dict[str, Any]] = {}
     for item in vision_result.get("b_candidates") or []:
         if not isinstance(item, dict):
@@ -470,7 +651,6 @@ def validate_and_build_overlays(
             continue
         same_prod = item.get("same_product_same_color") is True
         mouth = str(item.get("mouth_visibility") or "clear").strip().lower()
-        # 硬拒绝：清晰可见张嘴（假口型）或非同款同色（串品）
         if not same_prod:
             warnings.append(f"拒绝垫镜 {bid}：非同款同色（防串品）")
             continue
@@ -483,7 +663,7 @@ def validate_and_build_overlays(
             "visual_tag": str(item.get("visual_tag") or "服装展示"),
         }
 
-    # 2. 筛选画面评为 bad 的 A 槽位
+    # 2. 筛选画面评为 bad 的 A 槽位 + 单调静态纯口播 >15s 且讲版型/面料/上身效果的槽位
     bad_a: dict[str, str] = {}
     for item in vision_result.get("a_slots") or []:
         if not isinstance(item, dict):
@@ -495,18 +675,26 @@ def validate_and_build_overlays(
         if quality == "bad":
             bad_a[aid] = str(item.get("reason") or "画面不佳")
 
-    if not bad_a or not approved_b:
+    long_static_a = _find_long_static_showcase_slots(a_spans, bad_a)
+    eligible_a = {**long_static_a, **bad_a}
+
+    if not eligible_a or not approved_b:
         return [], warnings
 
-    # 3. 优先尊重模型明确指定的 assignments，否则按 mouth 优先级 (none > side > partial) 自动匹配
-    preferred_pairs: list[tuple[str, str, str]] = []
+    # 3. 优先尊重模型明确指定的 assignments（仅限 bad_a 或 long_static_a），否则按 mouth 优先级自动匹配
+    preferred_bad_pairs: list[tuple[str, str, str]] = []
+    preferred_static_pairs: list[tuple[str, str, str]] = []
     for item in vision_result.get("assignments") or []:
         if not isinstance(item, dict):
             continue
         aid = str(item.get("a_id") or "")
         bid = str(item.get("b_id") or "")
-        if aid in bad_a and bid in approved_b:
-            preferred_pairs.append((aid, bid, str(item.get("reason") or bad_a[aid])))
+        if bid not in approved_b:
+            continue
+        if aid in bad_a:
+            preferred_bad_pairs.append((aid, bid, str(item.get("reason") or bad_a[aid])))
+        elif aid in long_static_a:
+            preferred_static_pairs.append((aid, bid, str(item.get("reason") or long_static_a[aid])))
 
     mouth_rank = {"none": 0, "side": 1, "partial": 2}
     remaining_b = sorted(
@@ -526,7 +714,7 @@ def validate_and_build_overlays(
             for u_src, u0, u1 in used_ranges
         )
 
-    def _try_assign(aid: str, bid: str, reason: str) -> bool:
+    def _try_assign(aid: str, bid: str, reason: str, *, is_static_cutaway: bool = False) -> bool:
         if aid in used_a or bid in used_b:
             return False
         sp = span_by_id[aid]
@@ -541,28 +729,40 @@ def validate_and_build_overlays(
         if a_dur < MIN_OVERLAY_COVER or b_dur < MIN_OVERLAY_COVER:
             return False
 
-        # 时长对齐：优先微调倍速 [0.90, 1.15] 或自然裁剪
-        ratio = b_dur / a_dur
-        if MIN_BROLL_SPEED <= ratio <= MAX_BROLL_SPEED:
-            speed = round(ratio, 4)
-            use_end = b_end
-            cov_end = sp.target_end
-        elif b_dur > a_dur * MAX_BROLL_SPEED:
+        # 时长对齐：bad 槽位优先从头覆盖；长静态纯口播 >15s 居中/错开开头自然插空镜
+        if is_static_cutaway and a_dur > b_dur * 1.35:
             speed = 1.0
-            use_end = b_start + a_dur
-            cov_end = sp.target_end
-        else:
-            speed = MIN_BROLL_SPEED
-            cov_dur = b_dur / speed
+            cov_dur = min(b_dur, MAX_BROLL_DURATION, max(3.0, a_dur * 0.42))
+            use_end = min(b_end, b_start + cov_dur)
+            cov_dur = use_end - b_start
             if cov_dur < MIN_OVERLAY_COVER:
                 return False
-            use_end = b_end
-            cov_end = min(sp.target_end, sp.target_start + cov_dur)
+            offset = min(3.0, max(0.5, (a_dur - cov_dur) * 0.5))
+            cov_start = sp.target_start + offset
+            cov_end = min(sp.target_end, cov_start + cov_dur)
+        else:
+            cov_start = sp.target_start
+            ratio = b_dur / a_dur
+            if MIN_BROLL_SPEED <= ratio <= MAX_BROLL_SPEED:
+                speed = round(ratio, 4)
+                use_end = b_end
+                cov_end = sp.target_end
+            elif b_dur > a_dur * MAX_BROLL_SPEED:
+                speed = 1.0
+                use_end = b_start + a_dur
+                cov_end = sp.target_end
+            else:
+                speed = MIN_BROLL_SPEED
+                cov_dur = b_dur / speed
+                if cov_dur < MIN_OVERLAY_COVER:
+                    return False
+                use_end = b_end
+                cov_end = min(sp.target_end, sp.target_start + cov_dur)
 
         overlays.append(
             BRollOverlay(
                 overlay_id=f"BR{len(overlays) + 1}",
-                target_start=round(sp.target_start, 3),
+                target_start=round(cov_start, 3),
                 target_end=round(cov_end, 3),
                 source_path=b_src,
                 source_start=round(b_start, 3),
@@ -579,17 +779,118 @@ def validate_and_build_overlays(
         used_ranges.append((b_src, b_start, use_end))
         return True
 
-    for aid, bid, reason in preferred_pairs:
-        _try_assign(aid, bid, reason)
+    # 优先解决 bad 槽位
+    for aid, bid, reason in preferred_bad_pairs:
+        _try_assign(aid, bid, reason, is_static_cutaway=False)
     for aid, reason in bad_a.items():
         if aid in used_a:
             continue
         for bid in remaining_b:
-            if _try_assign(aid, bid, reason):
+            if _try_assign(aid, bid, reason, is_static_cutaway=False):
+                break
+
+    # 其次为单调静态纯口播 >15s 且讲版型/面料/上身效果的槽位安排同款无口型风险展示空镜
+    for aid, bid, reason in preferred_static_pairs:
+        _try_assign(aid, bid, reason, is_static_cutaway=True)
+    safe_static_b = [
+        bid for bid in remaining_b
+        if approved_b[bid]["mouth_visibility"] in ("none", "side")
+    ]
+    for aid, reason in long_static_a.items():
+        if aid in used_a:
+            continue
+        for bid in safe_static_b:
+            if _try_assign(aid, bid, reason, is_static_cutaway=True):
                 break
 
     overlays.sort(key=lambda o: o.target_start)
+    for idx, ov in enumerate(overlays, start=1):
+        ov.overlay_id = f"BR{idx}"
     return overlays, warnings
+
+
+def remap_overlays_for_healed_spans(
+    old_spans: list[VideoSpan],
+    new_spans: list[VideoSpan],
+    old_overlays: list[BRollOverlay],
+    vision_meta: dict[str, Any] | None = None,
+) -> list[BRollOverlay]:
+    """自愈剔句重新对齐后，按源区间重映射视觉评估与 B-Roll 覆画，确保时间坐标 100% 精确。"""
+    if not new_spans:
+        return []
+
+    def _find_matching_new_span(old_sp: VideoSpan) -> VideoSpan | None:
+        old_norm = os.path.normcase(old_sp.source_path)
+        best_sp: VideoSpan | None = None
+        best_ov = 0.0
+        for nsp in new_spans:
+            if os.path.normcase(nsp.source_path) != old_norm:
+                continue
+            ov = min(old_sp.source_end, nsp.source_end) - max(old_sp.source_start, nsp.source_start)
+            if ov > best_ov:
+                best_ov = ov
+                best_sp = nsp
+        if best_sp is not None and best_ov >= MIN_OVERLAY_COVER * max(old_sp.speed, 1e-4):
+            return best_sp
+        return None
+
+    # 优先利用已缓存的 vision_result + b_candidates 在新 span 上重跑严格校验（零额外模型耗时）
+    if vision_meta and isinstance(vision_meta.get("vision_result"), dict) and vision_meta.get("b_candidates"):
+        old_to_new: dict[str, str] = {}
+        for osp in old_spans:
+            nsp = _find_matching_new_span(osp)
+            if nsp is not None:
+                old_to_new[osp.span_id] = nsp.span_id
+        orig_vr = vision_meta["vision_result"]
+        remapped_vr = {
+            "a_slots": [
+                {**slot, "id": old_to_new[str(slot.get("id") or "")]}
+                for slot in (orig_vr.get("a_slots") or [])
+                if isinstance(slot, dict) and str(slot.get("id") or "") in old_to_new
+            ],
+            "b_candidates": list(orig_vr.get("b_candidates") or []),
+            "assignments": [
+                {**asgn, "a_id": old_to_new[str(asgn.get("a_id") or "")]}
+                for asgn in (orig_vr.get("assignments") or [])
+                if isinstance(asgn, dict) and str(asgn.get("a_id") or "") in old_to_new
+            ],
+        }
+        rebuilt, _ = validate_and_build_overlays(remapped_vr, new_spans, list(vision_meta["b_candidates"]))
+        return rebuilt
+
+    # 兜底：无 vision_result 时按原 overlay 对应 span 做坐标平移与边界裁剪
+    old_by_id = {sp.span_id: sp for sp in old_spans}
+    remapped: list[BRollOverlay] = []
+    for ov in old_overlays:
+        osp = old_by_id.get(ov.a_slot_id)
+        if osp is None:
+            continue
+        nsp = _find_matching_new_span(osp)
+        if nsp is None:
+            continue
+        offset = max(0.0, ov.target_start - osp.target_start)
+        new_start = min(nsp.target_end, nsp.target_start + offset)
+        new_end = min(nsp.target_end, new_start + ov.target_duration)
+        if new_end - new_start < MIN_OVERLAY_COVER:
+            continue
+        new_src_end = min(ov.source_end, ov.source_start + (new_end - new_start) * ov.speed)
+        remapped.append(
+            BRollOverlay(
+                overlay_id=f"BR{len(remapped) + 1}",
+                target_start=round(new_start, 3),
+                target_end=round(new_end, 3),
+                source_path=ov.source_path,
+                source_start=round(ov.source_start, 3),
+                source_end=round(new_src_end, 3),
+                speed=ov.speed,
+                reason=ov.reason,
+                visual_tag=ov.visual_tag,
+                a_slot_id=nsp.span_id,
+                b_candidate_id=ov.b_candidate_id,
+            )
+        )
+    remapped.sort(key=lambda o: o.target_start)
+    return remapped
 
 
 def plan_broll_overlays(
@@ -611,17 +912,34 @@ def plan_broll_overlays(
     for sp in spans[:MAX_A_SLOTS]:
         frames = extract_three_frames(sp.source_path, sp.source_start, sp.source_end, work)
         if frames:
+            snippet = "".join(c.display_text for c in sp.clauses)[:40]
             a_rows.append((sp.span_id, frames))
-            a_meta.append({"id": sp.span_id, "target_start": sp.target_start, "target_end": sp.target_end})
+            a_meta.append(
+                {
+                    "id": sp.span_id,
+                    "target_start": sp.target_start,
+                    "target_end": sp.target_end,
+                    "duration": round(sp.target_duration, 2),
+                    "text": snippet,
+                }
+            )
 
     b_cands = collect_broll_candidates(all_clauses, spans, work, max_candidates=MAX_B_CANDIDATES)
     b_rows = [(c.bid, c.frames) for c in b_cands]
     b_meta = [
-        {"id": c.bid, "source_path": c.source_path, "source_start": c.source_start, "source_end": c.source_end}
+        {
+            "id": c.bid,
+            "source_path": c.source_path,
+            "source_start": c.source_start,
+            "source_end": c.source_end,
+            "timeline_start": c.timeline_start,
+            "timeline_end": c.timeline_end,
+        }
         for c in b_cands
     ]
     meta["a_count"] = len(a_rows)
     meta["b_count"] = len(b_rows)
+    meta["b_candidates"] = b_meta
 
     if not a_rows or not b_rows:
         meta["warnings"].append("缺少可比对的 A/B 抽帧样本，跳过静音垫镜（0 垫镜）")
@@ -630,17 +948,22 @@ def plan_broll_overlays(
     collage_path = build_ab_collage(a_rows, b_rows, work / "ab_collage.jpg")
     meta["collage_path"] = str(collage_path)
 
+    a_brief_lines = "\n".join(
+        f"- {a['id']}（{a['duration']:.1f}s）：{a['text']}" for a in a_meta
+    )
     prompt = (
         f"你是女装短视频画面质检与空镜导演（当前主品：{main_product or '主推女装'}）。\n"
-        "请查看上下合并缩略图（上半区 A1..An 为口播原画面，下半区 B1..Bm 为未选候选静音空镜），"
+        "请查看上下合并缩略图（上半区 A1..An 为口播原画面，下半区 B1..Bm 为全时间线均匀采样的未选候选静音空镜），"
         "一次性返回严格 JSON：\n"
         '{"a_slots":[{"id":"A1","quality":"good"|"bad","reason":"简短原因"}],'
         '"b_candidates":[{"id":"B1","same_product_same_color":true,"mouth_visibility":"none"|"side"|"partial"|"clear","visual_tag":"全身显瘦/转身走动/版型细节/面料特写"}],'
         '"assignments":[{"a_id":"A2","b_id":"B1","reason":"替换原因"}]}\n'
+        f"各口播段参考时长与主题：\n{a_brief_lines}\n"
         "【硬标准】\n"
         "1. 仅当 A 画面出现严重遮挡/背身离镜/糊掉/乱入干扰时才标 bad，正常自然口播标 good。\n"
-        "2. B 候选必须如实标注 same_product_same_color 与 mouth_visibility（正脸清晰说话必须标 clear）。\n"
-        "3. 每个 B 候选最多使用一次，严禁串品与假口型。"
+        "2. B 候选必须如实标注 same_product_same_color 与 mouth_visibility（正脸清晰说话必须标 clear；低头/侧身/背身/纯服装细节特写才可标 none/side/partial）。\n"
+        "3. 双铁律硬拒：严禁给 mouth_visibility==clear 或 same_product_same_color!=true 的 B 候选分配垫镜，且每个 B 候选最多使用 1 次。\n"
+        "4. assignments 可优先覆盖画面评为 bad 的槽位；若仍有同款同色且无口型风险（none/side）的优质空镜，也可为单调静态纯口播超过 15 秒且正在讲版型/面料/上身效果的 A 槽位自然安排 1 段静音展示空镜。"
     )
 
     vision_data: dict[str, Any] | None = None
@@ -660,6 +983,7 @@ def plan_broll_overlays(
                 meta["warnings"].append(f"Codex 视觉不可用，优雅降级 0 垫镜：{codex_info}")
                 return [], meta
 
+    meta["vision_result"] = vision_data
     overlays, val_warnings = validate_and_build_overlays(vision_data, spans, b_meta)
     meta["warnings"].extend(val_warnings)
     return overlays, meta

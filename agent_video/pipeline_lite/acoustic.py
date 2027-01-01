@@ -19,7 +19,42 @@ FIRST_CLAUSE_SNAP_LIMIT = 0.30
 LAST_CLAUSE_TAIL_EXTEND = 0.35
 MIN_SPAN_DURATION = 0.15
 SPEED_TOL = 1e-3
+TIMELINE_CONTIGUOUS_TOL = 0.005
+SOURCE_CONTIGUOUS_TOL = 0.06
 SOURCE_CONTINUITY_TOL = 0.08
+
+
+def _normalize_clause_source_range(clause: LiteClause) -> LiteClause:
+    """若子句带有跨无损切刀的 timeline_slices，归一化为逻辑连续源区间再参与合并。"""
+    slices = clause.timeline_slices or []
+    if len(slices) <= 1:
+        return clause
+    ordered = sorted(
+        (dict(s) for s in slices),
+        key=lambda s: (float(s.get("timeline_start") or 0.0), float(s.get("timeline_end") or 0.0)),
+    )
+    merged: list[dict[str, Any]] = [ordered[0]]
+    for sl in ordered[1:]:
+        prev = merged[-1]
+        same_src = _norm_path(str(prev.get("source_path") or "")) == _norm_path(str(sl.get("source_path") or ""))
+        same_spd = abs(float(prev.get("speed") or 1.0) - float(sl.get("speed") or 1.0)) <= SPEED_TOL
+        t_cont = abs(float(sl.get("timeline_start") or 0.0) - float(prev.get("timeline_end") or 0.0)) <= TIMELINE_CONTIGUOUS_TOL
+        s_cont = abs(float(sl.get("source_start") or 0.0) - float(prev.get("source_end") or 0.0)) <= SOURCE_CONTIGUOUS_TOL
+        if same_src and same_spd and t_cont and s_cont:
+            prev["timeline_end"] = round(max(float(prev.get("timeline_end") or 0.0), float(sl.get("timeline_end") or 0.0)), 3)
+            prev["source_end"] = round(max(float(prev.get("source_end") or 0.0), float(sl.get("source_end") or 0.0)), 3)
+        else:
+            merged.append(sl)
+    best = max(
+        merged,
+        key=lambda s: max(0.0, float(s.get("timeline_end") or 0.0) - float(s.get("timeline_start") or 0.0)),
+    )
+    clause.source_path = str(best.get("source_path") or clause.source_path)
+    clause.source_start = float(best.get("source_start") if best.get("source_start") is not None else clause.source_start)
+    clause.source_end = float(best.get("source_end") if best.get("source_end") is not None else clause.source_end)
+    clause.speed = float(best.get("speed") or clause.speed or 1.0)
+    clause.timeline_slices = merged
+    return clause
 
 
 def _norm_path(path: str) -> str:
@@ -130,7 +165,8 @@ def _clauses_physically_contiguous(prev: LiteClause, curr: LiteClause) -> bool:
         return False
     if abs(prev.speed - curr.speed) > SPEED_TOL:
         return False
-    if curr.source_start < prev.source_end - 0.02:
+    # 允许无损切刀处的轻微帧舍入重叠（<= 60ms）
+    if curr.source_start < prev.source_end - SOURCE_CONTIGUOUS_TOL:
         return False
     expected_src_gap = max(0.0, curr.start - prev.end) * prev.speed
     actual_src_gap = curr.source_start - prev.source_end
@@ -148,7 +184,7 @@ def build_aligned_spans(
     if not selected_clauses:
         return []
 
-    orig_ordered = sorted(all_clauses, key=lambda c: (c.start, c.id))
+    orig_ordered = sorted((_normalize_clause_source_range(copy.deepcopy(c)) for c in all_clauses), key=lambda c: (c.start, c.id))
     orig_index_by_id = {c.id: idx for idx, c in enumerate(orig_ordered)}
     n_orig = len(orig_ordered)
     src_durs = source_durations or {}
@@ -156,7 +192,7 @@ def build_aligned_spans(
     # 1. 相邻入选子句若在原时间线顺序连续且无被删子句、物理源连续且倍速一致 -> 合并为同一 VideoSpan
     grouped: list[list[LiteClause]] = []
     for clause in selected_clauses:
-        cloned = copy.deepcopy(clause)
+        cloned = _normalize_clause_source_range(copy.deepcopy(clause))
         if grouped:
             prev = grouped[-1][-1]
             prev_idx = orig_index_by_id.get(prev.id)
@@ -178,8 +214,8 @@ def build_aligned_spans(
         last = members[-1]
         speed = float(first.speed or 1.0)
         src_path = first.source_path
-        src_start = float(first.source_start)
-        src_end = float(last.source_end)
+        src_start = min(float(m.source_start) for m in members)
+        src_end = max(float(m.source_end) for m in members)
 
         first_orig_idx = orig_index_by_id.get(first.id)
         last_orig_idx = orig_index_by_id.get(last.id)

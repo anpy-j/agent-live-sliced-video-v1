@@ -7,15 +7,12 @@ import re
 from pathlib import Path
 from typing import Any
 
+from agent_video.engine.scripts.textnorm import to_simplified as _repo_to_simplified
+
 from .models import LiteClause, QualityGateReport
 from .semantic import LlmJsonFn, invoke_llm_json
 
-try:
-    from zhconv import convert as _zhconv_convert  # type: ignore
-except Exception:
-    _zhconv_convert = None
-
-# 内置高频繁→简字符表（即使环境未安装 zhconv/opencc 也能稳定拦截繁体合规词）
+# 补充高频繁→简映射表（在仓库 textnorm.to_simplified 之上兜底，覆盖真实 Whisper 常见繁体字）
 _TRAD_TO_SIMP_TABLE = str.maketrans(
     {
         "餘": "余", "碼": "码", "價": "价", "賣": "卖", "復": "复", "發": "发", "貨": "货",
@@ -28,13 +25,73 @@ _TRAD_TO_SIMP_TABLE = str.maketrans(
         "織": "织", "緞": "缎", "絲": "丝", "絨": "绒", "細": "细", "節": "节", "設": "设",
         "計": "计", "開": "开", "關": "关", "體": "体", "園": "园", "圓": "圆", "滿": "满",
         "錢": "钱", "劃": "划", "標": "标", "減": "减", "數": "数", "選": "选", "飛": "飞",
-        "給": "给", "買": "买", "點": "点", "關": "关", "注": "注", "車": "车", "黃": "黄",
-        "帶": "带", "進": "进", "毫": "毫", "圍": "围", "長": "长", "彈": "弹", "顏": "颜",
-        "質": "质", "廠": "厂", "敵": "敌", "倫": "伦", "爾": "尔", "蘭": "兰", "馬": "马",
-        "馳": "驰", "達": "达", "瑪": "玛", "歐": "欧", "迪": "迪", "凱": "凯", "麗": "丽",
-        "實": "实", "際": "际", "樣": "样", "還": "还", "這": "这", "裡": "里", "邊": "边",
+        "給": "给", "買": "买", "注": "注", "車": "车", "黃": "黄", "帶": "带", "進": "进",
+        "毫": "毫", "圍": "围", "長": "长", "彈": "弹", "顏": "颜", "質": "质", "廠": "厂",
+        "敵": "敌", "倫": "伦", "爾": "尔", "蘭": "兰", "馬": "马", "馳": "驰", "達": "达",
+        "瑪": "玛", "歐": "欧", "迪": "迪", "凱": "凯", "麗": "丽", "實": "实", "際": "际",
+        "樣": "样", "還": "还", "裡": "里", "裏": "里", "邊": "边",
+        # 真实 Whisper 直播女装高频繁体补全
+        "貴": "贵", "麼": "么", "嗎": "吗", "於": "于", "務": "务", "奮": "奋", "搖": "摇",
+        "暫": "暂", "樹": "树", "櫻": "樱", "歡": "欢", "歲": "岁", "疊": "叠", "糾": "纠",
+        "紗": "纱", "紹": "绍", "結": "结", "腸": "肠", "薦": "荐", "訪": "访", "訴": "诉",
+        "誰": "谁", "調": "调", "諒": "谅", "貝": "贝", "賬": "账", "較": "较", "鄭": "郑",
+        "釘": "钉", "鐘": "钟", "鍾": "钟", "傷": "伤", "償": "偿", "兒": "儿", "內": "内",
+        "剛": "刚", "媽": "妈", "島": "岛", "戰": "战", "戶": "户", "捨": "舍", "據": "据",
+        "曬": "晒", "濟": "济", "畫": "画", "瘋": "疯", "盤": "盘", "簡": "简", "紮": "扎",
+        "縮": "缩", "賀": "贺", "賺": "赚", "辦": "办", "辯": "辩", "遞": "递", "電": "电",
+        "願": "愿", "騙": "骗", "妳": "你", "纔": "才", "麵": "面", "佈": "布", "沖": "冲",
+        "寫": "写", "讀": "读", "語": "语", "課": "课", "書": "书", "詞": "词", "夢": "梦",
+        "戀": "恋", "態": "态", "懷": "怀", "憶": "忆", "懶": "懒", "戲": "戏", "掃": "扫",
+        "拋": "抛", "採": "采", "損": "损", "攜": "携", "歸": "归", "殘": "残", "殺": "杀",
+        "殼": "壳", "毀": "毁", "畢": "毕", "漢": "汉", "溝": "沟", "漲": "涨", "潛": "潜",
+        "濤": "涛", "濫": "滥", "濱": "滨", "灑": "洒", "灘": "滩", "灣": "湾", "爐": "炉",
+        "爛": "烂", "煙": "烟", "燒": "烧", "營": "营", "燦": "灿", "爍": "烁", "爭": "争",
+        "牆": "墙", "狹": "狭", "獵": "猎", "豬": "猪", "貓": "猫", "獻": "献", "獎": "奖",
+        "猶": "犹", "獄": "狱", "獅": "狮", "獸": "兽", "監": "监", "蓋": "盖", "眾": "众",
+        "睜": "睁", "瞞": "瞒", "矚": "瞩", "矯": "矫", "礎": "础", "碩": "硕", "礙": "碍",
+        "禱": "祷", "積": "积", "稱": "称", "穩": "稳", "穀": "谷", "窮": "穷", "竊": "窃",
+        "競": "竞", "筆": "笔", "箋": "笺", "範": "范", "築": "筑", "籌": "筹", "簽": "签",
+        "籃": "篮", "籠": "笼", "籤": "签", "納": "纳", "紛": "纷", "紙": "纸", "絡": "络",
+        "綁": "绑", "綜": "综", "維": "维", "綿": "绵", "緩": "缓", "緯": "纬", "練": "练",
+        "縛": "缚", "縫": "缝", "縱": "纵", "繁": "繁", "繞": "绕", "繪": "绘", "繳": "缴",
+        "續": "续", "罰": "罚", "罵": "骂", "罷": "罢", "習": "习", "聰": "聪", "職": "职",
+        "肅": "肃", "脅": "胁", "脈": "脉", "脫": "脱", "臉": "脸", "臘": "腊", "膠": "胶",
+        "膩": "腻", "腫": "肿", "腳": "脚", "臟": "脏", "艙": "舱", "艦": "舰", "艱": "艰",
+        "茲": "兹", "莊": "庄", "葉": "叶", "蔥": "葱", "蔣": "蒋", "蕭": "萧", "藏": "藏",
+        "藥": "药", "蘆": "芦", "蘇": "苏", "虛": "虚", "虧": "亏", "蟲": "虫", "規": "规",
+        "覽": "览", "觀": "观", "觸": "触", "訊": "讯", "討": "讨", "訓": "训", "託": "托",
+        "許": "许", "診": "诊", "詢": "询", "詩": "诗", "詳": "详", "誇": "夸", "誌": "志",
+        "誓": "誓", "誕": "诞", "誘": "诱", "誠": "诚", "誤": "误", "諾": "诺", "謀": "谋",
+        "謂": "谓", "謠": "谣", "謹": "谨", "譯": "译", "議": "议", "譽": "誉", "讚": "赞",
+        "貞": "贞", "負": "负", "財": "财", "貢": "贡", "貧": "贫", "販": "贩", "貪": "贪",
+        "貫": "贯", "責": "责", "貯": "贮", "貸": "贷", "貼": "贴", "資": "资", "賈": "贾",
+        "賄": "贿", "賃": "赁", "賂": "赂", "贓": "赃", "賑": "赈", "賒": "赊", "賦": "赋",
+        "賭": "赌", "賴": "赖", "賽": "赛", "贊": "赞", "贏": "赢", "贖": "赎", "趕": "赶",
+        "趙": "赵", "趨": "趋", "跡": "迹", "踐": "践", "踴": "踊", "躍": "跃", "軌": "轨",
+        "軍": "军", "軒": "轩", "載": "载", "輔": "辅", "輛": "辆", "輝": "辉", "輩": "辈",
+        "輪": "轮", "輯": "辑", "輸": "输", "轉": "转", "轍": "辙", "轟": "轰", "辭": "辞",
+        "農": "农", "週": "周", "違": "违", "遙": "遥", "遜": "逊", "遠": "远", "遭": "遭",
+        "遲": "迟", "遷": "迁", "遺": "遗", "邁": "迈", "邏": "逻", "鄉": "乡", "鄧": "邓",
+        "鄰": "邻", "醫": "医", "醬": "酱", "釀": "酿", "釋": "释", "釣": "钓", "鈴": "铃",
+        "銘": "铭", "鋪": "铺", "鋒": "锋", "錫": "锡", "錦": "锦", "鍵": "键", "鎮": "镇",
+        "閏": "闰", "閒": "闲", "閣": "阁", "閱": "阅", "闆": "板", "闡": "阐", "際": "际",
+        "陰": "阴", "陳": "陈", "陸": "陆", "隆": "隆", "隊": "队", "階": "阶", "障": "障",
+        "隱": "隐", "隸": "隶", "雜": "杂", "雞": "鸡", "離": "离", "雲": "云", "霧": "雾",
+        "靜": "静", "韓": "韩", "韻": "韵", "頁": "页", "項": "项", "順": "顺", "須": "须",
+        "頑": "顽", "顧": "顾", "頓": "顿", "頒": "颁", "頗": "颇", "顆": "颗", "題": "题",
+        "類": "类", "飢": "饥", "飼": "饲", "餅": "饼", "饒": "饶", "駐": "驻", "駕": "驾",
+        "駿": "骏", "騎": "骑", "驅": "驱", "髮": "发", "鬍": "胡", "鬥": "斗", "鬧": "闹",
+        "鬱": "郁", "魯": "鲁", "鯨": "鲸", "鴉": "鸦", "鴻": "鸿", "鶴": "鹤", "鷹": "鹰",
+        "黨": "党", "齒": "齿",
     }
 )
+# 上下文敏感的 著 -> 着（保留 著名/著作/显著 等书面词）
+_ZHU_KEEP_BEFORE = set("显卓原名土编合专遗巨昭论译")
+_ZHU_KEEP_AFTER = set("名作称述者")
+
+# 异常语速/疑似截断硬阈值：有效汉字 >= 8 且时长 < 0.45s
+ABNORMAL_SPEECH_MIN_CJK = 8
+ABNORMAL_SPEECH_MAX_SECONDS = 0.45
 
 # 严格保护的身材/版型客观尺码描述（绝不误杀）
 _BODY_MEASUREMENT_RE = re.compile(
@@ -49,15 +106,18 @@ _BODY_MEASUREMENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 通用结构化违规模式（交易/报价/尺码/履约/仿品复刻/直播场控）
+# 通用结构化违规模式（交易/报价/尺码/履约/仿品复刻/原版大货对比/品牌定制/直播场控）
 _GENERIC_HARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("报价数字", re.compile(r"(?<!\d)\d{4,6}\s*[多来几]?(?!\s*(?:年|克|支|针|密|cm|厘米|毫米|ml|毫升))")),
     ("数字尺码", re.compile(r"(?<!\d)(?:[2-4]\d|50)\s*码")),
     ("字母尺码", re.compile(r"(?<![A-Za-z])(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|均)\s*码", re.IGNORECASE)),
     ("销量报数", re.compile(r"卖了?\s*\d{2,6}\s*[多来几]?\s*(?:条|件|单|个|套)")),
     ("库存翻单", re.compile(r"(?:余量|替余亮|不翻单|翻单|加单|补单|尾单|截单|抢单|最后\d+[单件条]|只剩\d+[单件条])")),
+    ("原版大货对比", re.compile(r"(?:原版|大货|打版|照着做|哪个是原|圆版)")),
     ("仿品复刻", re.compile(r"(?:完美复刻|复刻|高仿|原单|尾货|1比1|一比一|1:1|同厂|专柜同步)")),
-    ("直播场控", re.compile(r"(?:一号链接|1号链接|小黄车|左下角链接|点个关注|亮灯牌|上灯牌|扣1|拍1|改价|公屏打|设置品|二摄电)")),
+    ("品牌定制擦边", re.compile(r"(?:品牌定制|大牌定制|专柜同款|专柜同源|代工厂|原厂尾单)")),
+    ("大牌侵权", re.compile(r"(?:miu\s*miu|缪缪|mewm|mewmew|香奈儿|迪奥|爱马仕|普拉达|施华洛世奇)", re.IGNORECASE)),
+    ("直播场控", re.compile(r"(?:一号链接|1号链接|小黄车|左下角链接|点个关注|亮灯牌|上灯牌|扣1|拍1|改价|公屏打|设置品|二摄电|慎拍|别拍|不要拍|抢拍)")),
     ("履约时效", re.compile(r"(?:几天发|马上发|今天发|明天发|现货发|预售\d+天|包邮|顺丰直发)")),
 )
 
@@ -71,6 +131,10 @@ AI_GATE_SCHEMA: dict[str, Any] = {
         "fluency_ok": {"type": "boolean"},
         "compliance_ok": {"type": "boolean"},
         "blockers": {"type": "array", "items": {"type": "string"}},
+        "blocker_clause_ids": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 0},
+        },
         "warnings": {"type": "array", "items": {"type": "string"}},
     },
     "required": [
@@ -80,20 +144,33 @@ AI_GATE_SCHEMA: dict[str, Any] = {
         "fluency_ok",
         "compliance_ok",
         "blockers",
+        "blocker_clause_ids",
         "warnings",
     ],
 }
 
 
+def _convert_zhu_to_zhe(text: str) -> str:
+    if "著" not in text:
+        return text
+    chars = list(text)
+    n = len(chars)
+    for i, ch in enumerate(chars):
+        if ch != "著":
+            continue
+        prev_ch = chars[i - 1] if i > 0 else ""
+        next_ch = chars[i + 1] if i + 1 < n else ""
+        if prev_ch in _ZHU_KEEP_BEFORE or next_ch in _ZHU_KEEP_AFTER:
+            continue
+        chars[i] = "着"
+    return "".join(chars)
+
+
 def to_simplified(text: str) -> str:
-    """繁转简归一（先尝试 zhconv，再应用内置高频繁简表确保零漏网）。"""
-    raw = str(text or "")
-    if _zhconv_convert is not None:
-        try:
-            raw = _zhconv_convert(raw, "zh-cn")
-        except Exception:
-            pass
-    return raw.translate(_TRAD_TO_SIMP_TABLE)
+    """繁转简归一（先复用仓库 textnorm.to_simplified，再叠加扩充映射表与 著→着 语境转换）。"""
+    raw = _repo_to_simplified(str(text or ""))
+    raw = raw.translate(_TRAD_TO_SIMP_TABLE)
+    return _convert_zhu_to_zhe(raw)
 
 
 def _repo_root() -> Path:
@@ -153,13 +230,24 @@ def _mask_allowed(text: str, custom_allowed: list[str]) -> str:
     return masked
 
 
+def _effective_clause_duration(clause: LiteClause) -> float:
+    """计算子句有效时长：优先 target_start/end，其次考虑 source 映射时长与时间线时长。"""
+    if clause.target_start is not None and clause.target_end is not None:
+        return max(0.0, float(clause.target_end) - float(clause.target_start))
+    dur = clause.duration
+    if clause.source_end > clause.source_start:
+        src_dur = (float(clause.source_end) - float(clause.source_start)) / max(float(clause.speed or 1.0), 1e-4)
+        return min(dur, src_dur) if dur > 0 else src_dur
+    return dur
+
+
 def run_deterministic_gate(
     clauses: list[LiteClause],
     *,
     profile_path: Path | None = None,
     vocab_rules_path: Path | None = None,
 ) -> dict[str, Any]:
-    """层 1：确定性繁转简合规硬闸门，任何命中均计入 blockers。"""
+    """层 1：确定性繁转简合规硬闸门 + 异常语速/截断硬拦截，任何命中均计入 blockers。"""
     rules = _load_compliance_rules(profile_path, vocab_rules_path)
     blockers: list[str] = []
     warnings: list[str] = []
@@ -177,6 +265,23 @@ def run_deterministic_gate(
         masked = _mask_allowed(simp_text, rules["custom_allowed"])
         masked_lower = masked.lower()
 
+        # 0) 异常语速 / 疑似截断硬拦截（有效汉字 >= 8 且时长 < 0.45s）
+        cjk_count = len(re.findall(r"[\u4e00-\u9fff]", simp_text))
+        eff_dur = _effective_clause_duration(clause)
+        if cjk_count >= ABNORMAL_SPEECH_MIN_CJK and eff_dur < ABNORMAL_SPEECH_MAX_SECONDS:
+            msg = (
+                f"硬合规拦截 [句{clause.id}] 异常语速/疑似截断"
+                f"（{cjk_count}字仅{eff_dur:.3f}s）：{simp_text}"
+            )
+            blockers.append(msg)
+            hits.append(
+                {
+                    "clause_id": clause.id,
+                    "type": "abnormal_speech_rate",
+                    "match": f"{cjk_count}字/{eff_dur:.3f}s",
+                }
+            )
+
         # 1) 硬禁词匹配（拉丁字母短词按词边界匹配，中文按子串匹配）
         for kw in rules["hard_words"]:
             kw_low = kw.lower()
@@ -186,7 +291,7 @@ def run_deterministic_gate(
             else:
                 matched = kw_low in masked_lower
             if matched:
-                msg = f"硬合规拦截 [句{clause.id}] 命中禁词「{kw}」：{clause.display_text}"
+                msg = f"硬合规拦截 [句{clause.id}] 命中禁词「{kw}」：{simp_text}"
                 blockers.append(msg)
                 hits.append({"clause_id": clause.id, "type": "hard_word", "match": kw})
 
@@ -194,27 +299,44 @@ def run_deterministic_gate(
         for pat in compiled_profile_re:
             m = pat.search(masked)
             if m:
-                msg = f"硬合规拦截 [句{clause.id}] 命中规则「{m.group(0)}」：{clause.display_text}"
+                msg = f"硬合规拦截 [句{clause.id}] 命中规则「{m.group(0)}」：{simp_text}"
                 blockers.append(msg)
                 hits.append({"clause_id": clause.id, "type": "profile_regex", "match": m.group(0)})
 
-        # 3) 通用交易/尺码/报价/履约/复刻/场控结构化正则
+        # 3) 通用交易/尺码/报价/履约/复刻/原版大货/品牌定制/场控结构化正则
         for label, pat in _GENERIC_HARD_PATTERNS:
             m = pat.search(masked)
             if m:
-                msg = f"硬合规拦截 [句{clause.id}] 命中{label}「{m.group(0)}」：{clause.display_text}"
+                msg = f"硬合规拦截 [句{clause.id}] 命中{label}「{m.group(0)}」：{simp_text}"
                 blockers.append(msg)
                 hits.append({"clause_id": clause.id, "type": label, "match": m.group(0)})
 
         # 4) 复核提醒词（仅 warning，不直接否决）
         for rw in rules["review_words"]:
             if rw.lower() in masked_lower:
-                warnings.append(f"复核提醒 [句{clause.id}] 含词「{rw}」：{clause.display_text}")
+                warnings.append(f"复核提醒 [句{clause.id}] 含词「{rw}」：{simp_text}")
 
     # 去重保序
     blockers = list(dict.fromkeys(blockers))
     warnings = list(dict.fromkeys(warnings))
-    return {"passed": len(blockers) == 0, "blockers": blockers, "warnings": warnings, "hits": hits}
+    blocker_clause_ids = list(dict.fromkeys(int(h["clause_id"]) for h in hits if "clause_id" in h))
+    return {
+        "passed": len(blockers) == 0,
+        "blockers": blockers,
+        "warnings": warnings,
+        "hits": hits,
+        "blocker_clause_ids": blocker_clause_ids,
+    }
+
+
+def _extract_clause_ids_from_messages(messages: list[str], valid_ids: set[int]) -> list[int]:
+    found: list[int] = []
+    for msg in messages:
+        for m in re.finditer(r"\[(?:句|id=)?(\d+)\]|句(\d+)", str(msg)):
+            cid = int(m.group(1) or m.group(2))
+            if cid in valid_ids and cid not in found:
+                found.append(cid)
+    return found
 
 
 def evaluate_publish_gate(
@@ -229,7 +351,7 @@ def evaluate_publish_gate(
     profile_path: Path | None = None,
     vocab_rules_path: Path | None = None,
 ) -> QualityGateReport:
-    """执行双层发布质检门：层 1 确定性硬闸门 + 层 2 AI 4 项总检。"""
+    """执行双层发布质检门：层 1 确定性硬闸门 + 层 2 校准版 AI 4 项总检。"""
     det = run_deterministic_gate(
         clauses,
         profile_path=profile_path,
@@ -237,7 +359,9 @@ def evaluate_publish_gate(
     )
     blockers = list(det["blockers"])
     warnings = list(det["warnings"])
-    checks: dict[str, Any] = {"deterministic": det, "ai_review": None}
+    valid_ids = {c.id for c in clauses}
+    blocker_clause_ids: list[int] = [cid for cid in det.get("blocker_clause_ids") or [] if cid in valid_ids]
+    checks: dict[str, Any] = {"deterministic": det, "ai_review": None, "blocker_clause_ids": blocker_clause_ids}
 
     if not clauses:
         return QualityGateReport(
@@ -246,12 +370,13 @@ def evaluate_publish_gate(
             blockers=["成片没有任何有效口播内容"],
             warnings=warnings,
             checks=checks,
+            blocker_clause_ids=[],
         )
 
     score = 90 if det["passed"] else 40
     if not skip_ai_review:
         script_lines = "\n".join(
-            f"[{c.id}] ({(c.target_start or 0.0):.1f}s-{(c.target_end or c.duration):.1f}s) {c.display_text}"
+            f"[{c.id}] ({(c.target_start or 0.0):.1f}s-{(c.target_end or c.duration):.1f}s) {to_simplified(c.display_text)}"
             for c in clauses
         )
         prompt = (
@@ -259,9 +384,22 @@ def evaluate_publish_gate(
             "请对以下成片完整字幕做【4 项上线终检】：\n"
             "1. hook_ok：前 3 秒开头是否有明确吸引力/痛点反差，不突兀不无聊；\n"
             "2. single_product_ok：全程是否只讲同一主品，无串品干扰；\n"
-            "3. fluency_ok：无半截残句、无明显口水复读；\n"
-            "4. compliance_ok：0 隐性报价/尺码/库存/复刻/大牌擦边/直播场控风险。\n"
-            "给出总分 score（0-100）、必须修改的 blockers 列表与轻微建议 warnings 列表。\n\n"
+            "3. fluency_ok：无半截残句、无异常截断、无连续 3 遍车轱辘复读；\n"
+            "4. compliance_ok：0 明确大牌侵权/原版大货对比/价格报价/尺码库存/场控催单风险。\n\n"
+            "【Blocker vs Warning 严格校准边界（必须遵守）】\n"
+            "● 真正 Blocker（必须一票否决，写进 blockers 并把对应子句数字 ID 填入 blocker_clause_ids）：\n"
+            "  - 明确大牌名侵权（如香奈儿/Chanel、迪奥/Dior、爱马仕/Hermes、普拉达/Prada、MiuMiu、古驰、LV、施华洛世奇等）；\n"
+            "  - 原版/大货/打版/复刻/1比1/高仿/品牌定制对比；\n"
+            "  - 价格/报价/金额数字/折扣/满减；\n"
+            "  - 尺码（S/M/L/28码等）/库存/余量/加单/翻单/发货期/慎拍/直播场控催单；\n"
+            "  - 明显串品（脱离主品推销另一件衣服）；\n"
+            "  - 明显半截残句、异常截断、或连续 3 遍以上车轱辘复读。\n"
+            "● 绝不能判为 Blocker（严禁因这些词扣分至 85 分以下，最多在 warnings 轻提或直接忽略）：\n"
+            "  - 抖音女装行业通用风格与质感词：小香风、莫兰迪、老钱风、高奢 / 高奢感、出口级别、奥地利钻 / 水钻、精纺羊毛、百分百羊毛；\n"
+            "  - 常见带货口播表达与网感词：显瘦 / 巨显瘦、完全不扎、不扎、很高级、板正、万元级别、专柜无压力、姐妹们 / 宝贝们、给到夯、漂亮饭、白牛等；\n"
+            "  - 客观身材参数（身高1米6、体重102斤、臀围92等）和面料客观参数（门幅1米08、用量2米9等）。\n"
+            "● 评分标准：只要不存在上述真正 Blocker，且开头有吸引力、单品聚焦、语句顺畅，请给 score >= 88、blockers=[]、blocker_clause_ids=[]（绿灯放行）；\n"
+            "  若存在真正 Blocker，必须在 blocker_clause_ids 中精准返回导致阻塞的具体子句 ID（来自每行方括号 [id]），以便系统自动剔除自愈！\n\n"
             f"成片文案：\n{script_lines}"
         )
         try:
@@ -275,14 +413,27 @@ def evaluate_publish_gate(
             )
             checks["ai_review"] = ai_data
             score = int(ai_data.get("score", score))
+            ai_blockers: list[str] = []
             for b in ai_data.get("blockers") or []:
                 b_str = str(b).strip()
-                if b_str and b_str not in blockers:
-                    blockers.append(b_str)
+                if b_str:
+                    ai_blockers.append(b_str)
+                    if b_str not in blockers:
+                        blockers.append(b_str)
             for w in ai_data.get("warnings") or []:
                 w_str = str(w).strip()
                 if w_str and w_str not in warnings:
                     warnings.append(w_str)
+            for raw_cid in ai_data.get("blocker_clause_ids") or []:
+                try:
+                    cid = int(raw_cid)
+                except (TypeError, ValueError):
+                    continue
+                if cid in valid_ids and cid not in blocker_clause_ids:
+                    blocker_clause_ids.append(cid)
+            for cid in _extract_clause_ids_from_messages(ai_blockers, valid_ids):
+                if cid not in blocker_clause_ids:
+                    blocker_clause_ids.append(cid)
             if ai_data.get("compliance_ok") is False and not any("合规" in b for b in blockers):
                 blockers.append("AI 总检发现隐性合规风险")
             if ai_data.get("single_product_ok") is False and not any("串品" in b for b in blockers):
@@ -291,6 +442,7 @@ def evaluate_publish_gate(
             warnings.append(f"AI 总检调用失败，降级为黄灯复核：{exc}")
             score = min(score, 80)
 
+    checks["blocker_clause_ids"] = list(blocker_clause_ids)
     if blockers:
         score = min(score, 79)
 
@@ -301,4 +453,5 @@ def evaluate_publish_gate(
         blockers=blockers,
         warnings=warnings,
         checks=checks,
+        blocker_clause_ids=blocker_clause_ids,
     )
