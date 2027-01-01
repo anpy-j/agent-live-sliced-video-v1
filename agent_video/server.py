@@ -344,7 +344,11 @@ class Application:
         elif target_seconds_str:
             target_seconds = target_seconds_str
         else:
-            target_seconds = PRO_CUT_DEFAULT_TARGET_STR if version == "pro_cut" else "70-90"
+            target_seconds = (
+                PRO_CUT_DEFAULT_TARGET_STR
+                if version in {"pro_cut", "direct_publish"}
+                else "70-90"
+            )
         raw_export = payload.get("export_dir")
         if raw_export is None or not str(raw_export).strip():
             raw_export = self.store.get_setting("export_dir")
@@ -352,10 +356,12 @@ class Application:
         if export_dir:
             self.store.set_setting("export_dir", export_dir)
         product_name = str(payload.get("product_name") or "").strip()[:60] or None
-        if version == "clean_cut":
+        if version in {"clean_cut", "draft_clean"}:
             export_mode = "merge"
             if target_min is None and target_max is None and not target_seconds_str:
                 target_seconds = ""
+        elif version == "direct_publish":
+            export_mode = "merge"
         else:
             export_mode = str(payload.get("export_mode") or "merge").strip().lower()
             if export_mode not in {"merge", "segments"}:
@@ -437,7 +443,11 @@ class Application:
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"目标时长格式错误: {exc}") from exc
             else:
-                target_seconds = target_seconds_str or (PRO_CUT_DEFAULT_TARGET_STR if version == "pro_cut" else "70-90")
+                target_seconds = target_seconds_str or (
+                    PRO_CUT_DEFAULT_TARGET_STR
+                    if version in {"pro_cut", "direct_publish"}
+                    else "70-90"
+                )
 
         raw_export = payload.get("export_dir")
         if raw_export is None or not str(raw_export).strip():
@@ -447,9 +457,11 @@ class Application:
             self.store.set_setting("export_dir", export_dir)
         product_name = (None if job_type == "remix" else
                         (str(payload.get("product_name") or "").strip()[:60] or None))
-        if version == "clean_cut":
+        if version in {"clean_cut", "draft_clean"}:
             export_mode = "merge"
             target_seconds = ""
+        elif version == "direct_publish":
+            export_mode = "merge"
         else:
             export_mode = str(payload.get("export_mode") or "merge").strip().lower()
             if export_mode not in {"merge", "segments"}:
@@ -578,7 +590,15 @@ class Application:
             pro_cut_title = next_available_title(
                 draft["name"], titles, export_dir, pipeline_version="pro_cut"
             )
+            draft_clean_title = next_available_title(
+                draft["name"], titles, export_dir, pipeline_version="draft_clean"
+            )
+            direct_publish_title = next_available_title(
+                draft["name"], titles, export_dir, pipeline_version="direct_publish"
+            )
             draft["suggested_titles"] = {
+                "direct_publish": direct_publish_title,
+                "draft_clean": draft_clean_title,
                 "v1": v1_title,
                 "pro_cut": pro_cut_title,
                 "v2": plain_title,
@@ -605,8 +625,10 @@ class Application:
         return {
             "drafts": drafts,
             "folders": library["folders"],
-            "pipeline_versions": ["v1", "pro_cut", "v2", "v3", "clean_cut"],
-            "default_pipeline_version": "v1",
+            "pipeline_versions": [
+                "direct_publish", "draft_clean", "v1", "pro_cut", "v2", "v3", "clean_cut"
+            ],
+            "default_pipeline_version": "direct_publish",
             "defaults": {
                 "target_min": 120,
                 "target_max": 180,
@@ -689,7 +711,83 @@ class Application:
 
     def deliverable_info(self, job: dict[str, Any]) -> dict[str, Any]:
         """成片输出目录与产物清单。"""
+        version = str(job.get("pipeline_version") or "v1")
         workspace = Path(str(job.get("workspace") or ""))
+        if version in {"draft_clean", "direct_publish"}:
+            lite_result = self._read_workspace_json(workspace / "lite_result.json")
+            qc_gate = self._read_workspace_json(workspace / "qc_gate.json") or lite_result.get("quality_gate")
+            draft_info = lite_result.get("draft_info") or {}
+            draft_dir = str(draft_info.get("draft_dir") or "")
+            draft_name = str(draft_info.get("draft_name") or "")
+            overlays = lite_result.get("overlays") or []
+            output_mp4 = str(lite_result.get("output_mp4") or "")
+            mp4_exists = bool(output_mp4 and Path(output_mp4).is_file())
+            artifacts = list(job.get("artifacts") or [])
+            if not artifacts and job.get("id"):
+                full_job = self.store.get_job(str(job["id"]))
+                artifacts = list((full_job or {}).get("artifacts") or [])
+            mp4_artifact_id: str | None = None
+            if output_mp4:
+                norm_mp4 = os.path.normcase(str(Path(output_mp4).resolve())) if Path(output_mp4).exists() else ""
+                for art in artifacts:
+                    if art.get("kind") == "video":
+                        art_path = str(art.get("path") or "")
+                        if norm_mp4 and art_path and os.path.normcase(art_path) == norm_mp4:
+                            mp4_artifact_id = str(art["id"])
+                            break
+            if mp4_artifact_id is None:
+                for art in artifacts:
+                    if art.get("kind") == "video" and "导出" not in str(art.get("title") or ""):
+                        mp4_artifact_id = str(art["id"])
+                        break
+            if mp4_artifact_id is None:
+                for art in artifacts:
+                    if art.get("kind") == "video":
+                        mp4_artifact_id = str(art["id"])
+                        break
+            export_value = str(job.get("export_dir") or "").strip()
+            export_folder = Path(export_value).expanduser() if export_value else None
+            exported = (
+                sorted(export_folder.glob("*.mp4"), key=lambda path: (path.stat().st_mtime_ns, path.name))
+                if export_folder and export_folder.is_dir() else []
+            )
+            qc_summary: dict[str, Any] | None = None
+            if isinstance(qc_gate, dict) and qc_gate:
+                qc_summary = {
+                    "status": str(qc_gate.get("status") or ""),
+                    "passed": bool(qc_gate.get("passed", qc_gate.get("status") == "green")),
+                    "score": int(qc_gate.get("score") or 0),
+                    "blockers": list(qc_gate.get("blockers") or []),
+                    "warnings": list(qc_gate.get("warnings") or []),
+                    "checks": dict(qc_gate.get("checks") or {}),
+                }
+            return {
+                "folder": str(workspace),
+                "exists": mp4_exists or bool(draft_dir and Path(draft_dir).is_dir()),
+                "output": output_mp4,
+                "export_folder": str(export_folder) if export_folder else "",
+                "exported": [
+                    {"title": f"直发成片（导出）· {path.name}", "path": str(path), "kind": "video"}
+                    for path in reversed(exported)
+                ],
+                "deliverables": (
+                    [{"title": f"直发成片 · {Path(output_mp4).name}", "path": output_mp4, "kind": "video"}]
+                    if mp4_exists else []
+                ),
+                "jianying_draft_dir": draft_dir,
+                "jianying_draft_name": draft_name,
+                "draft_info": draft_info or None,
+                "qc_gate": qc_summary,
+                "broll_count": len(overlays),
+                "mp4_artifact_id": mp4_artifact_id,
+                "lite_status": str(lite_result.get("status") or ""),
+                "main_product": str(lite_result.get("main_product") or ""),
+                "cache_source": str(lite_result.get("cache_source") or ""),
+                "duration_seconds": float(lite_result.get("duration_seconds") or 0.0),
+                "output_srt": str(lite_result.get("output_srt") or ""),
+                "output_txt": str(lite_result.get("output_txt") or ""),
+                "warnings": list(lite_result.get("warnings") or []),
+            }
         folder = workspace / "deliverables"
         outputs = sorted(folder.glob("*.mp4"),
                          key=lambda path: (path.stat().st_mtime_ns, path.name)) \
@@ -731,6 +829,74 @@ class Application:
             raise KeyError("任务不存在")
         version = str(job.get("pipeline_version") or "v1")
         workspace = Path(str(job.get("workspace") or ""))
+        if version in {"draft_clean", "direct_publish"}:
+            lite_result = self._read_workspace_json(workspace / "lite_result.json")
+            qc_gate = self._read_workspace_json(workspace / "qc_gate.json") or lite_result.get("quality_gate")
+            spans = list(lite_result.get("spans") or [])
+            overlays = list(lite_result.get("overlays") or [])
+            metadata = lite_result.get("metadata") if isinstance(lite_result.get("metadata"), dict) else {}
+            corrections = list(metadata.get("corrections") or [])
+            clauses = []
+            order_idx = 0
+            for sp in spans:
+                if not isinstance(sp, dict):
+                    continue
+                for cl in sp.get("clauses") or []:
+                    if not isinstance(cl, dict):
+                        continue
+                    order_idx += 1
+                    text = str(cl.get("text") or "")
+                    corrected = str(cl.get("corrected_text") or "")
+                    display = str(cl.get("display_text") or corrected or text)
+                    clauses.append({
+                        "id": cl.get("id"),
+                        "start": round(float(cl.get("start") or 0), 3),
+                        "end": round(float(cl.get("end") or 0), 3),
+                        "target_start": cl.get("target_start"),
+                        "target_end": cl.get("target_end"),
+                        "text": display,
+                        "raw_text": text,
+                        "corrected_text": corrected,
+                        "s2_usable": True,
+                        "s2_reason": "",
+                        "s3_judged": True,
+                        "usable": True,
+                        "reason": str(cl.get("reason") or ""),
+                        "s4_selected": True,
+                        "order": cl.get("order") if cl.get("order") is not None else order_idx,
+                        "category": str(cl.get("role") or ""),
+                        "role": str(cl.get("role") or ""),
+                        "duplicate_of": None,
+                    })
+            total_clauses = int(lite_result.get("total_clauses") or len(clauses))
+            selected_count = int(lite_result.get("selected_clauses") or len(clauses))
+            return {
+                "job_id": job_id,
+                "job_type": str(job.get("job_type") or "direct"),
+                "pipeline_version": version,
+                "ready": bool(lite_result),
+                "main_product": str(lite_result.get("main_product") or ""),
+                "counts": {
+                    "total": total_clauses,
+                    "selected": selected_count,
+                    "s2_passed": selected_count,
+                    "s2_rejected": max(0, total_clauses - selected_count),
+                    "usable": selected_count,
+                    "rejected_by_s3": max(0, total_clauses - selected_count),
+                    "s3_pending": 0,
+                    "s4_selected": selected_count,
+                    "s4_rejected": 0,
+                    "broll_count": len(overlays),
+                    "corrections_count": len(corrections),
+                },
+                "clauses": clauses,
+                "spans": spans,
+                "overlays": overlays,
+                "corrections": corrections,
+                "qc_gate": qc_gate if isinstance(qc_gate, dict) and qc_gate else None,
+                "draft_info": lite_result.get("draft_info") or None,
+                "warnings": list(lite_result.get("warnings") or []),
+            }
         timeline = self._read_workspace_json(workspace / "timeline.json")
         if version == "v2":
             timeline = self._read_workspace_json(workspace / "v2" / "clauses.judged.json") or timeline
@@ -851,24 +1017,32 @@ class Application:
             "clauses": clauses,
         }
 
-    def open_deliverable_folder(self, job_id: str) -> dict[str, Any]:
-        """在系统文件管理器中打开任务成片文件夹；路径只从任务记录推导。"""
+    def open_deliverable_folder(self, job_id: str, *, target: str | None = None) -> dict[str, Any]:
+        """在系统文件管理器中打开任务成片或剪映草稿文件夹；路径只从任务记录推导。"""
         job = self.store.get_job(job_id)
         if not job:
             raise ValueError("任务不存在")
         info = self.deliverable_info(job)
-        folder = Path(info["export_folder"] or info["folder"])
-        if not folder.is_dir():
-            folder = Path(info["folder"])
-        if not folder.is_dir():
-            raise ValueError(f"成片文件夹尚未生成: {folder}")
+        if target == "draft":
+            draft_dir = str(info.get("jianying_draft_dir") or "").strip()
+            if not draft_dir:
+                raise ValueError("剪映草稿目录尚未生成")
+            folder = Path(draft_dir)
+            if not folder.is_dir():
+                raise ValueError(f"剪映草稿目录不存在: {folder}")
+        else:
+            folder = Path(info["export_folder"] or info["folder"])
+            if not folder.is_dir():
+                folder = Path(info["folder"])
+            if not folder.is_dir():
+                raise ValueError(f"成片文件夹尚未生成: {folder}")
         if sys.platform == "win32":
             os.startfile(str(folder))  # type: ignore[attr-defined]  # noqa: S606
         elif sys.platform == "darwin":
             subprocess.run(["open", str(folder)], check=False, timeout=30)
         else:
             subprocess.run(["xdg-open", str(folder)], check=False, timeout=30)
-        return {"opened": True, "folder": str(folder)}
+        return {"opened": True, "folder": str(folder), "target": target or "deliverable"}
 
     def _pick_file_macos(self, kind: str = "video") -> dict[str, Any]:
         if kind == "dir":
@@ -1826,7 +2000,8 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "delivered":
                         return self.json_response({"delivered": self.app.runner.mark_delivered(job_id)})
                     if action == "open-folder":
-                        return self.json_response(self.app.open_deliverable_folder(job_id))
+                        target = str(payload.get("target") or "").strip().lower() or None
+                        return self.json_response(self.app.open_deliverable_folder(job_id, target=target))
                     if action == "rerun-stage":
                         stage_id = str(payload.get("stage_id") or "")
                         self.app.runner.rerun_stage(

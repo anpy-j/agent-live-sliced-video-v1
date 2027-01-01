@@ -24,7 +24,11 @@ STAGE_DEFINITIONS = [
     ("render", "渲染成片", 100),
 ]
 
-_LEAN_STAGE_IDS = {stage_id for stage_id, _, _ in STAGE_DEFINITIONS} | {"review"} | PLUGIN_IDS
+_LEAN_STAGE_IDS = (
+    {stage_id for stage_id, _, _ in STAGE_DEFINITIONS}
+    | {"review", "clean", "draft", "story", "vision", "gate", "deliver"}
+    | PLUGIN_IDS
+)
 
 # 旧管线遗留在 jobs 表里的独占列；出现即代表磁盘上是旧 schema。
 _LEGACY_JOB_COLUMNS = {
@@ -241,7 +245,7 @@ class Store:
         stage_definitions = extend_stages(stage_definitions, plugin_cfg, pipeline_version, job_type)
         job_id = f"job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         now = utc_now()
-        first_stage = STAGE_DEFINITIONS[0][0]
+        first_stage = stage_definitions[0][0] if stage_definitions else STAGE_DEFINITIONS[0][0]
         meta_json = _json(timeline_meta) if timeline_meta else None
         with self.connect() as con:
             con.execute(
@@ -436,6 +440,10 @@ class Store:
         positions = {s["stage_id"]: s["position"] for s in (job or {}).get("stages", [])}
         if version == "clean_cut":
             allowed = {"filter", "render"}
+        elif version == "draft_clean":
+            allowed = {"asr", "clean", "draft"}
+        elif version == "direct_publish":
+            allowed = {"asr", "story", "vision", "gate", "deliver"}
         else:
             allowed = {"filter", "judge", "order", "render"}
             if version == "v2":
@@ -447,7 +455,13 @@ class Store:
         if stage_id not in allowed:
             raise ValueError(f"不支持单节点重跑：{stage_id}")
         position = positions[stage_id]
-        previous_progress = max((pos for pos in positions.values() if pos < position), default=0)
+        max_position = max(positions.values(), default=100)
+        raw_prev = max((pos for pos in positions.values() if pos < position), default=0)
+        previous_progress = (
+            round(raw_prev * 100 / max_position)
+            if 0 < max_position < 100
+            else raw_prev
+        )
         downstream = [sid for sid, pos in positions.items() if pos >= position]
         placeholders = ",".join("?" for _ in downstream)
         now = utc_now()
@@ -495,10 +509,13 @@ class Store:
     def stage_done(self, job_id: str, stage_id: str, message: str,
                    result: dict[str, Any] | None = None) -> None:
         job = self.get_job(job_id)
-        position = next((s["position"] for s in (job or {}).get("stages", []) if s["stage_id"] == stage_id), 0)
+        stages = (job or {}).get("stages", [])
+        position = next((s["position"] for s in stages if s["stage_id"] == stage_id), 0)
+        max_position = max((s["position"] for s in stages), default=100)
+        progress = round(position * 100 / max_position) if 0 < max_position < 100 else position
         self.update_stage(job_id, stage_id, status="succeeded", progress=1, message=message,
                           finished_at=utc_now(), result=result, error=None)
-        self.update_job(job_id, progress=position)
+        self.update_job(job_id, progress=progress)
         self.add_event(job_id, stage_id, "success", "stage_completed", message, result)
 
     def configure_plugin_stages(self, job_id: str, enabled: bool | dict[str, Any]) -> None:

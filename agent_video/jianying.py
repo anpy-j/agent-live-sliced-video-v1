@@ -261,12 +261,18 @@ def list_jianying_drafts(
 DRAFT_VERSION_SUFFIXES: dict[str, str] = {
     "v1": "V1",
     "pro_cut": "爆款精剪",
+    "draft_clean": "去杂底稿",
+    "direct_publish": "AI直发",
 }
 
-_MANAGED_VERSION_SUFFIX_RE = re.compile(r"(?i)(?:[-_\s]*)(?:v1|爆款精剪)(?:-\d+)?$")
+_MANAGED_VERSION_SUFFIX_RE = re.compile(
+    r"(?i)(?:[-_\s]*)(?:v1|爆款精剪|去杂底稿|ai直发)(?:-\d+)?$"
+)
 _VERSION_TARGET_SUFFIX_RE: dict[str, re.Pattern[str]] = {
     "V1": re.compile(r"(?i)(?:[-_\s]*)v1(?:-\d+)?$"),
     "爆款精剪": re.compile(r"(?:[-_\s]*)爆款精剪(?:-\d+)?$"),
+    "去杂底稿": re.compile(r"(?:[-_\s]*)去杂底稿(?:-\d+)?$"),
+    "AI直发": re.compile(r"(?i)(?:[-_\s]*)ai直发(?:-\d+)?$"),
 }
 
 
@@ -276,6 +282,10 @@ def draft_version_suffix(pipeline_version: object = None) -> str:
     version = str(pipeline_version).strip().lower()
     if version == "pro-cut":
         version = "pro_cut"
+    elif version == "draft-clean":
+        version = "draft_clean"
+    elif version == "direct-publish":
+        version = "direct_publish"
     return DRAFT_VERSION_SUFFIXES.get(version, "")
 
 

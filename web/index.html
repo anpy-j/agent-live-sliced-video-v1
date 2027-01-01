@@ -13,6 +13,35 @@
   <link rel="stylesheet" href="/product.css?v=queue-pagination-1">
   <link rel="stylesheet" href="/vocab-sanctum.css?v=vocab-sanctum-1">
   <link rel="stylesheet" href="/cinematic.css?v=cinematic-3">
+  <style>
+    .pipeline-legacy-wrap{display:inline-flex;align-items:center;position:relative}
+    .pipeline-legacy-trigger{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+    .pipeline-legacy-trigger[aria-pressed="true"]{border-color:rgba(95,240,214,.48);color:#fff;background:rgba(95,240,214,.14)}
+    .pipeline-legacy-menu button[aria-checked="true"]{color:var(--accent,#5ff0d6);font-weight:600}
+    .pipeline-legacy-details{margin-top:8px;border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:8px 12px;background:rgba(8,14,27,.45)}
+    .pipeline-legacy-details summary{cursor:pointer;font-size:12px;color:var(--text-2,#9fb0c8);user-select:none}
+    .pipeline-legacy-details[open] summary{margin-bottom:10px;color:var(--text-1,#e6eefc)}
+    .pipeline-card[data-pipeline-card="direct_publish"][aria-pressed="true"],
+    .pipeline-card[data-pipeline-card="draft_clean"][aria-pressed="true"]{border-color:rgba(95,240,214,.52);background:linear-gradient(158deg,rgba(95,240,214,.14),rgba(8,16,30,.86));box-shadow:inset 0 0 0 1px rgba(95,240,214,.16),0 18px 40px -26px rgba(47,205,184,.85)}
+    .pipeline-card[data-pipeline-card="draft_clean"] .pipeline-card-glyph{border-color:rgba(111,214,255,.36);background:radial-gradient(circle at 30% 26%,rgba(111,214,255,.22),rgba(9,16,30,.9))}
+    .pipeline-card[data-pipeline-card="draft_clean"] .pipeline-card-top em{border-color:rgba(111,214,255,.3);background:var(--cyan-soft,rgba(111,214,255,.12));color:var(--cyan,#6fd6ff)}
+    .lite-summary-panel{display:grid;gap:14px}
+    .qc-gate-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:12px;border:1px solid rgba(95,240,214,.32);background:rgba(95,240,214,.08)}
+    .qc-gate-bar.yellow{border-color:rgba(242,202,138,.42);background:rgba(242,202,138,.09)}
+    .qc-gate-status{display:inline-flex;align-items:center;gap:8px;font-weight:600;color:#fff}
+    .qc-gate-dot{width:9px;height:9px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.7)}
+    .qc-gate-bar.yellow .qc-gate-dot{background:#f2ca8a;box-shadow:0 0 8px rgba(242,202,138,.7)}
+    .qc-gate-metrics{display:flex;flex-wrap:wrap;gap:14px;font-size:13px;color:var(--text-2,#9fb0c8)}
+    .qc-gate-metrics b{color:#fff;font-weight:600}
+    .qc-gate-reasons{display:grid;gap:6px;font-size:12.5px;margin-top:2px}
+    .qc-gate-reasons .qc-reason-blocker{color:#fda4af}
+    .qc-gate-reasons .qc-reason-warn{color:#f2ca8a}
+    .lite-deliver-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.08);background:rgba(8,14,27,.55)}
+    .lite-draft-meta{display:grid;gap:4px;min-width:0}
+    .lite-draft-meta b{color:#fff;font-size:14px}
+    .lite-draft-meta code{font-size:12px;color:var(--text-2,#9fb0c8);word-break:break-all}
+    .lite-deliver-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  </style>
 </head>
 <body>
   <a class="skip-link" href="#app">跳到主要内容</a>
@@ -85,41 +114,60 @@
             <label class="field">成片名称<input name="title" placeholder="留空则使用素材文件名"><small>最终输出为“成片名称.mp4”；同名成片自动加序号（-1、-2…），不会覆盖已有视频。</small></label>
             <label class="field">剪辑版本
               <select name="pipeline_version" id="directPipelineVersion">
-                <option value="v1" selected>V1 · 经典 AI 剪辑（默认）</option>
-                <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（55–120s 弹性）</option>
-                <option value="v2">V2 · 完整表达编排与验收</option>
-                <option value="v3">V3 · 逐子句 AI 精选</option>
-                <option value="clean_cut">纯净粗剪 · 规则去杂直出（零 AI · 合片 + SRT + TXT）</option>
+                <option value="direct_publish" selected>AI 直发成片 · 音频转写 + 文案校对 + 视觉垫镜 + 质检门（绿灯出 MP4 + 剪映草稿）</option>
+                <option value="draft_clean">AI 去杂底稿 · 语义去杂直写剪映草稿（快速出稿，零渲染耗时）</option>
+                <optgroup label="旧版流程">
+                  <option value="v1">V1 · 经典 AI 剪辑</option>
+                  <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（55–120s 弹性）</option>
+                  <option value="clean_cut">纯净粗剪 · 规则去杂直出（零 AI · 合片 + SRT + TXT）</option>
+                  <option value="v2">V2 · 完整表达编排与验收</option>
+                  <option value="v3">V3 · 逐子句 AI 精选</option>
+                </optgroup>
               </select>
-              <small class="version-select-hint" id="directVersionHint" style="display:none">纯净粗剪跳过 AI，复用 S1/S2 词表去杂与 0.5s 区间合并，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。</small>
+              <small class="version-select-hint" id="directVersionHint" style="display:none">AI 直发成片自动完成转写、文案校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯自动拦截并落剪映草稿供复核。</small>
             </label>
-            <div class="pipeline-cards" id="directPipelineCards" role="group" aria-label="剪辑版本特性一览">
-              <button type="button" class="pipeline-card" data-pipeline-card="v1" data-sync-select="directPipelineVersion">
-                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V1 经典</b><em>默认</em></span>
-                <small>经典 AI 剪辑主线</small>
-                <span class="pipeline-card-tags"><i>句单元</i><i>时长约束</i></span>
+            <div class="pipeline-cards" id="directPipelineCards" role="group" aria-label="推荐剪辑版本">
+              <button type="button" class="pipeline-card" data-pipeline-card="direct_publish" data-sync-select="directPipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 直发成片</b><em>推荐</em></span>
+                <small>文案校对 + 静音垫镜 + 发布质检门</small>
+                <span class="pipeline-card-tags"><i>55–120s</i><i>绿灯直发</i><i>剪映草稿</i></span>
               </button>
-              <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="directPipelineVersion">
-                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b><em>推荐</em></span>
-                <small>三洗漏斗 + 去重后处理</small>
-                <span class="pipeline-card-tags"><i>55–120s</i><i>共享缓存</i><i>防撞车</i></span>
-              </button>
-              <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="directPipelineVersion">
-                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
-                <small>规则去杂直出，最快出片</small>
-                <span class="pipeline-card-tags"><i>规则去杂</i><i>SRT</i><i>TXT</i></span>
-              </button>
-              <button type="button" class="pipeline-card" data-pipeline-card="v2" data-sync-select="directPipelineVersion">
-                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V2 编排</b></span>
-                <small>完整表达编排与成片验收</small>
-                <span class="pipeline-card-tags"><i>表达编排</i><i>验收</i></span>
-              </button>
-              <button type="button" class="pipeline-card" data-pipeline-card="v3" data-sync-select="directPipelineVersion">
-                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V3 逐句</b></span>
-                <small>逐子句 AI 精选，软时长目标</small>
-                <span class="pipeline-card-tags"><i>逐子句</i><i>软时长</i></span>
+              <button type="button" class="pipeline-card" data-pipeline-card="draft_clean" data-sync-select="directPipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 去杂底稿</b><em>快出稿</em></span>
+                <small>AI 语义去杂，直写剪映可编辑草稿</small>
+                <span class="pipeline-card-tags"><i>原片直连</i><i>无损去杂</i><i>剪映底稿</i></span>
               </button>
             </div>
+            <details class="pipeline-legacy-details" id="directLegacyDetails">
+              <summary>旧版链路（V1 / 爆款精剪 / 纯净粗剪 / V2 / V3）</summary>
+              <div class="pipeline-cards" role="group" aria-label="旧版剪辑版本">
+                <button type="button" class="pipeline-card" data-pipeline-card="v1" data-sync-select="directPipelineVersion">
+                  <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V1 经典</b></span>
+                  <small>经典 AI 剪辑主线</small>
+                  <span class="pipeline-card-tags"><i>句单元</i><i>时长约束</i></span>
+                </button>
+                <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="directPipelineVersion">
+                  <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b></span>
+                  <small>三洗漏斗 + 去重后处理</small>
+                  <span class="pipeline-card-tags"><i>55–120s</i><i>共享缓存</i><i>防撞车</i></span>
+                </button>
+                <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="directPipelineVersion">
+                  <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
+                  <small>规则去杂直出，最快出片</small>
+                  <span class="pipeline-card-tags"><i>规则去杂</i><i>SRT</i><i>TXT</i></span>
+                </button>
+                <button type="button" class="pipeline-card" data-pipeline-card="v2" data-sync-select="directPipelineVersion">
+                  <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V2 编排</b></span>
+                  <small>完整表达编排与成片验收</small>
+                  <span class="pipeline-card-tags"><i>表达编排</i><i>验收</i></span>
+                </button>
+                <button type="button" class="pipeline-card" data-pipeline-card="v3" data-sync-select="directPipelineVersion">
+                  <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V3 逐句</b></span>
+                  <small>逐子句 AI 精选，软时长目标</small>
+                  <span class="pipeline-card-tags"><i>逐子句</i><i>软时长</i></span>
+                </button>
+              </div>
+            </details>
             <label class="field" id="directProductField">商品名称<input name="product_name" placeholder="本次要剪辑的商品，如：毛衣、裤子（可留空）"><small>用于判定主商品：主推其它商品的句子会被剔除，把该商品当搭配/对比的会保留。</small></label>
             <label class="field" id="directExportModeField">输出形态
               <select name="export_mode">
@@ -138,19 +186,19 @@
             <div class="range-inputs">
               <label class="field">
                 <span class="field-label">最短时长（秒）</span>
-                <input type="number" name="target_min" min="10" max="600" step="1" value="70">
+                <input type="number" name="target_min" min="10" max="600" step="1" value="55">
               </label>
               <span class="range-sep">至</span>
               <label class="field">
                 <span class="field-label">最长时长（秒）</span>
-                <input type="number" name="target_max" min="15" max="600" step="1" value="90">
+                <input type="number" name="target_max" min="15" max="600" step="1" value="120">
               </label>
             </div>
             <div class="duration-presets" id="durationPresets">
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
-              <button type="button" class="preset-chip active" data-min="70" data-max="90">70–90s 默认</button>
+              <button type="button" class="preset-chip active" data-min="55" data-max="120">55–120s 直发/精剪</button>
+              <button type="button" class="preset-chip" data-min="70" data-max="90">70–90s 经典</button>
               <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>
-              <button type="button" class="preset-chip" data-min="55" data-max="120">55–120s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="120" data-max="180">120–180s 深度</button>
             </div>
             <small class="field-hint">AI 精选编排（S4）会通读初筛候选，剔除无效话术，选择完整表达并编成连贯成片；有效内容不足时按实际时长输出。</small>
@@ -172,41 +220,60 @@
           <label class="field">成片名称<input name="timeline_title" id="timelineTitleInput" placeholder="留空则使用时间线标题（如：F家限定 / 时间线01）"><small id="timelineTitleHint">最终输出为“成片名称.mp4”。</small></label>
           <label class="field" id="timelineVersionField">剪辑版本
             <select name="timeline_pipeline_version" id="timelinePipelineVersion">
-              <option value="v1" selected>V1 · 经典 AI 剪辑（默认）</option>
-              <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（55–120s 弹性）</option>
-              <option value="v2">V2 · 完整表达编排与验收</option>
-              <option value="v3">V3 · 逐子句 AI 精选</option>
-              <option value="clean_cut">纯净粗剪 · 规则去杂直出（零 AI · 合片 + SRT + TXT）</option>
+              <option value="direct_publish" selected>AI 直发成片 · 音频转写 + 文案校对 + 视觉垫镜 + 质检门（绿灯出 MP4 + 剪映草稿）</option>
+              <option value="draft_clean">AI 去杂底稿 · 语义去杂直写剪映草稿（快速出稿，零渲染耗时）</option>
+              <optgroup label="旧版流程">
+                <option value="v1">V1 · 经典 AI 剪辑</option>
+                <option value="pro_cut">爆款精剪 · 三洗漏斗 + 共享缓存 + 去重后处理（55–120s 弹性）</option>
+                <option value="clean_cut">纯净粗剪 · 规则去杂直出（零 AI · 合片 + SRT + TXT）</option>
+                <option value="v2">V2 · 完整表达编排与验收</option>
+                <option value="v3">V3 · 逐子句 AI 精选</option>
+              </optgroup>
             </select>
-            <small class="version-select-hint" id="timelineVersionHint" style="display:none">纯净粗剪跳过 AI，与 V1 共享 S1 转写缓存，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。</small>
+            <small class="version-select-hint" id="timelineVersionHint" style="display:none">AI 直发成片自动完成转写、文案校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯自动拦截并落剪映草稿供复核。</small>
           </label>
-          <div class="pipeline-cards" id="timelinePipelineCards" role="group" aria-label="剪辑版本特性一览">
-            <button type="button" class="pipeline-card" data-pipeline-card="v1" data-sync-select="timelinePipelineVersion">
-              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V1 经典</b><em>默认</em></span>
-              <small>经典 AI 剪辑主线</small>
-              <span class="pipeline-card-tags"><i>句单元</i><i>时长约束</i></span>
+          <div class="pipeline-cards" id="timelinePipelineCards" role="group" aria-label="推荐剪辑版本">
+            <button type="button" class="pipeline-card" data-pipeline-card="direct_publish" data-sync-select="timelinePipelineVersion">
+              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 直发成片</b><em>推荐</em></span>
+              <small>文案校对 + 静音垫镜 + 发布质检门</small>
+              <span class="pipeline-card-tags"><i>55–120s</i><i>绿灯直发</i><i>剪映草稿</i></span>
             </button>
-            <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="timelinePipelineVersion">
-              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b><em>推荐</em></span>
-              <small>三洗漏斗 + 去重后处理</small>
-              <span class="pipeline-card-tags"><i>55–120s</i><i>共享缓存</i><i>防撞车</i></span>
-            </button>
-            <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="timelinePipelineVersion">
-              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
-              <small>复用时间线，规则直出</small>
-              <span class="pipeline-card-tags"><i>规则去杂</i><i>SRT</i><i>TXT</i></span>
-            </button>
-            <button type="button" class="pipeline-card" data-pipeline-card="v2" data-sync-select="timelinePipelineVersion">
-              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V2 编排</b></span>
-              <small>完整表达编排与成片验收</small>
-              <span class="pipeline-card-tags"><i>表达编排</i><i>验收</i></span>
-            </button>
-            <button type="button" class="pipeline-card" data-pipeline-card="v3" data-sync-select="timelinePipelineVersion">
-              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V3 逐句</b></span>
-              <small>逐子句 AI 精选，软时长目标</small>
-              <span class="pipeline-card-tags"><i>逐子句</i><i>软时长</i></span>
+            <button type="button" class="pipeline-card" data-pipeline-card="draft_clean" data-sync-select="timelinePipelineVersion">
+              <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 去杂底稿</b><em>快出稿</em></span>
+              <small>AI 语义去杂，直写剪映可编辑草稿</small>
+              <span class="pipeline-card-tags"><i>原片直连</i><i>无损去杂</i><i>剪映底稿</i></span>
             </button>
           </div>
+          <details class="pipeline-legacy-details" id="timelineLegacyDetails">
+            <summary>旧版链路（V1 / 爆款精剪 / 纯净粗剪 / V2 / V3）</summary>
+            <div class="pipeline-cards" role="group" aria-label="旧版剪辑版本">
+              <button type="button" class="pipeline-card" data-pipeline-card="v1" data-sync-select="timelinePipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V1 经典</b></span>
+                <small>经典 AI 剪辑主线</small>
+                <span class="pipeline-card-tags"><i>句单元</i><i>时长约束</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="pro_cut" data-sync-select="timelinePipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>爆款精剪</b></span>
+                <small>三洗漏斗 + 去重后处理</small>
+                <span class="pipeline-card-tags"><i>55–120s</i><i>共享缓存</i><i>防撞车</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="clean_cut" data-sync-select="timelinePipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>纯净粗剪</b><em>零 AI</em></span>
+                <small>复用时间线，规则直出</small>
+                <span class="pipeline-card-tags"><i>规则去杂</i><i>SRT</i><i>TXT</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="v2" data-sync-select="timelinePipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V2 编排</b></span>
+                <small>完整表达编排与成片验收</small>
+                <span class="pipeline-card-tags"><i>表达编排</i><i>验收</i></span>
+              </button>
+              <button type="button" class="pipeline-card" data-pipeline-card="v3" data-sync-select="timelinePipelineVersion">
+                <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>V3 逐句</b></span>
+                <small>逐子句 AI 精选，软时长目标</small>
+                <span class="pipeline-card-tags"><i>逐子句</i><i>软时长</i></span>
+              </button>
+            </div>
+          </details>
           <label class="field" id="timelineProductField">商品名称<input name="timeline_product_name" placeholder="本次要剪辑的商品，如：毛衣、裤子（可留空）"><small>与原素材方式相同，用于 AI 判断主商品并过滤跑题内容。</small></label>
           <label class="field" id="timelineExportModeField">输出形态
             <select name="timeline_export_mode">
@@ -222,15 +289,15 @@
           <div id="timelineDurationSection" style="display:grid;gap:1rem">
             <header class="section-head"><i>2</i><div><b>目标时长范围</b><small>AI 从剪映保留的虚拟时间线中精选出的最终成片总时长</small></div></header>
             <div class="range-inputs">
-              <label class="field"><span class="field-label">最短时长（秒）</span><input type="number" name="timeline_target_min" min="10" max="600" step="1" value="70"></label>
+              <label class="field"><span class="field-label">最短时长（秒）</span><input type="number" name="timeline_target_min" min="10" max="600" step="1" value="55"></label>
               <span class="range-sep">至</span>
-              <label class="field"><span class="field-label">最长时长（秒）</span><input type="number" name="timeline_target_max" min="15" max="600" step="1" value="90"></label>
+              <label class="field"><span class="field-label">最长时长（秒）</span><input type="number" name="timeline_target_max" min="15" max="600" step="1" value="120"></label>
             </div>
             <div class="duration-presets" id="timelineDurationPresets">
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
-              <button type="button" class="preset-chip active" data-min="70" data-max="90">70–90s 默认</button>
+              <button type="button" class="preset-chip active" data-min="55" data-max="120">55–120s 直发/精剪</button>
+              <button type="button" class="preset-chip" data-min="70" data-max="90">70–90s 经典</button>
               <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>
-              <button type="button" class="preset-chip" data-min="55" data-max="120">55–120s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="120" data-max="180">120–180s 深度</button>
             </div>
             <small class="field-hint">这里控制的是最终 AI 成片时长，不是剪映草稿本身的 30–60 分钟时长。</small>
@@ -269,7 +336,7 @@
   <script src="/rules.js?v=order-prune-1"></script>
   <script src="/vocab-sanctum.js?v=vocab-sanctum-1" defer></script>
   <script src="/review.js?v=review-4" defer></script>
-  <script src="/app.js?v=review-1" defer></script>
+  <script src="/app.js?v=lite-1" defer></script>
   <script src="/cinematic.js?v=cinematic-1" defer></script>
 </body>
 </html>

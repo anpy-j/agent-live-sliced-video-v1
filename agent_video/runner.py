@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .db import Store, utc_now, STAGE_DEFINITIONS
-from .pipeline_versions import PRO_CUT_DEFAULT_TARGET, stages_for
+from .pipeline_versions import LITE_VERSIONS, PRO_CUT_DEFAULT_TARGET, stages_for
 from .pipeline_plugins import (
     PLUGIN_IDS, PRUNE_IDS, SEMANTIC_IDS,
     configuration as plugin_configuration, prune_config, semantic_config,
@@ -193,7 +193,12 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
             vt = load_virtual_timeline(vt_file)
 
         remix_config_file = Path(workspace) / "remix_config.json"
-        if vt is not None and only_stage is None and not remix_config_file.is_file() and pipeline_version != "pro_cut":
+        if (
+            vt is not None
+            and only_stage is None
+            and not remix_config_file.is_file()
+            and pipeline_version not in {"pro_cut", *LITE_VERSIONS}
+        ):
             from .s1_cache import prepare
             on_stage("asr", "start", "检查时间线和素材文件，查找可复用的 S1")
             s1_key, s1_reused_from = prepare(Path(workspace), vt, pipeline_version)
@@ -210,6 +215,45 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
                 source, workspace, virtual_timeline=vt, output_stem=output_stem,
                 dedupe_strength=str(remix_config.get("dedupe_strength") or "standard"),
                 on_stage=on_stage)
+        elif pipeline_version in LITE_VERSIONS:
+            from .pipeline_lite.run import run_lite_pipeline
+
+            def lite_on_stage(stage: str, status: str, message: str) -> None:
+                normalized = "start" if status in {"start", "running"} else status
+                on_stage(stage, normalized, message)
+
+            ws_path = Path(workspace)
+            shared_dir = (
+                ws_path.parent.parent / "shared"
+                if ws_path.parent.name == "edits"
+                else ws_path / "_shared"
+            )
+            target_str = (
+                f"{target_seconds[0]:g}-{target_seconds[1]:g}"
+                if target_seconds and len(target_seconds) == 2
+                else "55-120"
+            )
+            project_root_env = os.environ.get("LIVECUT_PROJECT_ROOT", "").strip()
+            postprocess_root = Path(project_root_env) if project_root_env else None
+            provider_env = os.environ.get("PIPELINE_AI_PROVIDER", "").strip() or None
+            model_env = os.environ.get("PIPELINE_AI_MODEL", "").strip() or None
+            lite_source = vt if vt is not None else source
+            lite_result = run_lite_pipeline(
+                lite_source,
+                ws_path,
+                mode=pipeline_version,
+                target_seconds=target_str,
+                output_stem=output_stem,
+                shared_dir=shared_dir,
+                product_hint=product_name or "",
+                postprocess_root=postprocess_root,
+                on_stage=lite_on_stage,
+                provider=provider_env,
+                model=model_env,
+            )
+            manifest = lite_result.to_dict()
+            manifest["pipeline_version"] = pipeline_version
+            manifest["output"] = lite_result.output_mp4 or ""
         elif pipeline_version == "pro_cut":
             from .pipeline_pro_cut.run import run_pipeline as run_pro_cut, run_pipeline_stage as stage_pro_cut
             kwargs = dict(target_seconds=target_seconds, product_name=product_name,
@@ -366,6 +410,10 @@ class JobRunner:
         version = job.get('pipeline_version', 'v1')
         if version == 'clean_cut':
             resume_stages = {'filter', 'render'}
+        elif version == 'draft_clean':
+            resume_stages = {'asr', 'clean', 'draft'}
+        elif version == 'direct_publish':
+            resume_stages = {'asr', 'story', 'vision', 'gate', 'deliver'}
         else:
             resume_stages = {'filter', 'judge', 'order', 'render'}
             if version == 'v1':
@@ -457,6 +505,8 @@ class JobRunner:
                     preserved |= {"v2", "clauses.filtered.json"}
                 if job.get("pipeline_version") == "pro_cut":
                     preserved |= {"pro_cut_config.json"}
+                if job.get("pipeline_version") in LITE_VERSIONS:
+                    preserved |= {"_shared", "s1_asr"}
                 for item in workspace.iterdir():
                     if item.name not in preserved:
                         if item.is_dir():
@@ -504,12 +554,20 @@ class JobRunner:
         is_v2 = version == "v2"
         is_clean_cut = version == "clean_cut"
         is_pro_cut = version == "pro_cut"
-        if is_clean_cut:
+        is_lite = version in LITE_VERSIONS
+        if is_lite:
+            allowed_lite = (
+                {"asr", "clean", "draft"}
+                if version == "draft_clean"
+                else {"asr", "story", "vision", "gate", "deliver"}
+            )
+            if stage_id not in allowed_lite:
+                raise ValueError(f"不支持单节点重跑：{stage_id}")
+        elif is_clean_cut:
             if stage_id not in {"filter", "render"}:
                 raise ValueError("纯净粗剪仅支持重新执行 S2 规则粗筛或渲染")
         elif stage_id not in (
-            {"filter", "judge", "order", "review", "render"} if is_v2 else
-            {"filter", "judge", "order", "render"}
+            {"filter", "judge", "order", "render"} | ({"review"} if is_v2 else set())
             | (PLUGIN_IDS if version == "v1" and job.get("job_type") != "remix"
                else SEMANTIC_IDS if is_pro_cut and job.get("job_type") != "remix"
                else set())
@@ -523,6 +581,13 @@ class JobRunner:
                     raise ValueError("当前任务仍在停止和保存，请稍后重跑，避免同时写入同一任务")
         self._cancelled.discard(job_id)
         workspace = Path(job.get("workspace") or "")
+        if is_lite:
+            for name in ("lite_result.json", "qc_gate.json"):
+                (workspace / name).unlink(missing_ok=True)
+            self._refresh_ai_configuration(job_id, "手动重新执行节点")
+            self.store.prepare_stage_rerun(job_id, stage_id)
+            self._enqueue(job_id, event=False)
+            return
         if is_clean_cut:
             clean_required = {
                 "filter": ("clauses.json", "S1 语音转写与切分"),
@@ -694,7 +759,11 @@ class JobRunner:
         workspace = Path(job["workspace"])
         workspace.mkdir(parents=True, exist_ok=True)
         heartbeat = self._start_heartbeat(job_id)
-        default_target = PRO_CUT_DEFAULT_TARGET if job.get("pipeline_version") == "pro_cut" else (70.0, 90.0)
+        default_target = (
+            PRO_CUT_DEFAULT_TARGET
+            if job.get("pipeline_version") in {"pro_cut", "direct_publish"}
+            else (70.0, 90.0)
+        )
         target_seconds = self._parse_target_seconds(job.get("target_seconds"), default=default_target)
         # 成片重组的语义去重、分类和顺序是一个整体决策；局部重跑会让后续结果失配。
         # 即使历史 UI 留下 run_stage，也按完整重组流程执行一次。
@@ -764,11 +833,11 @@ class JobRunner:
             stage = self._active_stage.get(job_id, "asr")
             self._fail(job_id, stage, f"未预期错误：{exc}")
         else:
-            if only_stage:
+            if only_stage and job.get("pipeline_version") not in LITE_VERSIONS:
                 self._succeed_stage(job_id, workspace, only_stage, manifest, job)
             else:
                 effective_export_mode = (
-                    "merge" if job.get("pipeline_version") == "clean_cut"
+                    "merge" if job.get("pipeline_version") in {"clean_cut", *LITE_VERSIONS}
                     else str(job.get("export_mode") or "merge")
                 )
                 self._succeed(job_id, workspace, manifest, export_dir=job.get("export_dir"),
@@ -971,7 +1040,31 @@ class JobRunner:
                         media: str | None, *, job_id: str | None = None) -> list[Path]:
         folder = Path(export_dir).expanduser()
         folder.mkdir(parents=True, exist_ok=True)
-        is_clean_cut = manifest.get("pipeline_version") == "clean_cut"
+        pipeline_version = manifest.get("pipeline_version")
+        if pipeline_version in LITE_VERSIONS:
+            raw_mp4 = manifest.get("output_mp4") or manifest.get("output") or ""
+            mp4_path = Path(str(raw_mp4)) if raw_mp4 else None
+            if mp4_path and not mp4_path.is_absolute():
+                mp4_path = workspace / mp4_path
+            if not mp4_path or not mp4_path.is_file():
+                # draft_clean 或黄灯拦截无 MP4 时，优雅跳过导出，绝不报错
+                return []
+            target_video = self._export_video(mp4_path, export_dir, stem=output_stem or mp4_path.stem)
+            exported_files = [target_video]
+            for key, suffix in (("output_srt", ".srt"), ("output_txt", ".txt")):
+                raw_sidecar = manifest.get(key)
+                if not raw_sidecar:
+                    continue
+                src_file = Path(str(raw_sidecar))
+                if not src_file.is_absolute():
+                    src_file = workspace / src_file
+                if src_file.is_file():
+                    dest_file = target_video.with_suffix(suffix)
+                    if not dest_file.exists():
+                        shutil.copy2(src_file, dest_file)
+                        exported_files.append(dest_file)
+            return exported_files
+        is_clean_cut = pipeline_version == "clean_cut"
         if export_mode == "segments" and not is_clean_cut:
             segments = manifest.get("segments") or []
             if not segments:
@@ -1027,6 +1120,107 @@ class JobRunner:
                  output_stem: str | None = None, media: str | None = None) -> None:
         if job_id in self._cancelled:
             self._finish(job_id, "cancelled", "任务已取消")
+            return
+        pipeline_version = manifest.get("pipeline_version")
+        if pipeline_version in LITE_VERSIONS:
+            final_stage = "draft" if pipeline_version == "draft_clean" else "deliver"
+            lite_result_path = workspace / "lite_result.json"
+            if lite_result_path.is_file():
+                self.store.add_artifact(
+                    job_id, final_stage, "json", "运行结果摘要", lite_result_path, "application/json"
+                )
+            qc_path_raw = manifest.get("qc_report_path")
+            qc_path = Path(str(qc_path_raw)) if qc_path_raw else (workspace / "qc_gate.json")
+            if qc_path.is_file():
+                self.store.add_artifact(
+                    job_id, "gate", "json", "发布质检门报告", qc_path, "application/json"
+                )
+            srt_raw = manifest.get("output_srt")
+            if srt_raw and Path(str(srt_raw)).is_file():
+                srt_path = Path(str(srt_raw))
+                self.store.add_artifact(
+                    job_id, final_stage, "subtitle", f"SRT 字幕 · {srt_path.name}",
+                    srt_path, "text/plain; charset=utf-8",
+                )
+            txt_raw = manifest.get("output_txt")
+            if txt_raw and Path(str(txt_raw)).is_file():
+                txt_path = Path(str(txt_raw))
+                self.store.add_artifact(
+                    job_id, final_stage, "text", f"口播文案 · {txt_path.name}",
+                    txt_path, "text/plain; charset=utf-8",
+                )
+            mp4_raw = manifest.get("output_mp4") or manifest.get("output")
+            if mp4_raw and Path(str(mp4_raw)).is_file():
+                mp4_path = Path(str(mp4_raw))
+                self.store.add_artifact(
+                    job_id, final_stage, "video", f"直发成片 · {mp4_path.name}",
+                    mp4_path, "video/mp4",
+                )
+            if export_dir:
+                try:
+                    exported = self._export_outputs(
+                        workspace, manifest, export_dir, "merge", output_stem, media, job_id=job_id
+                    )
+                except JobCancelled:
+                    self._finish(job_id, "cancelled", "任务已取消")
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._fail(job_id, final_stage, f"导出到自定义位置失败：{exc}")
+                    return
+                else:
+                    if exported:
+                        for path in exported:
+                            suffix = path.suffix.lower()
+                            if suffix == ".srt":
+                                self.store.add_artifact(
+                                    job_id, final_stage, "subtitle",
+                                    f"SRT 字幕（导出）· {path.name}", path, "text/plain; charset=utf-8",
+                                )
+                            elif suffix == ".txt":
+                                self.store.add_artifact(
+                                    job_id, final_stage, "text",
+                                    f"口播文案（导出）· {path.name}", path, "text/plain; charset=utf-8",
+                                )
+                            else:
+                                self.store.add_artifact(
+                                    job_id, final_stage, "video",
+                                    f"直发成片（导出）· {path.name}", path, "video/mp4",
+                                )
+                        self.store.add_event(
+                            job_id, final_stage, "success", "exported",
+                            f"已导出 {len(exported)} 个文件到 {export_dir}",
+                        )
+            if job_id in self._cancelled:
+                self._finish(job_id, "cancelled", "任务已取消")
+                return
+            draft_info = manifest.get("draft_info") or {}
+            gate = manifest.get("quality_gate") or {}
+            if pipeline_version == "draft_clean":
+                done_msg = f"剪映去杂底稿已生成：{draft_info.get('draft_name') or output_stem or ''}"
+            elif manifest.get("output_mp4"):
+                done_msg = f"绿灯直发完成：{Path(str(manifest['output_mp4'])).name}"
+            else:
+                done_msg = f"黄灯拦截（{gate.get('score', '-')} 分）：已落剪映草稿待人工复核"
+            self.store.stage_done(
+                job_id,
+                final_stage,
+                done_msg,
+                result={
+                    "status": manifest.get("status"),
+                    "draft_dir": draft_info.get("draft_dir"),
+                    "draft_name": draft_info.get("draft_name"),
+                    "output_mp4": manifest.get("output_mp4"),
+                    "qc_status": gate.get("status") if isinstance(gate, dict) else None,
+                    "qc_score": gate.get("score") if isinstance(gate, dict) else None,
+                },
+            )
+            self._pause_requested.discard(job_id)
+            self.store.bump_edit_count(job_id)
+            self.store.update_job(
+                job_id, status="completed", progress=100, run_stage=None,
+                current_stage=final_stage, finished_at=utc_now(), error=None,
+            )
+            self.store.add_event(job_id, final_stage, "success", "job_completed", done_msg, manifest)
             return
         if manifest.get("pipeline_version") == "clean_cut":
             artifacts = [
@@ -1134,6 +1328,15 @@ class JobRunner:
                        result: dict[str, Any], job: dict[str, Any]) -> None:
         if job_id in self._cancelled:
             self._finish(job_id, "cancelled", "任务已取消")
+            return
+        if job.get("pipeline_version") in LITE_VERSIONS:
+            self._succeed(
+                job_id, workspace, result,
+                export_dir=job.get("export_dir"),
+                export_mode="merge",
+                output_stem=str(job.get("title") or "").strip() or None,
+                media=str(job.get("source_path") or ""),
+            )
             return
         # 渲染是最后一个节点：直接按出片收尾（登记产物、导出、交付事件）。
         if stage_id == "render":
