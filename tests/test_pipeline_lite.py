@@ -1049,3 +1049,140 @@ def test_render_direct_publish_segments_mode_ffmpeg_e2e(tmp_path: Path):
     assert rmeta_both["output_mp4"] == str(both_out.resolve()) and both_out.is_file()
     assert Path(rmeta_both["output_segments_dir"]).is_dir() and len(rmeta_both["output_segments"]) == 2
 
+
+# 17. Phase 2.1：低语音空隙加权 + 高清 3 联帧二审自动替补 + 宁缺毋滥放弃垫镜
+def test_vision_broll_phase21_hd_verify_swap_drop_and_low_speech_weighting(tmp_path: Path):
+    from PIL import Image
+    from agent_video.pipeline_lite.vision_broll import (
+        build_broll_hd_strip,
+        remap_overlays_for_healed_spans,
+        select_stratified_broll_intervals,
+        validate_and_build_overlays,
+        verify_and_refine_overlays,
+    )
+
+    # 17a. 低语音占比 / 无口播走秀空隙在同桶内优先级高于密集高速口播
+    all_clauses = [
+        LiteClause(id=0, start=0.0, end=4.0, text="主推开场亮点介绍", source_path="v.mp4", source_start=0.0, source_end=4.0),
+        # [4.0, 9.0] 为 5s 无口播走秀空隙
+        LiteClause(id=1, start=9.0, end=14.0, text="这里是一段非常密集快速不停歇讲解细节的纯口播测试句子字数非常多", source_path="v.mp4", source_start=9.0, source_end=14.0),
+    ]
+    sel_spans = [
+        VideoSpan("A1", "v.mp4", 0.0, 4.0, timeline_start=0.0, timeline_end=4.0, target_start=0.0, target_end=4.0, clauses=[all_clauses[0]])
+    ]
+    buckets = select_stratified_broll_intervals(all_clauses, sel_spans, num_buckets=1)
+    assert buckets and len(buckets[0]) >= 2
+    # 桶内排第 1 的必须是静音走秀空隙 (~4.0..9.0)，排在密集口播 (9.0..14.0) 之前
+    top_iv = buckets[0][0]
+    assert 3.9 <= top_iv[1] <= 4.2 and 8.8 <= top_iv[2] <= 9.1
+
+    # 17b. 构造高清 3 联图并校验尺寸 (360*3 = 1080 宽)
+    dummy_frames = [Image.new("RGB", (360, 640), color=(40 + i * 30, 80, 120)) for i in range(3)]
+    strip = build_broll_hd_strip(dummy_frames, tmp_path / "strip_b1.jpg", label="B1")
+    with Image.open(strip) as im:
+        assert im.size[0] == 1080 and im.size[1] >= 640
+
+    # 17c. 高清二审拦截原首选 B1 后，自动按 standing_full > standing_upper & none > side 顺延替补到 B3（而非 standing_upper 的 B2）
+    spans = [VideoSpan("A1", "a.mp4", 0.0, 4.0, target_start=0.0, target_end=4.0)]
+    b_cands = [
+        {"id": "B1", "source_path": "b.mp4", "source_start": 10.0, "source_end": 14.0},
+        {"id": "B2", "source_path": "b.mp4", "source_start": 20.0, "source_end": 24.0},
+        {"id": "B3", "source_path": "b.mp4", "source_start": 30.0, "source_end": 34.0},
+    ]
+    vr = {
+        "a_slots": [{"id": "A1", "quality": "bad", "reason": "背身"}],
+        "b_candidates": [
+            {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "none", "visual_tag": "转身"},
+            {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_upper", "mouth_visibility": "none", "visual_tag": "上身"},
+            {"id": "B3", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "side", "visual_tag": "全身走动"},
+        ],
+        "assignments": [{"a_id": "A1", "b_id": "B1", "reason": "一审首选"}],
+    }
+    proposed, _ = validate_and_build_overlays(vr, spans, b_cands)
+    assert len(proposed) == 1 and proposed[0].b_candidate_id == "B1"
+
+    frames_map = {b["id"]: dummy_frames for b in b_cands}
+    checked_order: list[str] = []
+
+    def mock_verify_swap(strip_path: Path, prompt: str, cand: dict):
+        bid = cand["id"]
+        checked_order.append(bid)
+        assert strip_path.is_file()
+        if bid == "B1":
+            return {
+                "passed": False,
+                "wearing_main_garment": True,
+                "same_product_same_color": True,
+                "posture": "closeup_face",
+                "mouth_visibility": "clear",
+                "mouth_open_talking": True,
+                "extra_garment_or_hanger": False,
+                "reason": "近景大头正面开口讲话",
+            }
+        return {
+            "passed": True,
+            "wearing_main_garment": True,
+            "same_product_same_color": True,
+            "posture": "standing_full",
+            "mouth_visibility": "side",
+            "mouth_open_talking": False,
+            "extra_garment_or_hanger": False,
+            "reason": "站立全身自然走动，无假口型",
+        }
+
+    refined, diags, hd_warns, hd_rejected = verify_and_refine_overlays(
+        proposed,
+        vr,
+        spans,
+        b_cands,
+        tmp_path / "ws_swap",
+        main_product="测试连衣裙",
+        frames_by_bid=frames_map,
+        verify_fn=mock_verify_swap,
+        use_face_guard=False,
+    )
+    assert checked_order == ["B1", "B3"]
+    assert len(refined) == 1 and refined[0].b_candidate_id == "B3"
+    assert hd_rejected == ["B1"]
+    assert diags[0]["passed"] is True and diags[0]["swapped_to"] == "B3"
+    assert diags[0]["rejected_reason"] and "近景" in diags[0]["rejected_reason"]
+    assert any("替补成功" in w for w in hd_warns)
+
+    # 校验自愈重映射不会把高清二审拒掉的 B1 重新放回来
+    remapped = remap_overlays_for_healed_spans(
+        spans,
+        spans,
+        refined,
+        {"vision_result": vr, "b_candidates": b_cands, "hd_rejected_b_ids": hd_rejected},
+    )
+    assert all(ov.b_candidate_id != "B1" for ov in remapped)
+
+    # 17d. 全部候选未通过高清二审时，宁缺毋滥直接放弃垫镜（返回空列表）
+    def mock_verify_all_fail(strip_path: Path, prompt: str, cand: dict):
+        return {
+            "passed": False,
+            "wearing_main_garment": True,
+            "same_product_same_color": True,
+            "posture": "leaning_or_crouching",
+            "mouth_visibility": "clear",
+            "mouth_open_talking": True,
+            "extra_garment_or_hanger": True,
+            "reason": "俯身近景开口且手持衣架",
+        }
+
+    dropped, diags_drop, drop_warns, drop_rej = verify_and_refine_overlays(
+        proposed,
+        vr,
+        spans,
+        b_cands,
+        tmp_path / "ws_drop",
+        main_product="测试连衣裙",
+        frames_by_bid=frames_map,
+        verify_fn=mock_verify_all_fail,
+        use_face_guard=False,
+    )
+    assert dropped == []
+    assert diags_drop[0]["passed"] is False and diags_drop[0]["swapped_to"] is None
+    assert len(diags_drop[0]["attempts"]) == 3 and set(drop_rej) == {"B1", "B2", "B3"}
+    assert any("宁缺毋滥" in w for w in drop_warns)
+

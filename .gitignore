@@ -9,6 +9,7 @@ data/*.lock
 data/*.log
 data/*.pid
 data/runtime.json
+data/pipeline_lite_dedup.json
 data/skill-history/
 workspaces/*
 !workspaces/.gitkeep

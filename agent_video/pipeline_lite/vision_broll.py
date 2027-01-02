@@ -27,6 +27,7 @@ from agent_video.ai import _workbuddy_cli_entries, _workbuddy_node
 from .models import BRollOverlay, LiteClause, VideoSpan
 
 VisionFn = Callable[[Path, str, list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
+VerifyFn = Callable[[Path, str, dict[str, Any]], dict[str, Any]]
 
 DEFAULT_VISION_MODELS = ("hy4.1-flash", "glm-5.3-flash")
 MIN_BROLL_DURATION = 1.2
@@ -34,6 +35,9 @@ PREFERRED_BROLL_MIN_DURATION = 3.0
 MAX_BROLL_DURATION = 8.0
 MAX_A_SLOTS = 12
 MAX_B_CANDIDATES = 16
+MAX_HD_VERIFY_ATTEMPTS_PER_SLOT = 3
+HD_FACE_HEIGHT_RATIO_LIMIT = 0.24
+HD_FACE_AREA_RATIO_LIMIT = 0.095
 MIN_BROLL_SPEED = 0.90
 MAX_BROLL_SPEED = 1.15
 MIN_OVERLAY_COVER = 0.50
@@ -229,12 +233,39 @@ def _is_usable_broll_frames(
     return True, mid_sig
 
 
+def _interval_speech_stats(
+    t0: float,
+    t1: float,
+    all_clauses: list[LiteClause],
+) -> tuple[float, float]:
+    """计算时间线区间 [t0, t1] 内的 ASR 语音时间占比与平均字速（字/秒）。"""
+    dur = max(1e-3, t1 - t0)
+    covered = 0.0
+    chars = 0.0
+    for c in all_clauses:
+        if c.end <= t0:
+            continue
+        if c.start >= t1:
+            break
+        ov = min(t1, c.end) - max(t0, c.start)
+        if ov <= 0:
+            continue
+        covered += ov
+        c_dur = max(0.05, c.end - c.start)
+        txt = "".join(ch for ch in (c.display_text or c.text) if not ch.isspace())
+        chars += len(txt) * min(1.0, ov / c_dur)
+    return min(1.0, covered / dur), chars / dur
+
+
 def _interval_priority(
     interval: tuple[str, float, float, float, float],
     selected_timeline_ranges: list[tuple[float, float]],
     total_timeline_span: float,
+    *,
+    speech_ratio: float = 0.8,
+    chars_per_sec: float = 4.0,
 ) -> float:
-    """为未选区间打分：优先 3.0-8.0s、靠近高光口播时段，避免全挤在开头开场串品区。"""
+    """为未选区间打分：优先低语音/走秀空隙、3.0-8.0s、靠近高光口播时段，避免全挤在开头串品区。"""
     _, s0, s1, t0, t1 = interval
     dur = max(0.0, s1 - s0)
     t_mid = 0.5 * (t0 + t1)
@@ -254,9 +285,21 @@ def _interval_priority(
         )
         prox_score = 2.0 / (1.0 + min_dist / 45.0)
 
+    # 低语音占比 / 无密集口播加权（优先转身、走动、静音展示空隙）
+    if speech_ratio < 0.15:
+        speech_score = 2.2
+    elif speech_ratio < 0.55 or chars_per_sec < 2.2:
+        speech_score = 1.2
+    elif chars_per_sec < 4.0:
+        speech_score = 0.4
+    elif speech_ratio > 0.85 and chars_per_sec >= 5.5:
+        speech_score = -0.8
+    else:
+        speech_score = 0.0
+
     # 长素材（> 3 分钟）开头 20 秒常含切品/暖场，略降优先级（若靠近高光则无碍）
     intro_penalty = -0.8 if (total_timeline_span > 180.0 and t0 < 20.0 and prox_score < 1.2) else 0.0
-    return dur_score + prox_score + intro_penalty
+    return dur_score + prox_score + speech_score + intro_penalty
 
 
 def select_stratified_broll_intervals(
@@ -265,29 +308,52 @@ def select_stratified_broll_intervals(
     *,
     num_buckets: int = MAX_B_CANDIDATES,
 ) -> list[list[tuple[str, float, float, float, float]]]:
-    """将全时间线未入选片段合并并按全长均匀分层到 N 个时间桶，桶内按优先级排序。"""
+    """将全时间线未入选片段及无口播空隙合并并按全长均匀分层到 N 个时间桶，桶内优先低语音占比片段。"""
+    ordered_all = sorted(all_clauses, key=lambda x: (x.start, x.id))
     selected_ids = {c.id for sp in selected_spans for c in sp.clauses}
-    unselected = [c for c in sorted(all_clauses, key=lambda x: (x.start, x.id)) if c.id not in selected_ids]
+    unselected = [c for c in ordered_all if c.id not in selected_ids]
 
     raw_intervals: list[tuple[str, float, float, float, float]] = []
+    # 1. 优先收集子句之间的静音/走秀空隙（同源、同速、>= MIN_BROLL_DURATION）
+    for prev_c, next_c in zip(ordered_all, ordered_all[1:]):
+        if not prev_c.source_path or not next_c.source_path:
+            continue
+        if os.path.normcase(prev_c.source_path) != os.path.normcase(next_c.source_path):
+            continue
+        if abs(float(prev_c.speed or 1.0) - float(next_c.speed or 1.0)) > 1e-3:
+            continue
+        src_gap = next_c.source_start - prev_c.source_end
+        tl_gap = next_c.start - prev_c.end
+        if src_gap >= MIN_BROLL_DURATION and tl_gap >= MIN_BROLL_DURATION and src_gap <= 30.0:
+            g_s0 = prev_c.source_end + 0.05
+            g_s1 = min(next_c.source_start - 0.05, g_s0 + MAX_BROLL_DURATION)
+            g_t0 = prev_c.end + 0.05
+            g_t1 = min(next_c.start - 0.05, g_t0 + (g_s1 - g_s0) / max(float(prev_c.speed or 1.0), 1e-3))
+            if g_s1 - g_s0 >= MIN_BROLL_DURATION and g_t1 > g_t0:
+                raw_intervals.append((prev_c.source_path, g_s0, g_s1, g_t0, g_t1))
+
+    # 2. 合并未入选口播子句区间
+    clause_intervals: list[tuple[str, float, float, float, float]] = []
     for c in unselected:
         if not c.source_path or c.source_end <= c.source_start:
             continue
         if (
-            raw_intervals
-            and os.path.normcase(raw_intervals[-1][0]) == os.path.normcase(c.source_path)
-            and -0.06 <= c.source_start - raw_intervals[-1][2] <= 0.4
-            and (max(raw_intervals[-1][2], c.source_end) - raw_intervals[-1][1]) <= MAX_BROLL_DURATION
+            clause_intervals
+            and os.path.normcase(clause_intervals[-1][0]) == os.path.normcase(c.source_path)
+            and -0.06 <= c.source_start - clause_intervals[-1][2] <= 0.4
+            and (max(clause_intervals[-1][2], c.source_end) - clause_intervals[-1][1]) <= MAX_BROLL_DURATION
         ):
-            raw_intervals[-1] = (
-                raw_intervals[-1][0],
-                raw_intervals[-1][1],
-                max(raw_intervals[-1][2], c.source_end),
-                raw_intervals[-1][3],
-                max(raw_intervals[-1][4], c.end),
+            clause_intervals[-1] = (
+                clause_intervals[-1][0],
+                clause_intervals[-1][1],
+                max(clause_intervals[-1][2], c.source_end),
+                clause_intervals[-1][3],
+                max(clause_intervals[-1][4], c.end),
             )
         else:
-            raw_intervals.append((c.source_path, c.source_start, c.source_end, c.start, c.end))
+            clause_intervals.append((c.source_path, c.source_start, c.source_end, c.start, c.end))
+
+    raw_intervals.extend(clause_intervals)
 
     valid_intervals: list[tuple[str, float, float, float, float]] = []
     for src, s0, s1, t0, t1 in raw_intervals:
@@ -318,11 +384,18 @@ def select_stratified_broll_intervals(
             b_idx = max(0, min(n_buckets - 1, b_idx))
             buckets[b_idx].append(iv)
 
-    for bucket in buckets:
-        bucket.sort(
-            key=lambda iv: _interval_priority(iv, selected_tl_ranges, total_span),
-            reverse=True,
+    def _score(iv: tuple[str, float, float, float, float]) -> float:
+        sp_ratio, cps = _interval_speech_stats(iv[3], iv[4], ordered_all)
+        return _interval_priority(
+            iv,
+            selected_tl_ranges,
+            total_span,
+            speech_ratio=sp_ratio,
+            chars_per_sec=cps,
         )
+
+    for bucket in buckets:
+        bucket.sort(key=_score, reverse=True)
     return buckets
 
 
@@ -410,6 +483,113 @@ def collect_broll_candidates(
             )
         )
     return candidates
+
+
+def build_broll_hd_strip(
+    frames: list[Image.Image],
+    output_path: Path,
+    *,
+    label: str = "",
+    frame_size: tuple[int, int] = (360, 640),
+) -> Path:
+    """将单条拟采纳 B-Roll 的首/中/尾 3 帧横拼为高清 3 联大图（默认 1080x640），供单条严审嘴型与全身姿态。"""
+    fw, fh = frame_size
+    header_h = 34
+    canvas_w = fw * 3
+    canvas_h = header_h + fh
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (20, 22, 28))
+    draw = ImageDraw.Draw(canvas)
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+
+    draw.rectangle([0, 0, canvas_w, header_h], fill=(38, 62, 108))
+    title = f"HD VERIFY {label} | LEFT: START(15%)  |  CENTER: MID(50%)  |  RIGHT: END(85%)".strip()
+    draw.text((14, 10), title, fill=(255, 255, 255))
+
+    for idx, frame in enumerate(frames[:3]):
+        resized = frame.convert("RGB").resize((fw, fh), resample)
+        canvas.paste(resized, (idx * fw, header_h))
+        if idx > 0:
+            draw.line([(idx * fw, header_h), (idx * fw, canvas_h)], fill=(235, 195, 70), width=2)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(output_path, format="JPEG", quality=92)
+    return output_path
+
+
+def detect_closeup_face_guard(
+    frames: list[Image.Image],
+    *,
+    max_height_ratio: float = HD_FACE_HEIGHT_RATIO_LIMIT,
+    max_area_ratio: float = HD_FACE_AREA_RATIO_LIMIT,
+) -> dict[str, Any]:
+    """轻量可选的物理近景大头正脸防线：依赖 OpenCV Haar 级联，缺失或异常时优雅跳过不报错。"""
+    result: dict[str, Any] = {
+        "available": False,
+        "flagged": False,
+        "max_face_height_ratio": 0.0,
+        "max_face_area_ratio": 0.0,
+        "detected_frames": 0,
+        "reason": "",
+    }
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        return result
+
+    try:
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        if not os.path.isfile(cascade_path):
+            return result
+        detector = cv2.CascadeClassifier(cascade_path)
+        if detector.empty():
+            return result
+        result["available"] = True
+    except Exception:
+        return result
+
+    max_h = 0.0
+    max_a = 0.0
+    det_frames = 0
+    for img in frames[:3]:
+        try:
+            rgb = np.asarray(img.convert("RGB"))
+            ih, iw = rgb.shape[:2]
+            if ih <= 0 or iw <= 0:
+                continue
+            scale = min(1.0, 480.0 / float(max(ih, iw)))
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            if scale < 1.0:
+                gray = cv2.resize(gray, (max(32, int(iw * scale)), max(32, int(ih * scale))))
+            gh, gw = gray.shape[:2]
+            faces = detector.detectMultiScale(
+                gray,
+                scaleFactor=1.12,
+                minNeighbors=5,
+                minSize=(max(24, int(gw * 0.12)), max(24, int(gw * 0.12))),
+            )
+            if len(faces) == 0:
+                continue
+            det_frames += 1
+            for (_, _, fw_box, fh_box) in faces:
+                hr = float(fh_box) / float(gh)
+                ar = float(fw_box * fh_box) / float(gw * gh)
+                if hr > max_h:
+                    max_h = hr
+                if ar > max_a:
+                    max_a = ar
+        except Exception:
+            continue
+
+    result["max_face_height_ratio"] = round(max_h, 4)
+    result["max_face_area_ratio"] = round(max_a, 4)
+    result["detected_frames"] = det_frames
+    if max_h >= max_height_ratio or max_a >= max_area_ratio:
+        result["flagged"] = True
+        result["reason"] = (
+            f"物理近景正脸拦截（正脸高度占比 {max_h:.1%} / 面积占比 {max_a:.1%}，"
+            "属近景大头口播镜头，非站立展示空镜）"
+        )
+    return result
 
 
 def build_ab_collage(
@@ -506,43 +686,54 @@ def build_workbuddy_vision_command(
     ]
 
 
-def _extract_json_from_text(raw: str) -> dict[str, Any] | None:
+def _extract_json_from_text(
+    raw: str,
+    *,
+    required_any_keys: tuple[str, ...] = ("a_slots", "b_candidates"),
+) -> dict[str, Any] | None:
     text = (raw or "").strip()
     if not text:
         return None
     try:
         parsed = json.loads(text)
-        if isinstance(parsed, dict) and ("a_slots" in parsed or "b_candidates" in parsed):
+        if isinstance(parsed, dict) and any(k in parsed for k in required_any_keys):
             return parsed
         if isinstance(parsed, dict):
             # 递归查找 WorkBuddy JSON envelope 中的 result 文本
             for key in ("result", "content", "message", "text", "output"):
                 val = parsed.get(key)
                 if isinstance(val, str):
-                    inner = _extract_json_from_text(val)
+                    inner = _extract_json_from_text(val, required_any_keys=required_any_keys)
                     if inner:
                         return inner
                 elif isinstance(val, list):
                     for item in reversed(val):
                         if isinstance(item, dict):
-                            inner = _extract_json_from_text(json.dumps(item, ensure_ascii=False))
+                            inner = _extract_json_from_text(
+                                json.dumps(item, ensure_ascii=False),
+                                required_any_keys=required_any_keys,
+                            )
                             if inner:
                                 return inner
         elif isinstance(parsed, list):
             for item in reversed(parsed):
-                inner = _extract_json_from_text(json.dumps(item, ensure_ascii=False))
+                inner = _extract_json_from_text(
+                    json.dumps(item, ensure_ascii=False),
+                    required_any_keys=required_any_keys,
+                )
                 if inner:
                     return inner
     except ValueError:
         pass
-    match = re.search(r"\{[\s\S]*\"a_slots\"[\s\S]*\}", text)
-    if match:
-        try:
-            obj = json.loads(match.group(0))
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
+    for key in required_any_keys:
+        match = re.search(rf"\{{[\s\S]*\"{re.escape(key)}\"[\s\S]*\}}", text)
+        if match:
+            try:
+                obj = json.loads(match.group(0))
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
     return None
 
 
@@ -552,12 +743,13 @@ def _call_workbuddy_vision(
     *,
     models: tuple[str, ...] = DEFAULT_VISION_MODELS,
     timeout: int = 180,
+    required_any_keys: tuple[str, ...] = ("a_slots", "b_candidates"),
 ) -> tuple[dict[str, Any] | None, str]:
     entry = next((p for p in _workbuddy_cli_entries() if p.is_file()), None)
     if entry is None:
         return None, "未找到 WorkBuddy CLI"
     env = build_workbuddy_vision_env()
-    stdin_text = f"{prompt}\n\n请先使用 Read 工具查看该拼图文件（仅需读 1 次）：\n{collage_path.resolve()}"
+    stdin_text = f"{prompt}\n\n请先使用 Read 工具查看该图片文件（仅需读 1 次）：\n{collage_path.resolve()}"
     last_err = ""
     for model in models:
         cmd = build_workbuddy_vision_command(entry, model=model, image_dir=collage_path.parent)
@@ -574,7 +766,7 @@ def _call_workbuddy_vision(
                 timeout=timeout,
             )
             if res.returncode == 0:
-                parsed = _extract_json_from_text(res.stdout)
+                parsed = _extract_json_from_text(res.stdout, required_any_keys=required_any_keys)
                 if parsed:
                     return parsed, f"workbuddy:{model}"
             last_err = f"{model} 返回码 {res.returncode}: {(res.stderr or res.stdout)[-240:]}"
@@ -583,7 +775,13 @@ def _call_workbuddy_vision(
     return None, last_err
 
 
-def _call_codex_vision(collage_path: Path, prompt: str, *, timeout: int = 180) -> tuple[dict[str, Any] | None, str]:
+def _call_codex_vision(
+    collage_path: Path,
+    prompt: str,
+    *,
+    timeout: int = 180,
+    required_any_keys: tuple[str, ...] = ("a_slots", "b_candidates"),
+) -> tuple[dict[str, Any] | None, str]:
     codex = shutil.which("codex")
     if not codex:
         return None, "未找到 Codex CLI"
@@ -599,7 +797,7 @@ def _call_codex_vision(collage_path: Path, prompt: str, *, timeout: int = 180) -
             timeout=timeout,
         )
         if res.returncode == 0:
-            parsed = _extract_json_from_text(res.stdout)
+            parsed = _extract_json_from_text(res.stdout, required_any_keys=required_any_keys)
             if parsed:
                 return parsed, "codex"
         return None, f"codex 返回码 {res.returncode}"
@@ -653,17 +851,13 @@ def _find_long_static_showcase_slots(
     return eligible
 
 
-def validate_and_build_overlays(
+def _collect_approved_b_candidates(
     vision_result: dict[str, Any],
-    a_spans: list[VideoSpan],
     b_candidates: list[dict[str, Any]],
-) -> tuple[list[BRollOverlay], list[str]]:
-    """对视觉模型输出执行严格防翻车硬校验，生成合法静音 B-Roll 覆画列表。"""
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """解析一审视觉结果并执行四重硬门禁，返回 (approved_b_by_id, warnings)。"""
     warnings: list[str] = []
-    span_by_id = {sp.span_id: sp for sp in a_spans}
     b_by_id = {b["id"]: b for b in b_candidates}
-
-    # 1. 解析并硬校验 B-Roll 候选（四重铁律硬拒：未上身穿着主品必拒、非同款同色必拒、非站立姿态必拒、嘴部清晰可见必拒）
     approved_b: dict[str, dict[str, Any]] = {}
     for item in vision_result.get("b_candidates") or []:
         if not isinstance(item, dict):
@@ -695,6 +889,402 @@ def validate_and_build_overlays(
             "mouth_visibility": mouth,
             "visual_tag": str(item.get("visual_tag") or "站立上身展示"),
         }
+    return approved_b, warnings
+
+
+def _build_overlay_for_pair(
+    sp: VideoSpan,
+    cand: dict[str, Any],
+    *,
+    overlay_id: str,
+    reason: str,
+    is_static_cutaway: bool,
+) -> BRollOverlay | None:
+    """根据目标 A 槽位与合格 B 候选计算精确时长/倍速对齐并构造 BRollOverlay。"""
+    b_src = cand["source_path"]
+    b_start = float(cand["source_start"])
+    b_end = float(cand["source_end"])
+    b_dur = b_end - b_start
+    a_dur = sp.target_duration
+    if a_dur < MIN_OVERLAY_COVER or b_dur < MIN_OVERLAY_COVER:
+        return None
+
+    if is_static_cutaway and a_dur > b_dur * 1.35:
+        speed = 1.0
+        cov_dur = min(b_dur, MAX_BROLL_DURATION, max(3.0, a_dur * 0.42))
+        use_end = min(b_end, b_start + cov_dur)
+        cov_dur = use_end - b_start
+        if cov_dur < MIN_OVERLAY_COVER:
+            return None
+        offset = min(3.0, max(0.5, (a_dur - cov_dur) * 0.5))
+        cov_start = sp.target_start + offset
+        cov_end = min(sp.target_end, cov_start + cov_dur)
+    else:
+        cov_start = sp.target_start
+        ratio = b_dur / a_dur
+        if MIN_BROLL_SPEED <= ratio <= MAX_BROLL_SPEED:
+            speed = round(ratio, 4)
+            use_end = b_end
+            cov_end = sp.target_end
+        elif b_dur > a_dur * MAX_BROLL_SPEED:
+            speed = 1.0
+            use_end = b_start + a_dur
+            cov_end = sp.target_end
+        else:
+            speed = MIN_BROLL_SPEED
+            cov_dur = b_dur / speed
+            if cov_dur < MIN_OVERLAY_COVER:
+                return None
+            use_end = b_end
+            cov_end = min(sp.target_end, sp.target_start + cov_dur)
+
+    return BRollOverlay(
+        overlay_id=overlay_id,
+        target_start=round(cov_start, 3),
+        target_end=round(cov_end, 3),
+        source_path=b_src,
+        source_start=round(b_start, 3),
+        source_end=round(use_end, 3),
+        speed=speed,
+        reason=reason,
+        visual_tag=str(cand.get("visual_tag") or "站立上身展示"),
+        a_slot_id=sp.span_id,
+        b_candidate_id=str(cand["id"]),
+    )
+
+
+def verify_broll_candidate_hd(
+    cand: dict[str, Any],
+    workdir: Path,
+    *,
+    main_product: str = "",
+    frames: list[Image.Image] | None = None,
+    verify_fn: VerifyFn | None = None,
+    models: tuple[str, ...] = DEFAULT_VISION_MODELS,
+    use_face_guard: bool = True,
+) -> dict[str, Any]:
+    """对单条拟采纳 B-Roll 抽取高清 3 联大图（1080x640）并执行严格单条二审。"""
+    bid = str(cand.get("id") or "B?")
+    hd_dir = Path(workdir) / "hd_verify"
+    hd_dir.mkdir(parents=True, exist_ok=True)
+
+    use_frames = frames
+    if not use_frames or len(use_frames) < 3:
+        use_frames = extract_three_frames(
+            str(cand.get("source_path") or ""),
+            float(cand.get("source_start") or 0.0),
+            float(cand.get("source_end") or 0.0),
+            hd_dir,
+        )
+    if not use_frames or len(use_frames) < 3:
+        return {
+            "b_id": bid,
+            "passed": False,
+            "engine": "frame_extract_failed",
+            "strip_path": None,
+            "face_guard": {"available": False, "flagged": False},
+            "rejected_reason": "高清二审抽帧失败，宁缺毋滥放弃该候选",
+            "raw_result": None,
+        }
+
+    strip_path = build_broll_hd_strip(use_frames, hd_dir / f"hd_{bid}.jpg", label=bid)
+    face_guard = detect_closeup_face_guard(use_frames) if use_face_guard else {"available": False, "flagged": False}
+    if face_guard.get("flagged"):
+        return {
+            "b_id": bid,
+            "passed": False,
+            "engine": "face_guard",
+            "strip_path": str(strip_path),
+            "face_guard": face_guard,
+            "rejected_reason": str(face_guard.get("reason") or "物理近景大头正脸拦截"),
+            "raw_result": None,
+        }
+
+    prompt = (
+        f"你是女装短视频静音空镜（B-Roll）高清复审质检员（当前主品：{main_product or '主推女装'}）。\n"
+        f"请仔细查看候选 {bid} 的高清 3 联大图（从左到右依次为该片段 15% 开头 / 50% 中段 / 85% 结尾，单帧 360x640，清晰可见脸部嘴型与人物姿态），"
+        "严格逐项核验并仅返回严格 JSON：\n"
+        '{"passed":true|false,"wearing_main_garment":true|false,"same_product_same_color":true|false,'
+        '"posture":"standing_full"|"standing_upper"|"closeup_face"|"leaning_or_crouching"|"sitting"|"chatting_or_phone"|"holding_only"|"occluded"|"other",'
+        '"mouth_visibility":"none"|"side"|"partial"|"clear",'
+        '"mouth_open_talking":true|false,"extra_garment_or_hanger":true|false,"reason":"简短具体视觉依据"}\n'
+        "【三条一票否决硬标准（只要任意 1 帧违反，passed 必须为 false）】\n"
+        "1. 姿态必须为站立全身（standing_full）或清晰站立上身展示（standing_upper）：\n"
+        "   - 若出现近景大头特写（头部占画面明显比例、仅见肩膀以上，请标 closeup_face）、俯身/弯腰/抬腿搭凳凑近镜头（请标 leaning_or_crouching）、坐姿（sitting）、看手机闲聊（chatting_or_phone）、仅手持衣架（holding_only）或遮挡，一律不通过！\n"
+        "2. 3 帧全程必须穿着同一件主品（wearing_main_garment=true 且 same_product_same_color=true），且画面中不得举起衣架或其他衣服干扰主体（若有，extra_garment_or_hanger 必须为 true）。\n"
+        "3. 静音空镜严禁中近景正面清晰开口讲话：请区分景别严格判断——\n"
+        "   - 若为中近景/上半身（脸部较大、清晰可见五官与唇齿），任意 1 帧嘴巴张开/露齿说话，必须标 mouth_visibility=\"clear\"、mouth_open_talking=true、passed=false！\n"
+        "   - 若为远景站立全身展示（standing_full，主播从头到脚或大腿以下完整入镜、脸部在整幅画面中占比极小，主要展示整体穿搭廓形与走动转身），且无俯身/坐姿/衣架串品干扰，轻微远景嘴部微动不会造成明显假口型违和，可标 mouth_visibility=\"partial\"（或 \"side\"/\"none\"）、mouth_open_talking=false、passed=true。"
+    )
+
+    hd_keys = ("passed", "posture", "mouth_visibility", "mouth_open_talking")
+    raw: dict[str, Any] | None = None
+    engine = "none"
+    if verify_fn is not None:
+        raw = verify_fn(strip_path, prompt, cand)
+        engine = "injected"
+    else:
+        raw, info = _call_workbuddy_vision(strip_path, prompt, models=models, required_any_keys=hd_keys)
+        if raw is not None:
+            engine = info
+        else:
+            raw, codex_info = _call_codex_vision(strip_path, prompt, required_any_keys=hd_keys)
+            if raw is not None:
+                engine = codex_info
+            else:
+                return {
+                    "b_id": bid,
+                    "passed": False,
+                    "engine": "unavailable",
+                    "strip_path": str(strip_path),
+                    "face_guard": face_guard,
+                    "rejected_reason": f"高清二审视觉模型不可用（{info} / {codex_info}），宁缺毋滥放弃",
+                    "raw_result": None,
+                }
+
+    if not isinstance(raw, dict):
+        return {
+            "b_id": bid,
+            "passed": False,
+            "engine": engine,
+            "strip_path": str(strip_path),
+            "face_guard": face_guard,
+            "rejected_reason": "高清二审返回非 JSON 结果，宁缺毋滥放弃",
+            "raw_result": None,
+        }
+
+    reasons: list[str] = []
+    wearing_ok = raw.get("wearing_main_garment") is True
+    same_ok = raw.get("same_product_same_color") is True
+    posture = str(raw.get("posture") or "other").strip().lower()
+    mouth = str(raw.get("mouth_visibility") or "clear").strip().lower()
+    mouth_talking = raw.get("mouth_open_talking") is True
+    extra_hanger = raw.get("extra_garment_or_hanger") is True
+    model_passed = raw.get("passed") is True
+    model_reason = str(raw.get("reason") or "").strip()
+
+    if not wearing_ok:
+        reasons.append("未全程穿着主品")
+    if not same_ok:
+        reasons.append("非同款同色")
+    if posture not in ALLOWED_BROLL_POSTURES:
+        reasons.append(f"姿态不合格({posture})")
+    if mouth not in _VALID_SAFE_MOUTH:
+        reasons.append("嘴部清晰可见(clear)")
+    if mouth_talking:
+        reasons.append("检测到明显张嘴说话")
+    if extra_hanger:
+        reasons.append("画面出现衣架或其他衣服干扰")
+    if not model_passed and not reasons:
+        reasons.append(model_reason or "模型综合复审不通过")
+
+    passed = len(reasons) == 0
+    rejected_reason = ""
+    if not passed:
+        rejected_reason = "；".join(reasons)
+        if model_reason and model_reason not in rejected_reason:
+            rejected_reason = f"{rejected_reason}（{model_reason}）"
+
+    return {
+        "b_id": bid,
+        "passed": passed,
+        "engine": engine,
+        "strip_path": str(strip_path),
+        "face_guard": face_guard,
+        "posture": posture,
+        "mouth_visibility": mouth,
+        "mouth_open_talking": mouth_talking,
+        "extra_garment_or_hanger": extra_hanger,
+        "rejected_reason": rejected_reason,
+        "raw_result": raw,
+    }
+
+
+def verify_and_refine_overlays(
+    proposed_overlays: list[BRollOverlay],
+    vision_result: dict[str, Any],
+    a_spans: list[VideoSpan],
+    b_candidates: list[dict[str, Any]],
+    workdir: Path,
+    *,
+    main_product: str = "",
+    frames_by_bid: dict[str, list[Image.Image]] | None = None,
+    verify_fn: VerifyFn | None = None,
+    models: tuple[str, ...] = DEFAULT_VISION_MODELS,
+    max_attempts_per_slot: int = MAX_HD_VERIFY_ATTEMPTS_PER_SLOT,
+    use_face_guard: bool = True,
+) -> tuple[list[BRollOverlay], list[dict[str, Any]], list[str], list[str]]:
+    """对一审拟采纳的 B-Roll 逐条执行高清 3 联帧二审，失败自动按优先级顺延替补，全败则宁缺毋滥放弃。"""
+    if not proposed_overlays:
+        return [], [], [], []
+
+    span_by_id = {sp.span_id: sp for sp in a_spans}
+    approved_b, _ = _collect_approved_b_candidates(vision_result, b_candidates)
+    bad_a_ids = {
+        str(item.get("id") or "")
+        for item in (vision_result.get("a_slots") or [])
+        if isinstance(item, dict) and str(item.get("quality") or "good").strip().lower() == "bad"
+    }
+    mouth_rank = {"none": 0, "side": 1, "partial": 2}
+    ordered_pool = sorted(
+        approved_b.keys(),
+        key=lambda bid: (
+            _POSTURE_RANK.get(approved_b[bid]["posture"], 9),
+            mouth_rank.get(approved_b[bid]["mouth_visibility"], 9),
+            bid,
+        ),
+    )
+
+    accepted_b: set[str] = set()
+    rejected_b: set[str] = set()
+    used_ranges: list[tuple[str, float, float]] = []
+    final_overlays: list[BRollOverlay] = []
+    diagnostics: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    def _overlaps_used(src: str, s0: float, s1: float) -> bool:
+        norm = os.path.normcase(src)
+        return any(
+            os.path.normcase(u_src) == norm and not (s1 <= u0 or s0 >= u1)
+            for u_src, u0, u1 in used_ranges
+        )
+
+    for ov in proposed_overlays:
+        aid = ov.a_slot_id
+        orig_bid = ov.b_candidate_id
+        sp = span_by_id.get(aid)
+        if sp is None:
+            continue
+        is_static_cutaway = aid not in bad_a_ids
+
+        # 构建本槽位的候选尝试队列：首选一审拟采纳项，随后按 standing_full > standing_upper、none > side 顺延替补
+        # 注意：本地零成本 face_guard 拦截不消耗视觉模型复检配额，最多调用 max_attempts_per_slot 次视觉模型
+        fallback_bids = [
+            bid for bid in ordered_pool
+            if bid != orig_bid
+            and bid not in accepted_b
+            and bid not in rejected_b
+            and (not is_static_cutaway or approved_b[bid]["mouth_visibility"] in ("none", "side"))
+        ]
+        try_queue: list[str] = []
+        if orig_bid in approved_b and orig_bid not in accepted_b and orig_bid not in rejected_b:
+            try_queue.append(orig_bid)
+        try_queue.extend(fallback_bids)
+
+        slot_diag: dict[str, Any] = {
+            "a_slot_id": aid,
+            "original_b_id": orig_bid,
+            "passed": False,
+            "final_b_id": None,
+            "swapped_to": None,
+            "rejected_reason": None,
+            "attempts": [],
+        }
+
+        vision_calls = 0
+        max_vision_calls = max(1, int(max_attempts_per_slot))
+        for cand_bid in try_queue:
+            if vision_calls >= max_vision_calls:
+                break
+            cand = approved_b[cand_bid]
+            candidate_ov = (
+                ov
+                if cand_bid == orig_bid
+                else _build_overlay_for_pair(
+                    sp,
+                    cand,
+                    overlay_id=ov.overlay_id,
+                    reason=ov.reason,
+                    is_static_cutaway=is_static_cutaway,
+                )
+            )
+            if candidate_ov is None:
+                continue
+            if _overlaps_used(candidate_ov.source_path, candidate_ov.source_start, candidate_ov.source_end):
+                continue
+
+            # 复用已抽帧（若完整区间一致）或按实际裁切区间抽取高清帧
+            cand_frames = (frames_by_bid or {}).get(cand_bid)
+            if (
+                cand_frames is None
+                or abs(candidate_ov.source_end - float(cand["source_end"])) > 0.25
+            ):
+                fresh_frames = extract_three_frames(
+                    candidate_ov.source_path,
+                    candidate_ov.source_start,
+                    candidate_ov.source_end,
+                    Path(workdir) / "hd_verify",
+                )
+                if fresh_frames:
+                    cand_frames = fresh_frames
+
+            verify_cand = {
+                **cand,
+                "source_start": candidate_ov.source_start,
+                "source_end": candidate_ov.source_end,
+            }
+            vres = verify_broll_candidate_hd(
+                verify_cand,
+                workdir,
+                main_product=main_product,
+                frames=cand_frames,
+                verify_fn=verify_fn,
+                models=models,
+                use_face_guard=use_face_guard,
+            )
+            if vres["engine"] != "face_guard":
+                vision_calls += 1
+            slot_diag["attempts"].append(
+                {
+                    "b_id": cand_bid,
+                    "passed": vres["passed"],
+                    "engine": vres["engine"],
+                    "posture": vres.get("posture"),
+                    "mouth_visibility": vres.get("mouth_visibility"),
+                    "rejected_reason": vres.get("rejected_reason") or None,
+                    "strip_path": vres.get("strip_path"),
+                    "face_guard": vres.get("face_guard"),
+                }
+            )
+            if vres["passed"]:
+                final_overlays.append(candidate_ov)
+                accepted_b.add(cand_bid)
+                used_ranges.append((candidate_ov.source_path, candidate_ov.source_start, candidate_ov.source_end))
+                slot_diag["passed"] = True
+                slot_diag["final_b_id"] = cand_bid
+                if cand_bid != orig_bid:
+                    slot_diag["swapped_to"] = cand_bid
+                    warnings.append(
+                        f"高清二审替补成功（{aid}）：原候选 {orig_bid} 未通过，已自动顺延替换为 {cand_bid}"
+                    )
+                break
+            else:
+                rejected_b.add(cand_bid)
+                reason_txt = vres.get("rejected_reason") or "未通过高清二审"
+                if slot_diag["rejected_reason"] is None:
+                    slot_diag["rejected_reason"] = reason_txt
+                warnings.append(f"高清二审拒绝 {cand_bid}（槽位 {aid}）：{reason_txt}")
+
+        if not slot_diag["passed"]:
+            warnings.append(f"槽位 {aid} 拟采纳垫镜均未通过高清二审，宁缺毋滥保留原 A 镜头")
+        diagnostics.append(slot_diag)
+
+    final_overlays.sort(key=lambda o: o.target_start)
+    for idx, item in enumerate(final_overlays, start=1):
+        item.overlay_id = f"BR{idx}"
+    return final_overlays, diagnostics, warnings, sorted(rejected_b)
+
+
+def validate_and_build_overlays(
+    vision_result: dict[str, Any],
+    a_spans: list[VideoSpan],
+    b_candidates: list[dict[str, Any]],
+) -> tuple[list[BRollOverlay], list[str]]:
+    """对视觉模型输出执行严格防翻车硬校验，生成合法静音 B-Roll 覆画列表。"""
+    span_by_id = {sp.span_id: sp for sp in a_spans}
+
+    # 1. 解析并硬校验 B-Roll 候选（四重铁律硬拒：未上身穿着主品必拒、非同款同色必拒、非站立姿态必拒、嘴部清晰可见必拒）
+    approved_b, warnings = _collect_approved_b_candidates(vision_result, b_candidates)
 
     # 2. 筛选画面评为 bad 的 A 槽位 + 单调静态纯口播 >15s 且讲版型/面料/上身效果的槽位
     bad_a: dict[str, str] = {}
@@ -882,17 +1472,23 @@ def remap_overlays_for_healed_spans(
             if nsp is not None:
                 old_to_new[osp.span_id] = nsp.span_id
         orig_vr = vision_meta["vision_result"]
+        hd_rejected = set(vision_meta.get("hd_rejected_b_ids") or [])
         remapped_vr = {
             "a_slots": [
                 {**slot, "id": old_to_new[str(slot.get("id") or "")]}
                 for slot in (orig_vr.get("a_slots") or [])
                 if isinstance(slot, dict) and str(slot.get("id") or "") in old_to_new
             ],
-            "b_candidates": list(orig_vr.get("b_candidates") or []),
+            "b_candidates": [
+                cand for cand in (orig_vr.get("b_candidates") or [])
+                if not (isinstance(cand, dict) and str(cand.get("id") or "") in hd_rejected)
+            ],
             "assignments": [
                 {**asgn, "a_id": old_to_new[str(asgn.get("a_id") or "")]}
                 for asgn in (orig_vr.get("assignments") or [])
-                if isinstance(asgn, dict) and str(asgn.get("a_id") or "") in old_to_new
+                if isinstance(asgn, dict)
+                and str(asgn.get("a_id") or "") in old_to_new
+                and str(asgn.get("b_id") or "") not in hd_rejected
             ],
         }
         rebuilt, _ = validate_and_build_overlays(remapped_vr, new_spans, list(vision_meta["b_candidates"]))
@@ -940,9 +1536,11 @@ def plan_broll_overlays(
     *,
     main_product: str = "",
     vision_fn: VisionFn | None = None,
+    verify_fn: VerifyFn | None = None,
+    enable_hd_verify: bool | None = None,
     models: tuple[str, ...] = DEFAULT_VISION_MODELS,
 ) -> tuple[list[BRollOverlay], dict[str, Any]]:
-    """执行两段式视觉检查与静音 B-Roll 垫镜规划；视觉不可用时优雅降级为 0 垫镜。"""
+    """执行两段式视觉检查 + 拟采纳垫镜高清 3 联帧二审；视觉不可用时优雅降级为 0 垫镜。"""
     work = Path(workspace).expanduser().resolve() / "vision"
     work.mkdir(parents=True, exist_ok=True)
     meta: dict[str, Any] = {"engine": "none", "collage_path": None, "warnings": [], "a_count": 0, "b_count": 0}
@@ -1039,4 +1637,29 @@ def plan_broll_overlays(
     meta["vision_result"] = vision_data
     overlays, val_warnings = validate_and_build_overlays(vision_data, spans, b_meta)
     meta["warnings"].extend(val_warnings)
+
+    should_hd_verify = (
+        bool(enable_hd_verify)
+        if enable_hd_verify is not None
+        else (verify_fn is not None or vision_fn is None)
+    )
+    if overlays and should_hd_verify:
+        frames_by_bid = {c.bid: c.frames for c in b_cands}
+        overlays, hd_diags, hd_warnings, hd_rejected = verify_and_refine_overlays(
+            overlays,
+            vision_data,
+            spans,
+            b_meta,
+            work,
+            main_product=main_product,
+            frames_by_bid=frames_by_bid,
+            verify_fn=verify_fn,
+            models=models,
+        )
+        meta["hd_verify"] = hd_diags
+        meta["hd_rejected_b_ids"] = hd_rejected
+        meta["warnings"].extend(hd_warnings)
+    else:
+        meta["hd_verify"] = []
+        meta["hd_rejected_b_ids"] = []
     return overlays, meta
