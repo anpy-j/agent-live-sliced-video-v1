@@ -1820,6 +1820,16 @@ def test_phase31_phone_gate_remap_hd_guard_and_per_slot_color_matching(tmp_path:
     assert len(remapped_ok) == 1 and remapped_ok[0].b_candidate_id == "B3"
 
     # 23d. 精准场景直击问句 Hook 与繁转简兼容（如繁体「要參加公司年會嗎姐妹們」）
+    from agent_video.pipeline_lite.publish_gate import to_simplified
+
+    assert to_simplified("要參加公司年會嗎姐妹們，參加大型商務場合，實穿買開來給體線麗") == (
+        "要参加公司年会吗姐妹们，参加大型商务场合，实穿买开来给体线丽"
+    )
+    assert "參" not in to_simplified("要參加公司年會嗎姐妹們")
+    assert to_simplified("輕盈飄逸簡約精緻刺繡紡織不緊繃不悶熱旅遊約會") == (
+        "轻盈飘逸简约精致刺绣纺织不紧绷不闷热旅游约会"
+    )
+
     trad_scene_clauses = [
         LiteClause(id=165, start=10.0, end=12.2, text="要參加公司年會嗎姐妹們", target_start=0.0, target_end=2.2),
         LiteClause(id=166, start=12.2, end=14.3, text="要參加一些大型的商務場合嗎", target_start=2.2, target_end=4.3),
@@ -1836,8 +1846,9 @@ def test_phase31_phone_gate_remap_hd_guard_and_per_slot_color_matching(tmp_path:
 
     sres = run_semantic_story(trad_scene_clauses, llm_fn=mock_scene_story)
     assert seen_story_prompts and "精准场景直击问句" in seen_story_prompts[0]
-    assert "要参加公司年会吗姐妹们" in seen_story_prompts[0]
-    assert "要参加一些大型的商务场合吗" in seen_story_prompts[0]
+    assert "[165] (10.0s-12.2s, 2.2s) 要参加公司年会吗姐妹们" in seen_story_prompts[0]
+    assert "[166] (12.2s-14.3s, 2.1s) 要参加一些大型的商务场合吗" in seen_story_prompts[0]
+    assert "參" not in seen_story_prompts[0]
     assert [(c.start, c.end) for c in sres["selected_clauses"]] == [(10.0, 12.2), (12.2, 14.3)]
 
     seen_gate_prompts: list[str] = []
