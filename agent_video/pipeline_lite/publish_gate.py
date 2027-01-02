@@ -96,6 +96,16 @@ _ZHU_KEEP_AFTER = set("名作称述者")
 ABNORMAL_SPEECH_MIN_CJK = 8
 ABNORMAL_SPEECH_MAX_SECONDS = 0.45
 
+# AI 直发成片时长硬门禁与智能短素材保护阈值
+DIRECT_PUBLISH_HARD_MIN_SECONDS = 90.0
+DIRECT_PUBLISH_TARGET_MIN_SECONDS = 95.0
+DIRECT_PUBLISH_TARGET_MAX_SECONDS = 130.0
+DIRECT_PUBLISH_SOFT_MAX_SECONDS = 140.0
+SHORT_SOURCE_THRESHOLD_SECONDS = 95.0
+SHORT_SOURCE_RELAX_RATIO = 0.65
+MICRO_SOURCE_THRESHOLD_SECONDS = 15.0
+MICRO_SOURCE_RELAX_RATIO = 0.30
+
 # 严格保护的身材/版型客观尺码描述（绝不误杀）
 _BODY_MEASUREMENT_RE = re.compile(
     r"(?:"
@@ -248,6 +258,59 @@ def _effective_clause_duration(clause: LiteClause) -> float:
     return dur
 
 
+def compute_clauses_duration(clauses: list[LiteClause]) -> float:
+    """计算已选子句总时长：优先以 target_end 最大值衡量实际成片长度，其次累加有效子句时长。"""
+    if not clauses:
+        return 0.0
+    target_ends = [float(c.target_end) for c in clauses if c.target_end is not None]
+    if target_ends and max(target_ends) > 0:
+        return max(0.0, max(target_ends))
+    return round(sum(_effective_clause_duration(c) for c in clauses), 3)
+
+
+def compute_eligible_total_duration(
+    clauses: list[LiteClause],
+    *,
+    profile_path: Path | None = None,
+    vocab_rules_path: Path | None = None,
+) -> tuple[float, int]:
+    """计算全片非拦截合规子句总时长 eligible_total_dur（联动剔除同 split_from 句组）。"""
+    if not clauses:
+        return 0.0, 0
+    det = run_deterministic_gate(
+        clauses,
+        profile_path=profile_path,
+        vocab_rules_path=vocab_rules_path,
+    )
+    blocked: set[int] = set(det.get("blocker_clause_ids") or [])
+    if blocked:
+        groups: dict[int, list[int]] = {}
+        for c in clauses:
+            if c.split_from is not None:
+                groups.setdefault(c.split_from, []).append(c.id)
+        for members in groups.values():
+            if any(cid in blocked for cid in members):
+                blocked.update(members)
+    eligible = [c for c in clauses if c.id not in blocked]
+    total_dur = sum(_effective_clause_duration(c) for c in eligible)
+    return round(total_dur, 3), len(eligible)
+
+
+def compute_effective_hard_min_duration(
+    eligible_total_duration: float,
+    *,
+    hard_min_seconds: float = DIRECT_PUBLISH_HARD_MIN_SECONDS,
+) -> tuple[float, bool]:
+    """智能短素材保护：仅当原片有效干货总时长本身不足 95s 时才按比例动态放宽下限；素材充足一律严守 hard_min=90.0s。"""
+    base = max(0.0, float(hard_min_seconds))
+    elig = max(0.0, float(eligible_total_duration))
+    if elig >= SHORT_SOURCE_THRESHOLD_SECONDS:
+        return round(base, 3), False
+    if elig < MICRO_SOURCE_THRESHOLD_SECONDS:
+        return round(min(base, elig * MICRO_SOURCE_RELAX_RATIO), 3), True
+    return round(min(base, elig * SHORT_SOURCE_RELAX_RATIO), 3), True
+
+
 def run_deterministic_gate(
     clauses: list[LiteClause],
     *,
@@ -350,6 +413,10 @@ def evaluate_publish_gate(
     clauses: list[LiteClause],
     *,
     main_product: str = "",
+    eligible_total_duration: float | None = None,
+    actual_duration_seconds: float | None = None,
+    hard_min_seconds: float | None = None,
+    soft_max_seconds: float = DIRECT_PUBLISH_SOFT_MAX_SECONDS,
     llm_fn: LlmJsonFn | None = None,
     provider: str | None = None,
     model: str | None = None,
@@ -358,7 +425,7 @@ def evaluate_publish_gate(
     profile_path: Path | None = None,
     vocab_rules_path: Path | None = None,
 ) -> QualityGateReport:
-    """执行双层发布质检门：层 1 确定性硬闸门 + 层 2 校准版 AI 4 项总检。"""
+    """执行双层发布质检门：层 1 确定性硬闸门（含 >= 90s 硬时长门禁与短素材保护）+ 层 2 校准版 AI 5 项总检。"""
     det = run_deterministic_gate(
         clauses,
         profile_path=profile_path,
@@ -368,7 +435,18 @@ def evaluate_publish_gate(
     warnings = list(det["warnings"])
     valid_ids = {c.id for c in clauses}
     blocker_clause_ids: list[int] = [cid for cid in det.get("blocker_clause_ids") or [] if cid in valid_ids]
-    checks: dict[str, Any] = {"deterministic": det, "ai_review": None, "blocker_clause_ids": blocker_clause_ids}
+    actual_dur = (
+        max(0.0, float(actual_duration_seconds))
+        if actual_duration_seconds is not None
+        else compute_clauses_duration(clauses)
+    )
+    checks: dict[str, Any] = {
+        "deterministic": det,
+        "ai_review": None,
+        "blocker_clause_ids": blocker_clause_ids,
+        "duration_too_short": False,
+        "duration_ok": True,
+    }
 
     if not clauses:
         return QualityGateReport(
@@ -380,7 +458,61 @@ def evaluate_publish_gate(
             blocker_clause_ids=[],
         )
 
-    score = 90 if det["passed"] else 40
+    # 层 1.5：硬时长门禁（原片有效干货 >= 95s 时严守 hard_min=90.0s；短素材按比例动态放宽）
+    duration_gate_enabled = eligible_total_duration is not None or hard_min_seconds is not None
+    if duration_gate_enabled:
+        base_hard_min = (
+            DIRECT_PUBLISH_HARD_MIN_SECONDS
+            if hard_min_seconds is None
+            else max(0.0, float(hard_min_seconds))
+        )
+        if eligible_total_duration is not None:
+            effective_hard_min, short_source_relaxed = compute_effective_hard_min_duration(
+                eligible_total_duration,
+                hard_min_seconds=base_hard_min,
+            )
+        else:
+            effective_hard_min, short_source_relaxed = round(base_hard_min, 3), False
+
+        duration_too_short = actual_dur < effective_hard_min
+        checks["duration"] = {
+            "checked": True,
+            "actual_seconds": round(actual_dur, 3),
+            "eligible_total_seconds": (
+                round(float(eligible_total_duration), 3)
+                if eligible_total_duration is not None
+                else None
+            ),
+            "base_hard_min_seconds": round(base_hard_min, 3),
+            "effective_hard_min_seconds": round(effective_hard_min, 3),
+            "soft_max_seconds": round(float(soft_max_seconds), 3),
+            "short_source_relaxed": short_source_relaxed,
+            "duration_too_short": duration_too_short,
+        }
+        checks["duration_too_short"] = duration_too_short
+        checks["duration_ok"] = not duration_too_short
+
+        if duration_too_short:
+            elig_note = (
+                f"（原片有效合规干货 {float(eligible_total_duration):.1f}s）"
+                if eligible_total_duration is not None
+                else ""
+            )
+            blockers.append(
+                f"硬时长拦截(duration_too_short)：成片实测 {actual_dur:.1f}s < 硬下限 {effective_hard_min:.1f}s"
+                f"{elig_note}，请保住优质 Hook 与主干并从高价值候选池补充卖点/工艺/穿搭干货至 95-130s"
+            )
+        elif soft_max_seconds > 0 and actual_dur > float(soft_max_seconds):
+            warnings.append(
+                f"时长偏长提醒：成片实测 {actual_dur:.1f}s 超过软上限 {float(soft_max_seconds):.1f}s（目标 95-130s），可酌情精修"
+            )
+    else:
+        checks["duration"] = {
+            "checked": False,
+            "actual_seconds": round(actual_dur, 3),
+        }
+
+    score = 90 if (det["passed"] and not checks["duration_too_short"]) else 40
     if not skip_ai_review:
         script_lines = "\n".join(
             f"[{c.id}] ({(c.target_start or 0.0):.1f}s-{(c.target_end or c.duration):.1f}s)"
@@ -388,9 +520,9 @@ def evaluate_publish_gate(
             for c in clauses
         )
         prompt = (
-            f"你是抖音高端女装短视频上线总审官（主品：{main_product or '主推女装'}）。\n"
-            "请以《塞纳回忆》等抖音女装爆款成片为标杆，对以下成片完整字幕做【5 项上线终检】：\n"
-            "1. hook_ok（一票否决硬项）：黄金前 3 秒（1-2 句、2-6s）是否属于以下任一高抓手爆款开场：\n"
+            f"你是抖音高端女装短视频上线总审官（主品：{main_product or '主推女装'}；当前成片实测时长：{actual_dur:.1f}s，共 {len(clauses)} 条子句）。\n"
+            "请以《塞纳回忆》等抖音女装爆款成片为标杆，对以下成片完整字幕做【5 项上线终检】（目标成片时长 95-130s、硬下限 >= 90s，五幕节奏：Hook 3-6s → 痛点+面料版型 25-35s → 工艺细节+上身实证 25-35s → 多场景穿搭+全色系对比 25-35s → 干脆收尾 5-10s）：\n"
+            "1. hook_ok（一票否决硬项）：黄金前 3 秒（1-2 句、3-6s）是否属于以下任一高抓手爆款开场：\n"
             "   - 精准场景直击问句（如「要参加公司年会吗姐妹们 / 要参加大型商务场合吗」等一秒命中刚需穿着场景的提问开场）；\n"
             "   - 强氛围定调 / 痛点反差击穿 / 显瘦显腿长视觉实证 / 高端工艺与专柜级背书；\n"
             "   若出现连词起句（如而且/所以/但是/然后）、平淡唠嗑铺垫、无头悬空指代句或毫无刷屏抓手，必须判 hook_ok=false！\n"
@@ -410,6 +542,7 @@ def evaluate_publish_gate(
             "  - 明显串品（脱离主品推销另一件衣服）；\n"
             "  - 明显半截残句、异常截断、或连续 3 遍以上车轱辘复读。\n"
             "● 绝不能判为 Blocker（严禁因这些词扣分至 85 分以下，最多在 warnings 轻提或直接忽略）：\n"
+            "  - 为达到 95-130s 爆款含金量而保留的多维度卖点、工艺实测、多色系风格对比与多场景穿搭（只要逻辑清晰、无纯唠嗑水话，绝不因成片在 95-135s 区间而判偏长或扣分）；\n"
             "  - 抖音女装行业通用风格与质感词：小香风、莫兰迪、老钱风、高奢 / 高奢感、出口级别、奥地利钻 / 水钻、精纺羊毛、百分百羊毛；\n"
             "  - 常见带货口播表达与网感词：显瘦 / 巨显瘦、完全不扎、不扎、很高级、板正、万元级别、专柜无压力、姐妹们 / 宝贝们、给到夯、漂亮饭、白牛等；\n"
             "  - 客观身材参数（身高1米6、体重102斤、臀围92等）和面料客观参数（门幅1米08、用量2米9等）。\n"

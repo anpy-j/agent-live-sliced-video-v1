@@ -22,7 +22,13 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .db import Store, utc_now, STAGE_DEFINITIONS
-from .pipeline_versions import LITE_VERSIONS, PRO_CUT_DEFAULT_TARGET, stages_for
+from .pipeline_versions import (
+    DIRECT_PUBLISH_DEFAULT_TARGET,
+    DIRECT_PUBLISH_DEFAULT_TARGET_STR,
+    LITE_VERSIONS,
+    PRO_CUT_DEFAULT_TARGET,
+    stages_for,
+)
 from .pipeline_plugins import (
     PLUGIN_IDS, PRUNE_IDS, SEMANTIC_IDS,
     configuration as plugin_configuration, prune_config, semantic_config,
@@ -231,7 +237,7 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
             target_str = (
                 f"{target_seconds[0]:g}-{target_seconds[1]:g}"
                 if target_seconds and len(target_seconds) == 2
-                else "55-120"
+                else DIRECT_PUBLISH_DEFAULT_TARGET_STR
             )
             project_root_env = os.environ.get("LIVECUT_PROJECT_ROOT", "").strip()
             postprocess_root = Path(project_root_env) if project_root_env else None
@@ -765,11 +771,12 @@ class JobRunner:
         workspace = Path(job["workspace"])
         workspace.mkdir(parents=True, exist_ok=True)
         heartbeat = self._start_heartbeat(job_id)
-        default_target = (
-            PRO_CUT_DEFAULT_TARGET
-            if job.get("pipeline_version") in {"pro_cut", "direct_publish"}
-            else (70.0, 90.0)
-        )
+        if job.get("pipeline_version") == "direct_publish":
+            default_target = DIRECT_PUBLISH_DEFAULT_TARGET
+        elif job.get("pipeline_version") == "pro_cut":
+            default_target = PRO_CUT_DEFAULT_TARGET
+        else:
+            default_target = (70.0, 90.0)
         target_seconds = self._parse_target_seconds(job.get("target_seconds"), default=default_target)
         # 成片重组的语义去重、分类和顺序是一个整体决策；局部重跑会让后续结果失配。
         # 即使历史 UI 留下 run_stage，也按完整重组流程执行一次。

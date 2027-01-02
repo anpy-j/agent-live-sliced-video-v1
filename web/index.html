@@ -126,13 +126,13 @@
                   <option value="v3">V3 · 逐子句 AI 精选</option>
                 </optgroup>
               </select>
-              <small class="version-select-hint" id="directVersionHint" style="display:none">AI 直发成片自动完成转写、文案校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯自动拦截并落剪映草稿供复核。</small>
+              <small class="version-select-hint" id="directVersionHint" style="display:none">AI 直发成片（目标 95–130s，硬下限 ≥90s）自动完成转写、文案校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯自动拦截并落剪映草稿供复核。</small>
             </label>
             <div class="pipeline-cards" id="directPipelineCards" role="group" aria-label="推荐剪辑版本">
               <button type="button" class="pipeline-card" data-pipeline-card="direct_publish" data-sync-select="directPipelineVersion">
                 <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 直发成片</b><em>推荐</em></span>
                 <small>文案校对 + 静音垫镜 + 发布质检门</small>
-                <span class="pipeline-card-tags"><i>55–120s</i><i>绿灯直发</i><i>剪映草稿</i></span>
+                <span class="pipeline-card-tags"><i>95–130s (≥90s)</i><i>绿灯直发</i><i>剪映草稿</i></span>
               </button>
               <button type="button" class="pipeline-card" data-pipeline-card="draft_clean" data-sync-select="directPipelineVersion">
                 <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 去杂底稿</b><em>快出稿</em></span>
@@ -188,19 +188,19 @@
             <div class="range-inputs">
               <label class="field">
                 <span class="field-label">最短时长（秒）</span>
-                <input type="number" name="target_min" min="10" max="600" step="1" value="55">
+                <input type="number" name="target_min" min="10" max="600" step="1" value="95">
               </label>
               <span class="range-sep">至</span>
               <label class="field">
                 <span class="field-label">最长时长（秒）</span>
-                <input type="number" name="target_max" min="15" max="600" step="1" value="120">
+                <input type="number" name="target_max" min="15" max="600" step="1" value="130">
               </label>
             </div>
             <div class="duration-presets" id="durationPresets">
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
-              <button type="button" class="preset-chip active" data-min="55" data-max="120">55–120s 直发/精剪</button>
+              <button type="button" class="preset-chip" data-min="55" data-max="120">55–120s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="70" data-max="90">70–90s 经典</button>
-              <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>
+              <button type="button" class="preset-chip active" data-min="95" data-max="130">95–130s AI直发(≥90s)</button>
               <button type="button" class="preset-chip" data-min="120" data-max="180">120–180s 深度</button>
             </div>
             <small class="field-hint">AI 精选编排（S4）会通读初筛候选，剔除无效话术，选择完整表达并编成连贯成片；有效内容不足时按实际时长输出。</small>
@@ -232,13 +232,13 @@
                 <option value="v3">V3 · 逐子句 AI 精选</option>
               </optgroup>
             </select>
-            <small class="version-select-hint" id="timelineVersionHint" style="display:none">AI 直发成片自动完成转写、文案校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯自动拦截并落剪映草稿供复核。</small>
+            <small class="version-select-hint" id="timelineVersionHint" style="display:none">AI 直发成片（目标 95–130s，硬下限 ≥90s）自动完成转写、文案校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯自动拦截并落剪映草稿供复核。</small>
           </label>
           <div class="pipeline-cards" id="timelinePipelineCards" role="group" aria-label="推荐剪辑版本">
             <button type="button" class="pipeline-card" data-pipeline-card="direct_publish" data-sync-select="timelinePipelineVersion">
               <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 直发成片</b><em>推荐</em></span>
               <small>文案校对 + 静音垫镜 + 发布质检门</small>
-              <span class="pipeline-card-tags"><i>55–120s</i><i>绿灯直发</i><i>剪映草稿</i></span>
+              <span class="pipeline-card-tags"><i>95–130s (≥90s)</i><i>绿灯直发</i><i>剪映草稿</i></span>
             </button>
             <button type="button" class="pipeline-card" data-pipeline-card="draft_clean" data-sync-select="timelinePipelineVersion">
               <span class="pipeline-card-top"><span class="pipeline-card-glyph" aria-hidden="true"></span><b>AI 去杂底稿</b><em>快出稿</em></span>
@@ -291,15 +291,15 @@
           <div id="timelineDurationSection" style="display:grid;gap:1rem">
             <header class="section-head"><i>2</i><div><b>目标时长范围</b><small>AI 从剪映保留的虚拟时间线中精选出的最终成片总时长</small></div></header>
             <div class="range-inputs">
-              <label class="field"><span class="field-label">最短时长（秒）</span><input type="number" name="timeline_target_min" min="10" max="600" step="1" value="55"></label>
+              <label class="field"><span class="field-label">最短时长（秒）</span><input type="number" name="timeline_target_min" min="10" max="600" step="1" value="95"></label>
               <span class="range-sep">至</span>
-              <label class="field"><span class="field-label">最长时长（秒）</span><input type="number" name="timeline_target_max" min="15" max="600" step="1" value="120"></label>
+              <label class="field"><span class="field-label">最长时长（秒）</span><input type="number" name="timeline_target_max" min="15" max="600" step="1" value="130"></label>
             </div>
             <div class="duration-presets" id="timelineDurationPresets">
               <button type="button" class="preset-chip" data-min="45" data-max="60">45–60s 紧凑</button>
-              <button type="button" class="preset-chip active" data-min="55" data-max="120">55–120s 直发/精剪</button>
+              <button type="button" class="preset-chip" data-min="55" data-max="120">55–120s 爆款精剪</button>
               <button type="button" class="preset-chip" data-min="70" data-max="90">70–90s 经典</button>
-              <button type="button" class="preset-chip" data-min="90" data-max="120">90–120s 充实</button>
+              <button type="button" class="preset-chip active" data-min="95" data-max="130">95–130s AI直发(≥90s)</button>
               <button type="button" class="preset-chip" data-min="120" data-max="180">120–180s 深度</button>
             </div>
             <small class="field-hint">这里控制的是最终 AI 成片时长，不是剪映草稿本身的 30–60 分钟时长。</small>

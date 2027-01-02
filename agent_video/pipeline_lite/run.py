@@ -23,9 +23,21 @@ from .models import (
     VERSION_DIRECT_PUBLISH,
     VERSION_DRAFT_CLEAN,
 )
-from .publish_gate import evaluate_publish_gate, run_deterministic_gate
+from .publish_gate import (
+    DIRECT_PUBLISH_HARD_MIN_SECONDS,
+    compute_effective_hard_min_duration,
+    compute_eligible_total_duration,
+    evaluate_publish_gate,
+    run_deterministic_gate,
+)
 from .render import export_srt_and_txt, render_direct_publish
-from .semantic import LlmJsonFn, proofread_subtitles, run_semantic_clean, run_semantic_story
+from .semantic import (
+    DEFAULT_STORY_TARGET_SECONDS,
+    LlmJsonFn,
+    proofread_subtitles,
+    run_semantic_clean,
+    run_semantic_story,
+)
 from .vision_broll import (
     VisionFn,
     plan_broll_overlays,
@@ -58,12 +70,78 @@ def _emit(on_stage: StageCallback | None, stage: str, status: str, detail: str =
         on_stage(stage, status, detail)
 
 
+def _spans_changed_significantly(old_spans: list[Any], new_spans: list[Any]) -> bool:
+    """判断自愈/扩充后定稿 span 是否发生显著变化，决定是否需要重跑定稿 B-Roll 体检与高清二审。"""
+    if not old_spans or not new_spans:
+        return bool(old_spans) != bool(new_spans)
+    old_dur = max((sp.target_end for sp in old_spans), default=0.0)
+    new_dur = max((sp.target_end for sp in new_spans), default=0.0)
+    if abs(new_dur - old_dur) >= 10.0:
+        return True
+    if old_dur > 0 and abs(new_dur - old_dur) / old_dur >= 0.15:
+        return True
+    old_ids = {c.id for sp in old_spans for c in sp.clauses}
+    new_ids = {c.id for sp in new_spans for c in sp.clauses}
+    union = old_ids | new_ids
+    if union:
+        overlap_ratio = len(old_ids & new_ids) / len(union)
+        if overlap_ratio < 0.80:
+            return True
+    return abs(len(new_spans) - len(old_spans)) >= 3
+
+
+def _build_expanded_candidate_pool(
+    story_pool: list[Any],
+    all_clauses: list[Any],
+    hard_excluded_ids: set[int],
+    *,
+    min_pool_seconds: float,
+) -> list[Any]:
+    """当扩充自愈发现阶段 A 精华池偏窄时，从全片合规子句中补充完整句组，防止因池子过小扩不到 95s。"""
+    pool_avail = [c for c in story_pool if c.id not in hard_excluded_ids]
+    pool_dur = sum(max(0.0, c.end - c.start) for c in pool_avail)
+    if pool_dur >= min_pool_seconds or len(all_clauses) <= len(story_pool):
+        return story_pool
+
+    det_all = run_deterministic_gate(all_clauses)
+    blocked = _expand_drop_ids_with_groups(set(det_all.get("blocker_clause_ids") or []), all_clauses)
+    blocked |= _expand_drop_ids_with_groups(set(hard_excluded_ids), all_clauses)
+    eligible_all = [c for c in all_clauses if c.id not in blocked]
+    if len(eligible_all) <= 600:
+        return eligible_all
+
+    # 超长素材：在保留现有 story_pool 的基础上按均匀步长补充完整句组至约 260s
+    target_pool_dur = max(260.0, min_pool_seconds + 80.0)
+    picked_ids = {c.id for c in pool_avail}
+    groups: dict[int, list[int]] = {}
+    for c in eligible_all:
+        if c.split_from is not None:
+            groups.setdefault(c.split_from, []).append(c.id)
+    by_id = {c.id: c for c in eligible_all}
+    remaining = [c for c in eligible_all if c.id not in picked_ids and len(c.display_text.strip()) >= 6]
+    if remaining:
+        need = target_pool_dur - pool_dur
+        avg_dur = max(1.5, sum(max(0.5, c.end - c.start) for c in remaining) / len(remaining))
+        step = max(1, len(remaining) // max(1, int(need / avg_dur) + 8))
+        cur_dur = pool_dur
+        for idx in range(0, len(remaining), step):
+            if cur_dur >= target_pool_dur:
+                break
+            cand = remaining[idx]
+            add_ids = groups.get(cand.split_from, [cand.id]) if cand.split_from is not None else [cand.id]
+            for cid in add_ids:
+                if cid not in picked_ids and cid in by_id:
+                    picked_ids.add(cid)
+                    cur_dur += max(0.0, by_id[cid].end - by_id[cid].start)
+    return [c for c in eligible_all if c.id in picked_ids]
+
+
 def run_lite_pipeline(
     source: str | Path | VirtualTimeline,
     workspace: str | Path,
     *,
     mode: str = VERSION_DIRECT_PUBLISH,
-    target_seconds: str = "55-100",
+    target_seconds: str = DEFAULT_STORY_TARGET_SECONDS,
     output_stem: str | None = None,
     draft_root: str | Path | None = None,
     shared_dir: str | Path | None = None,
@@ -84,6 +162,7 @@ def run_lite_pipeline(
     model: str | None = None,
     skip_vision: bool = False,
     skip_ai_gate: bool = False,
+    hard_min_duration: float = DIRECT_PUBLISH_HARD_MIN_SECONDS,
     min_heal_duration: float = MIN_SELF_HEAL_DURATION,
     max_heal_rounds: int = MAX_SELF_HEAL_ROUNDS,
 ) -> LiteRunResult:
@@ -178,11 +257,19 @@ def run_lite_pipeline(
     dedup_snapshot = build_dedup_snapshot(effective_dedup)
     dedup_snapshot_path = write_dedup_snapshot(ws, dedup_snapshot)
 
+    # 智能短素材保护：预先计算全片非拦截合规子句总时长 eligible_total_dur 及生效硬下限
+    eligible_total_dur, eligible_clause_count = compute_eligible_total_duration(all_clauses)
+    effective_hard_min, short_source_relaxed = compute_effective_hard_min_duration(
+        eligible_total_dur,
+        hard_min_seconds=hard_min_duration,
+    )
+
     _emit(on_stage, "story", "running", "执行全局带货叙事重排与字幕错字校对")
     story_res = run_semantic_story(
         all_clauses,
         target_seconds=target_seconds,
         product_hint=product_hint,
+        hard_min_seconds=effective_hard_min,
         llm_fn=llm_fn,
         provider=provider,
         model=model,
@@ -227,9 +314,14 @@ def run_lite_pipeline(
 
     _emit(on_stage, "gate", "running", "执行双层发布质检门")
     aligned_clauses = [c for sp in spans for c in sp.clauses]
+    initial_spans = list(spans)
+    cur_dur = max((sp.target_end for sp in spans), default=0.0)
     gate = evaluate_publish_gate(
         aligned_clauses,
         main_product=main_product,
+        eligible_total_duration=eligible_total_dur,
+        actual_duration_seconds=cur_dur,
+        hard_min_seconds=hard_min_duration,
         llm_fn=llm_fn,
         provider=provider,
         model=model,
@@ -239,35 +331,62 @@ def run_lite_pipeline(
 
     self_heal_meta: dict[str, Any] = {"triggered": False, "rounds": []}
     # 最多 2 轮真自愈闭环：
-    # - 若问题出在 Hook 或五幕结构衔接（hook_ok=false / structure_flow_ok=false），携带质检官具体意见重新调用语义编导换开头+重排结构；
-    # - 若仅存在具体违规/复读/截断子句（blocker_clause_ids），精准剔除并重对齐复检。
+    # - 若仅时长不足（duration_too_short=true 且 Hook/结构已达标），保住现有优质 Hook 与主干，触发扩充自愈补齐高价值干货至 >= 95s；
+    # - 若问题出在 Hook 或五幕结构衔接（hook_ok=false / structure_flow_ok=false），携带质检官具体意见重写重排（若同时偏短一并拉升时长）；
+    # - 若仅存在具体违规/复读/截断子句（blocker_clause_ids），精准剔除并重对齐复检（剔除后若掉下 90s，下一轮自动扩充自愈）。
     if gate.status == "yellow" and max(0, int(max_heal_rounds)) > 0:
         round1_snapshot = gate.to_dict()
         heal_rounds_log: list[dict[str, Any]] = []
         accumulated_removed: list[int] = []
         hard_excluded_ids: set[int] = set()
-        orig_dur = max((sp.target_end for sp in spans), default=0.0)
+        orig_dur = cur_dur
         max_rounds = max(1, min(2, int(max_heal_rounds)))
 
         for round_idx in range(1, max_rounds + 1):
             if gate.status != "yellow":
                 break
             needs_rewrite = bool(gate.checks.get("needs_story_rewrite"))
+            duration_too_short = bool(gate.checks.get("duration_too_short"))
             revision_advice = str(gate.checks.get("revision_advice") or "").strip()
             det_ids = set((gate.checks.get("deterministic") or {}).get("blocker_clause_ids") or [])
             hard_excluded_ids.update(det_ids)
+            cur_dur = max((sp.target_end for sp in spans), default=0.0)
 
-            if needs_rewrite:
-                # 若同时有合规/流畅度具体违规句，将其加入排除集（避免重写再次选入违禁/车轱辘句）
+            if needs_rewrite or duration_too_short:
+                expand_only = duration_too_short and not needs_rewrite
+                strategy_name = (
+                    "expand_duration"
+                    if expand_only
+                    else ("rewrite_and_expand" if duration_too_short else "rewrite_story")
+                )
+                # 若同时有合规/流畅度/串品具体违规句，将其加入排除集（避免重写/扩充再次选入）
                 ai_rev = gate.checks.get("ai_review") or {}
-                if ai_rev.get("compliance_ok") is False or ai_rev.get("fluency_ok") is False or ai_rev.get("single_product_ok") is False:
+                if (
+                    det_ids
+                    or ai_rev.get("compliance_ok") is False
+                    or ai_rev.get("fluency_ok") is False
+                    or ai_rev.get("single_product_ok") is False
+                ):
                     hard_excluded_ids.update(gate.blocker_clause_ids)
 
                 feedback_parts: list[str] = []
-                if gate.checks.get("hook_ok") is False:
-                    feedback_parts.append("【开头 Hook 不合格】前 3 秒开头偏平淡/连词起句/无头悬空，必须从候选池换用短平快 2-6s 王炸强 Hook 开场！")
-                if gate.checks.get("structure_flow_ok") is False:
-                    feedback_parts.append("【结构衔接不合格】必须按《塞纳回忆》五幕递进重排（Hook → 痛点+面料版型 → 工艺实证 → 穿搭配色 → 干脆收尾），消除跳题与超长唠嗑段！")
+                if expand_only:
+                    deficit = max(0.0, max(95.0, effective_hard_min + 5.0) - cur_dur)
+                    feedback_parts.append(
+                        f"【时长不足扩充】当前成片仅 {cur_dur:.1f}s（低于硬下限 {effective_hard_min:.1f}s），"
+                        f"Hook 与五幕主干已过关，请原样保住优质开头与核心主干，"
+                        f"从高价值候选池补充至少 {deficit:.1f}s 遗漏的卖点/工艺实测/多色穿搭干货，使总时长稳超 95-125s！"
+                    )
+                else:
+                    if gate.checks.get("hook_ok") is False:
+                        feedback_parts.append("【开头 Hook 不合格】前 3 秒开头偏平淡/连词起句/无头悬空，必须从候选池换用短平快 3-6s 王炸强 Hook 开场！")
+                    if gate.checks.get("structure_flow_ok") is False:
+                        feedback_parts.append("【结构衔接不合格】必须按《塞纳回忆》五幕递进重排（Hook → 痛点+面料版型 → 工艺实证 → 穿搭配色 → 干脆收尾），消除跳题与超长唠嗑段！")
+                    if duration_too_short:
+                        feedback_parts.append(
+                            f"【同步扩充时长】当前成片仅 {cur_dur:.1f}s < 硬下限 {effective_hard_min:.1f}s，"
+                            "请充分保留高价值卖点/工艺/穿搭金句（约 45-65 句），确保最终时长稳达 95-125s！"
+                        )
                 if gate.blockers:
                     feedback_parts.append("阻塞项：" + "；".join(gate.blockers))
                 if revision_advice:
@@ -275,21 +394,35 @@ def run_lite_pipeline(
                 feedback_text = "\n".join(feedback_parts)
 
                 prev_ids = [c.id for c in selected]
-                _emit(
-                    on_stage,
-                    "gate",
-                    "running",
-                    f"触发第 {round_idx} 轮语义编导重写自愈（更换 Hook / 重排五幕结构）",
+                backbone_ids = [cid for cid in prev_ids if cid not in hard_excluded_ids]
+                candidate_pool = (
+                    _build_expanded_candidate_pool(
+                        story_pool,
+                        all_clauses,
+                        hard_excluded_ids,
+                        min_pool_seconds=max(160.0, effective_hard_min * 1.65),
+                    )
+                    if duration_too_short
+                    else story_pool
                 )
+                stage_msg = (
+                    f"触发第 {round_idx} 轮时长扩充自愈（当前 {cur_dur:.1f}s < {effective_hard_min:.1f}s，保主干补充高价值干货至 95-125s）"
+                    if expand_only
+                    else f"触发第 {round_idx} 轮语义编导重写自愈（更换 Hook / 重排五幕结构）"
+                )
+                _emit(on_stage, "gate", "running", stage_msg)
                 rewritten_res = run_semantic_story(
                     all_clauses,
                     target_seconds=target_seconds,
                     product_hint=main_product,
-                    prebuilt_pool=story_pool,
+                    prebuilt_pool=candidate_pool,
                     hook_candidate_ids=story_hook_ids,
                     revision_feedback=feedback_text,
-                    previous_ordered_ids=prev_ids,
+                    previous_ordered_ids=backbone_ids,
                     exclude_clause_ids=hard_excluded_ids,
+                    expand_duration_only=expand_only,
+                    current_duration_seconds=cur_dur,
+                    hard_min_seconds=effective_hard_min,
                     llm_fn=llm_fn,
                     provider=provider,
                     model=model,
@@ -321,7 +454,7 @@ def run_lite_pipeline(
                     heal_rounds_log.append(
                         {
                             "round": round_idx,
-                            "strategy": "rewrite_story",
+                            "strategy": strategy_name,
                             "applied": False,
                             "stopped_reason": "rewritten_order_unchanged" if new_ids == prev_ids else "empty_rewrite",
                         }
@@ -330,17 +463,29 @@ def run_lite_pipeline(
 
                 healed_spans = build_aligned_spans(rewritten_selected, all_clauses, align_audio=align_audio)
                 healed_dur = max((sp.target_end for sp in healed_spans), default=0.0)
-                min_allowed_dur = min(float(min_heal_duration), orig_dur * 0.6) if orig_dur > 0 else 0.0
-                if not healed_spans or healed_dur < min_allowed_dur:
-                    heal_rounds_log.append(
-                        {
-                            "round": round_idx,
-                            "strategy": "rewrite_story",
-                            "applied": False,
-                            "stopped_reason": f"重写后时长 {healed_dur:.1f}s < 最低阈值 {min_allowed_dur:.1f}s",
-                        }
-                    )
-                    break
+                if expand_only:
+                    if not healed_spans or (healed_dur <= cur_dur + 0.5 and healed_dur < effective_hard_min):
+                        heal_rounds_log.append(
+                            {
+                                "round": round_idx,
+                                "strategy": strategy_name,
+                                "applied": False,
+                                "stopped_reason": f"扩充后时长未有效提升（{healed_dur:.1f}s vs 原 {cur_dur:.1f}s）",
+                            }
+                        )
+                        break
+                else:
+                    min_allowed_dur = min(float(min_heal_duration), orig_dur * 0.6) if orig_dur > 0 else 0.0
+                    if not healed_spans or healed_dur < min_allowed_dur:
+                        heal_rounds_log.append(
+                            {
+                                "round": round_idx,
+                                "strategy": strategy_name,
+                                "applied": False,
+                                "stopped_reason": f"重写后时长 {healed_dur:.1f}s < 最低阈值 {min_allowed_dur:.1f}s",
+                            }
+                        )
+                        break
 
                 old_spans = spans
                 selected = rewritten_selected
@@ -351,6 +496,9 @@ def run_lite_pipeline(
                 gate = evaluate_publish_gate(
                     aligned_clauses,
                     main_product=main_product,
+                    eligible_total_duration=eligible_total_dur,
+                    actual_duration_seconds=healed_dur,
+                    hard_min_seconds=hard_min_duration,
                     llm_fn=llm_fn,
                     provider=provider,
                     model=model,
@@ -360,10 +508,11 @@ def run_lite_pipeline(
                 heal_rounds_log.append(
                     {
                         "round": round_idx,
-                        "strategy": "rewrite_story",
+                        "strategy": strategy_name,
                         "applied": True,
                         "previous_ordered_ids": prev_ids,
                         "new_ordered_ids": new_ids,
+                        "previous_duration_seconds": round(cur_dur, 3),
                         "duration_seconds": round(healed_dur, 3),
                         "after_status": gate.status,
                         "after_score": gate.score,
@@ -410,6 +559,9 @@ def run_lite_pipeline(
                 gate = evaluate_publish_gate(
                     aligned_clauses,
                     main_product=main_product,
+                    eligible_total_duration=eligible_total_dur,
+                    actual_duration_seconds=healed_dur,
+                    hard_min_seconds=hard_min_duration,
                     llm_fn=llm_fn,
                     provider=provider,
                     model=model,
@@ -436,26 +588,37 @@ def run_lite_pipeline(
         if applied_rounds:
             last_round = applied_rounds[-1]
             strategies = list(dict.fromkeys(str(r.get("strategy") or "") for r in applied_rounds))
-            # 若重写自愈更换了定稿 span 且准备交付（绿灯或 force_render），对最终 span 重跑 A 轨体检与高清二审垫镜，确保不漏检、不跳二审、不串色
+            story_changed = any(
+                s in strategies for s in ("rewrite_story", "expand_duration", "rewrite_and_expand")
+            ) or _spans_changed_significantly(initial_spans, spans)
+            # 若重写/扩充自愈导致定稿 span 变动较大且准备交付（绿灯或 force_render），对最终 span 重跑 A 轨体检与高清二审垫镜
             if (
-                "rewrite_story" in strategies
+                story_changed
                 and not skip_vision
                 and (gate.status == "green" or force_render)
-                and vision_meta.get("b_candidates")
             ):
                 _emit(
                     on_stage,
                     "vision",
                     "running",
-                    "重写自愈定稿后，对最终片段重跑 A 轨体检与高清二审垫镜",
+                    "扩充/重写自愈定稿后，对最终片段重跑 A 轨体检与高清二审垫镜",
                 )
-                overlays, vision_meta = replan_broll_after_story_rewrite(
-                    spans,
-                    vision_meta,
-                    ws,
-                    main_product=main_product,
-                    vision_fn=vision_fn,
-                )
+                if vision_meta.get("b_candidates"):
+                    overlays, vision_meta = replan_broll_after_story_rewrite(
+                        spans,
+                        vision_meta,
+                        ws,
+                        main_product=main_product,
+                        vision_fn=vision_fn,
+                    )
+                else:
+                    overlays, vision_meta = plan_broll_overlays(
+                        spans,
+                        all_clauses,
+                        ws,
+                        main_product=main_product,
+                        vision_fn=vision_fn,
+                    )
                 _emit(
                     on_stage,
                     "vision",
@@ -477,11 +640,12 @@ def run_lite_pipeline(
                 "healed_to_green": gate.status == "green",
             }
             gate.checks["self_heal"] = self_heal_meta
-            action_desc = (
-                "语义编导重写/重排"
-                if "rewrite_story" in strategies
-                else f"剔除子句 {accumulated_removed}"
-            )
+            if "expand_duration" in strategies and "rewrite_story" not in strategies and "rewrite_and_expand" not in strategies:
+                action_desc = "时长不足保主干扩充自愈"
+            elif any(s in strategies for s in ("rewrite_story", "rewrite_and_expand")):
+                action_desc = "语义编导重写/扩充重排"
+            else:
+                action_desc = f"剔除子句 {accumulated_removed}"
             if gate.status == "green":
                 warnings.append(
                     f"已触发 {len(applied_rounds)} 轮自动自愈精修（{action_desc}），复检转绿灯（{gate.score} 分）"
@@ -602,6 +766,14 @@ def run_lite_pipeline(
             "corrections": corrections,
             "vision": vision_meta,
             "self_heal": self_heal_meta,
+            "duration_gate": {
+                "eligible_total_seconds": round(eligible_total_dur, 3),
+                "eligible_clause_count": eligible_clause_count,
+                "hard_min_seconds": round(float(hard_min_duration), 3),
+                "effective_hard_min_seconds": round(effective_hard_min, 3),
+                "short_source_relaxed": short_source_relaxed,
+                "final_duration_seconds": round(total_dur, 3),
+            },
             "dedup_snapshot": dedup_snapshot,
             "dedup_snapshot_path": str(dedup_snapshot_path),
             "render": render_meta,

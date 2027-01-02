@@ -1874,5 +1874,244 @@ def test_phase31_phone_gate_remap_hd_guard_and_per_slot_color_matching(tmp_path:
     assert "要参加公司年会吗姐妹们" in seen_gate_prompts[0]
 
 
+# 24. 硬时长 >= 90s 门禁、扩充自愈拉升至 >= 95s、极短原片动态放宽不死循环与 B-Roll 扩容/去重
+def test_hard_min_90s_blocker_expand_self_heal_and_short_source_protection(tmp_path: Path):
+    from agent_video.pipeline_lite.publish_gate import (
+        DIRECT_PUBLISH_HARD_MIN_SECONDS,
+        compute_effective_hard_min_duration,
+        compute_eligible_total_duration,
+    )
+    from agent_video.pipeline_lite.vision_broll import (
+        MAX_A_SLOTS,
+        MAX_OVERLAYS_PER_VIDEO,
+        replan_broll_after_story_rewrite,
+    )
+
+    # 24a. 智能短素材保护：原片有效合规干货 >= 95s 时严守 90.0s 硬下限；< 95s 时按比例动态放宽
+    eff_full, relaxed_full = compute_effective_hard_min_duration(240.0)
+    assert eff_full == DIRECT_PUBLISH_HARD_MIN_SECONDS == 90.0 and relaxed_full is False
+
+    eff_short, relaxed_short = compute_effective_hard_min_duration(60.0)
+    assert relaxed_short is True and 30.0 <= eff_short <= 45.0
+
+    # 24b. 充足素材下，成片 60s < 90s 即使 AI 给 95 分且 5 项全绿，仍必须触发 duration_too_short 硬 blocker 禁止绿灯
+    short_cut = [
+        LiteClause(id=i, start=i * 3.0, end=(i + 1) * 3.0, text=f"高价值卖点句{i}", target_start=i * 3.0, target_end=(i + 1) * 3.0)
+        for i in range(20)  # 60.0s
+    ]
+    gate_blocked = evaluate_publish_gate(
+        short_cut,
+        main_product="职场经典皮裤",
+        eligible_total_duration=240.0,
+        actual_duration_seconds=60.0,
+        llm_fn=lambda p, s: {
+            "score": 95,
+            "hook_ok": True,
+            "structure_flow_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "",
+            "warnings": [],
+        },
+    )
+    assert gate_blocked.status == "yellow" and not gate_blocked.passed and gate_blocked.score <= 79
+    assert gate_blocked.checks["duration_too_short"] is True
+    assert any("duration_too_short" in b for b in gate_blocked.blockers)
+
+    # 24c. 极短原片（有效素材仅 54s < 95s）：选中 42s >= 动态放宽下限(35.1s) 直接绿灯，不死循环
+    tiny_source_clauses = [
+        LiteClause(id=i, start=i * 3.0, end=(i + 1) * 3.0, text=f"极短素材卖点句{i}", target_start=i * 3.0, target_end=(i + 1) * 3.0)
+        for i in range(18)  # 54s total
+    ]
+    elig_dur, elig_cnt = compute_eligible_total_duration(tiny_source_clauses)
+    assert elig_dur == 54.0 and elig_cnt == 18
+    gate_tiny = evaluate_publish_gate(
+        tiny_source_clauses[:14],  # 42s
+        main_product="短素材测试款",
+        eligible_total_duration=elig_dur,
+        actual_duration_seconds=42.0,
+        llm_fn=lambda p, s: {
+            "score": 91,
+            "hook_ok": True,
+            "structure_flow_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "",
+            "warnings": [],
+        },
+    )
+    assert gate_tiny.status == "green" and gate_tiny.passed
+    assert gate_tiny.checks["duration"]["short_source_relaxed"] is True
+    assert gate_tiny.checks["duration_too_short"] is False
+
+    # 24d. 端到端扩充自愈：首轮仅 60s（Hook 与结构均绿）触发 duration_too_short -> 保主干扩充自愈拉升至 105s 转绿灯 + 重跑定稿 B-Roll
+    mp4 = _make_test_mp4(tmp_path / "long_live.mp4", duration_s=150.0, size="160x240")
+
+    def mock_long_asr(wav_path: str, workdir: str):
+        sents = [
+            {"start": i * 3.0, "end": (i + 1) * 3.0, "text": f"这件高定皮裤上身显瘦有垂感第{i}句。"}
+            for i in range(50)  # 150s 有效素材
+        ]
+        words = [{"s": s["start"], "e": s["end"], "w": s["text"]} for s in sents]
+        return sents, words
+
+    story_prompts: list[str] = []
+    gate_calls = 0
+
+    def expand_llm(prompt: str, schema: dict):
+        nonlocal gate_calls
+        props = schema.get("properties", {})
+        if "ordered_ids" in props:
+            story_prompts.append(prompt)
+            if len(story_prompts) == 1:
+                # 首轮仅选 20 句 = 60s（< 90s 硬下限）
+                assert "95-130" in prompt and "45-65" in prompt
+                ids = list(range(20))
+                return {
+                    "main_product": "高定蛋白皮裤",
+                    "sections": [
+                        {"role": "hook", "ids": ids[:2]},
+                        {"role": "selling_point", "ids": ids[2:8]},
+                        {"role": "proof", "ids": ids[8:13]},
+                        {"role": "styling", "ids": ids[13:18]},
+                        {"role": "closing", "ids": ids[18:20]},
+                    ],
+                    "ordered_ids": ids,
+                }
+            # 第二轮扩充自愈：必须收到「时长不足扩充自愈指令」且保住前 20 句主干，扩充至 35 句 = 105s
+            assert "时长不足扩充自愈指令" in prompt
+            ids = list(range(35))
+            return {
+                "main_product": "高定蛋白皮裤",
+                "sections": [
+                    {"role": "hook", "ids": ids[:2]},
+                    {"role": "selling_point", "ids": ids[2:12]},
+                    {"role": "proof", "ids": ids[12:22]},
+                    {"role": "styling", "ids": ids[22:32]},
+                    {"role": "closing", "ids": ids[32:35]},
+                ],
+                "ordered_ids": ids,
+            }
+        if "corrections" in props:
+            return {"corrections": []}
+        gate_calls += 1
+        return {
+            "score": 93,
+            "hook_ok": True,
+            "structure_flow_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "",
+            "warnings": [],
+        }
+
+    res_exp = run_lite_pipeline(
+        mp4,
+        tmp_path / "ws_expand",
+        mode=VERSION_DIRECT_PUBLISH,
+        draft_root=tmp_path / "jy_drafts",
+        shared_dir=tmp_path / "shared",
+        asr_fn=mock_long_asr,
+        llm_fn=expand_llm,
+        skip_vision=True,
+        align_audio=False,
+    )
+    assert len(story_prompts) == 2 and gate_calls == 2
+    assert res_exp.status == "succeeded"
+    assert res_exp.duration_seconds >= 95.0
+    assert res_exp.quality_gate and res_exp.quality_gate.passed
+    assert res_exp.metadata["self_heal"]["triggered"] is True
+    assert res_exp.metadata["self_heal"]["strategy"] == "expand_duration"
+    assert res_exp.metadata["self_heal"]["healed_to_green"] is True
+    assert res_exp.metadata["duration_gate"]["effective_hard_min_seconds"] == 90.0
+    assert res_exp.metadata["duration_gate"]["short_source_relaxed"] is False
+
+    # 24e. 极短原片即使首轮选短且模型拒绝扩充（返回原序），也不得死循环，干净退出为黄灯
+    mp4_short = _make_test_mp4(tmp_path / "short_live.mp4", duration_s=30.0, size="160x240")
+
+    def mock_short_asr(wav_path: str, workdir: str):
+        sents = [{"start": i * 3.0, "end": (i + 1) * 3.0, "text": f"短片测试句{i}。"} for i in range(10)]  # 30s
+        words = [{"s": s["start"], "e": s["end"], "w": s["text"]} for s in sents]
+        return sents, words
+
+    stubborn_calls = 0
+
+    def stubborn_llm(prompt: str, schema: dict):
+        nonlocal stubborn_calls
+        props = schema.get("properties", {})
+        if "ordered_ids" in props:
+            stubborn_calls += 1
+            # 顽固只选 3 句 = 9s (< 30 * 0.65 = 19.5s)
+            return {"main_product": "短片测试款", "sections": [{"role": "hook", "ids": [0, 1, 2]}], "ordered_ids": [0, 1, 2]}
+        if "corrections" in props:
+            return {"corrections": []}
+        return {
+            "score": 90, "hook_ok": True, "structure_flow_ok": True,
+            "single_product_ok": True, "fluency_ok": True, "compliance_ok": True,
+            "blockers": [], "blocker_clause_ids": [], "revision_advice": "", "warnings": [],
+        }
+
+    res_stubborn = run_lite_pipeline(
+        mp4_short,
+        tmp_path / "ws_stubborn",
+        mode=VERSION_DIRECT_PUBLISH,
+        draft_root=tmp_path / "jy_drafts",
+        shared_dir=tmp_path / "shared",
+        asr_fn=mock_short_asr,
+        llm_fn=stubborn_llm,
+        skip_vision=True,
+        align_audio=False,
+    )
+    assert stubborn_calls == 2  # 首轮 + 1 轮扩充未变立即跳出，绝不死循环
+    assert res_stubborn.status == "yellow_blocked"
+    assert res_stubborn.metadata["duration_gate"]["short_source_relaxed"] is True
+
+    # 24f. vision_broll 适配 95-130s：A 轨上限 36、B-Roll 配额上限 6、扩充重排后自动排除与新 A 轨重叠的旧 B 候选
+    assert MAX_A_SLOTS >= 32 and MAX_A_SLOTS <= 36
+    assert MAX_OVERLAYS_PER_VIDEO == 6
+    final_spans = [
+        VideoSpan("A1", str(mp4_short), 0.0, 6.0, target_start=0.0, target_end=6.0, clauses=[LiteClause(0, 0.0, 6.0, "上身显瘦大长腿")]),
+        VideoSpan("A2", str(mp4_short), 10.0, 16.0, target_start=6.0, target_end=12.0, clauses=[LiteClause(1, 10.0, 16.0, "新增扩充进来的片段")]),
+    ]
+    old_vmeta = {
+        "main_garment_color": "黑色",
+        "b_candidates": [
+            {"id": "B1", "source_path": str(mp4_short), "source_start": 11.0, "source_end": 15.0},  # 与新 A2 重叠，必须过滤
+            {"id": "B2", "source_path": str(mp4_short), "source_start": 20.0, "source_end": 25.0},  # 不重叠，合法保留
+        ],
+        "vision_result": {
+            "main_garment_color": "黑色",
+            "b_candidates": [
+                {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "garment_color": "黑色", "holding_or_looking_at_phone": False, "posture": "standing_full", "mouth_visibility": "none"},
+                {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "garment_color": "黑色", "holding_or_looking_at_phone": False, "posture": "standing_full", "mouth_visibility": "none"},
+            ],
+        },
+        "hd_rejected_b_ids": [],
+    }
+    replanned, replan_meta = replan_broll_after_story_rewrite(
+        final_spans,
+        old_vmeta,
+        tmp_path / "ws_replan",
+        main_product="测试裙",
+        vision_fn=lambda p, pr, am, bm: {
+            "main_garment_color": "黑色",
+            "a_slots": [{"id": a["id"], "garment_color": "黑色", "quality": "bad", "issue": "sitting", "reason": "坐姿"} for a in am],
+        },
+        enable_hd_verify=False,
+    )
+    assert replan_meta.get("replanned_after_rewrite") is True
+    assert len(replanned) == 1 and replanned[0].b_candidate_id == "B2"  # B1 因与新 A2 重叠已被自动剔除
+
+
+
 
 

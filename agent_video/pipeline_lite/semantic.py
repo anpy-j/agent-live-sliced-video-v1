@@ -42,6 +42,10 @@ STORY_TWO_STAGE_MIN_CLAUSES = 450
 STORY_TWO_STAGE_MIN_CHARS = 16000
 STORY_DISTILL_BATCH_SIZE = 200
 STORY_DISTILL_WORKERS = 3
+STORY_DISTILL_MIN_POOL_SECONDS = 155.0
+STORY_DISTILL_TARGET_POOL_SECONDS = 210.0
+DEFAULT_STORY_TARGET_SECONDS = "95-130"
+STORY_HARD_MIN_SECONDS = 90.0
 
 # 女装高频明确 ASR 同音错词表（仅做语义理解提示与字幕纠错，绝不修改任何时间戳）
 _FASHION_ASR_HOMOPHONE_MAP: tuple[tuple[str, str], ...] = (
@@ -534,17 +538,18 @@ def _build_distill_prompt(batch: list[LiteClause], *, product_hint: str, batch_i
     return (
         f"你是顶级抖音高端女装带货短视频提纯编导（分块精筛第 {batch_idx}/{total_batches} 块）。\n"
         f"{hint_line}"
-        "本阶段目标：从长直播口播片段中快速提纯高价值带货句，彻底解决长上下文淹没问题，为下一阶段【抖音女装爆款五幕结构重排】准备高密度精华候选池。\n"
+        "本阶段目标：从长直播口播片段中快速提纯高价值带货句，彻底解决长上下文淹没问题，为下一阶段【抖音女装爆款五幕结构重排（目标成片 95-130s、硬下限 >= 90s、需精选 45-65 条高质量子句）】准备充裕的高密度精华候选池。\n"
         "【请严格完成两件事】\n"
         "1. hook_ids（必须专门捞出并全部保留本块内所有王炸 Hook 候选句，宁可多留几句给总编导挑，绝不能漏掉任何金句）：\n"
         "   - 高情绪氛围定调与强场景切入句（一秒种草高级感、显贵、法式/老钱/千金氛围，或「要参加公司年会/商务场合/聚会吗」这类高共鸣场景提问开场）；\n"
         "   - 痛点反差击穿句（直击女生担心的显胖/扎/透/显老/鼓包/显壮并瞬间反转）；\n"
         "   - 显瘦显腿长/视觉实证句（如「1米8大长腿」「穿完薄一圈」「腰细一截」等具象画面冲击）；\n"
         "   - 高端工艺/专柜级背书句（如「穿进专柜毫无压力」「如果蕾丝有等级给到夯」「这不是普通的蕾丝衬衫它是丝绒蕾丝」等硬核信任钩子；注意结合 [ASR同音参考:...] 识别被语音错识的专柜/面料金句，绝不漏捞！）。\n"
-        "2. keep_ids（本块内所有高价值主品带货句，按原顺序返回 id）：\n"
-        "   - 痛点解决、面料材质与版型核心卖点、工艺细节实证、上身效果佐证、多场景穿搭（单穿/叠穿/季节）与配色区分、干脆温暖的情绪收尾。\n"
+        "2. keep_ids（本块内所有高价值主品带货句，按原顺序返回 id；严禁过度压缩导致下游凑不够 95 秒！）：\n"
+        "   - 请尽量完整保留本块内所有不同维度的痛点打消、面料手感/克重/垂感实测、版型剪裁与结构细节（腰线/领口/袖型/开衩/衬里/回弹）、上身效果佐证、多季节多场景穿搭（单穿/叠穿/配裤配裙配靴配外套）、各颜色风格气质对比，以及干脆温暖的情绪收尾。\n"
+        "   - 宁可给下一阶段总编导留足 40%-65% 的高价值主品干货候选池（确保汇总候选池稳超 180-300 秒），绝不要过度删减有信息增量的工艺/穿搭/配色金句！\n"
         "【坚决踢除】\n"
-        "- 纯直播互动、拍链接、报价格/尺码/库存/加单/催单/发货期、串品介绍、无信息增量的唠嗑铺垫与车轱辘复读。\n"
+        "- 纯直播互动、拍链接、报价格/尺码/库存/加单/催单/发货期、串品介绍、无信息增量的纯唠嗑铺垫与车轱辘复读。\n"
         "- 带相同 [句组S*] 标记的半句必须同留或同删，严禁只留半句。\n\n"
         f"本块子句清单：\n{_format_clause_lines(batch)}"
     )
@@ -641,6 +646,36 @@ def _distill_story_candidates(
     if not distilled:
         # 极端兜底：若提纯全空则回退原候选池，避免流程中断
         distilled = list(eligible)
+    else:
+        # 精华池充裕度兜底：若原片有效素材充裕（>= 180s）但阶段 A 过度压缩导致精华池 < 155s，
+        # 按全时间线均匀补捞未入池的完整句组至 ~210s，防止阶段 B 因候选池过窄凑不够 95s
+        distilled_dur = sum(max(0.0, c.end - c.start) for c in distilled)
+        eligible_dur = sum(max(0.0, c.end - c.start) for c in eligible)
+        if distilled_dur < STORY_DISTILL_MIN_POOL_SECONDS and eligible_dur >= 180.0:
+            remaining = [
+                c for c in eligible
+                if c.id not in keep_id_set and len(_to_simplified(c.display_text).strip()) >= 6
+            ]
+            if remaining:
+                # 均匀步长抽补，覆盖直播前/中/后多维度卖点与穿搭场景，并联动补齐同 split_from 句组
+                need_secs = STORY_DISTILL_TARGET_POOL_SECONDS - distilled_dur
+                avg_dur = max(1.5, sum(max(0.5, c.end - c.start) for c in remaining) / len(remaining))
+                est_picks = max(1, int(need_secs / avg_dur) + 6)
+                step = max(1, len(remaining) // est_picks)
+                picked_ids = set(keep_id_set)
+                cur_dur = distilled_dur
+                for idx in range(0, len(remaining), step):
+                    if cur_dur >= STORY_DISTILL_TARGET_POOL_SECONDS:
+                        break
+                    cand = remaining[idx]
+                    add_ids = groups.get(cand.split_from, [cand.id]) if cand.split_from is not None else [cand.id]
+                    for cid in add_ids:
+                        if cid not in picked_ids:
+                            picked_ids.add(cid)
+                            c_obj = next((x for x in eligible if x.id == cid), None)
+                            if c_obj is not None:
+                                cur_dur += max(0.0, c_obj.end - c_obj.start)
+                distilled = [c for c in eligible if c.id in picked_ids]
     ordered_hook_ids = [c.id for c in distilled if c.id in hook_id_set]
     return main_product or product_hint or "主推女装", distilled, ordered_hook_ids, total_batches
 
@@ -653,6 +688,9 @@ def _build_story_prompt(
     hook_candidate_ids: set[int] | None = None,
     revision_feedback: str = "",
     previous_ordered_ids: list[int] | None = None,
+    expand_duration_only: bool = False,
+    current_duration_seconds: float | None = None,
+    hard_min_seconds: float = STORY_HARD_MIN_SECONDS,
 ) -> str:
     hint_line = f"主品提示：{product_hint}\n" if product_hint else ""
     hook_hint_line = (
@@ -661,26 +699,50 @@ def _build_story_prompt(
         else ""
     )
     revision_block = ""
-    if revision_feedback.strip():
+    if revision_feedback.strip() or expand_duration_only:
         prev_line = (
-            f"上一版顺序：{previous_ordered_ids}\n"
+            f"上一版顺序（共 {len(previous_ordered_ids)} 句）：{previous_ordered_ids}\n"
             if previous_ordered_ids
             else ""
         )
-        revision_block = (
-            "\n【质检官返修指令（本轮自愈重写必须彻底整改！）】\n"
-            f"{prev_line}"
-            f"质检官具体意见：{revision_feedback.strip()}\n"
-            "请务必按意见换掉平淡/连词起句/无头悬空的开头，并重新编排五幕递进结构；绝不要原样照抄上一版开头或只做简单删句凑合！\n"
-        )
+        cur_dur_line = ""
+        if current_duration_seconds is not None:
+            deficit = max(0.0, max(95.0, float(hard_min_seconds) + 5.0) - float(current_duration_seconds))
+            cur_dur_line = (
+                f"上一版实测总时长：{current_duration_seconds:.1f}s"
+                f"（未达硬下限 {hard_min_seconds:.1f}s，至少需再补充约 {deficit:.1f}s 高价值干货才能稳超 95-125s！）\n"
+            )
+        if expand_duration_only:
+            revision_block = (
+                "\n【时长不足扩充自愈指令（本轮专攻“保住优质 Hook 与主干 + 补充遗漏高价值干货”！）】\n"
+                f"{prev_line}"
+                f"{cur_dur_line}"
+                + (f"质检官具体意见：{revision_feedback.strip()}\n" if revision_feedback.strip() else "")
+                + "【扩充自愈铁律】\n"
+                "1. 原样保住上一版已验证过关的黄金开头 Hook 与现有核心五幕主干，绝不要改弱或换掉已经精彩的开头！\n"
+                "2. 专门从下方候选子句池中，补捞上一版遗漏的高含金量完整子句（不同维度痛点打消、面料手感/克重/垂感实测、版型剪裁与做工细节、上身效果实证、各颜色气质区分与多季节多场景穿搭建议），按五幕逻辑自然插入 selling_point / proof / styling / closing 对应段落，把成片总时长稳稳拉升至 95-125 秒（通常需 45-65 条精选子句，必须严格 >= 90 秒）！\n"
+                "3. 严禁为了凑时长塞入纯唠嗑废话、直播场控互动、拍链接、报价格/尺码/库存或 2-3 遍车轱辘复读；每补入一句都必须是有信息增量的真干货，并严格遵守 [句组S*] 完整句同留原则！\n"
+            )
+        else:
+            revision_block = (
+                "\n【质检官返修指令（本轮自愈重写必须彻底整改！）】\n"
+                f"{prev_line}"
+                f"{cur_dur_line}"
+                f"质检官具体意见：{revision_feedback.strip()}\n"
+                "请务必按意见换掉平淡/连词起句/无头悬空的开头，并重新编排五幕递进结构；"
+                "同时确保成片总时长稳超 95-125 秒（硬下限 >= 90 秒，约 45-65 条精选子句，绝不要过度删减高价值干货）！\n"
+            )
 
     return (
         "你是顶级抖音高端女装带货短视频总编导，请基于以下候选子句，严格按【《塞纳回忆》抖音女装爆款五幕结构】完成挑选与叙事重排。\n"
         f"{hint_line}"
-        f"目标弹性成片时长：{target_seconds} 秒（建议 55-100 秒，宁缺毋滥，绝不硬凑水话！）。\n"
+        f"目标成片时长：{target_seconds} 秒（硬下限 >= {hard_min_seconds:g} 秒，理想 100-125 秒，软上限 135-145 秒；必须靠充分保留直播里的多维度高价值卖点、工艺实测、多色穿搭场景撑起时长，绝不塞口水废话、拍链接、报价格/尺码！）。\n"
+        "【核心选句丰满度要求（极重要，避免剪太短）】\n"
+        "- 请逐句估算累加时长：每条成片通常需要精选约 45-65 条高质量完整子句才能稳达 95-125 秒！切忌过度删减只留 20-35 句导致成片不足 90 秒（方便剪辑师二次精修后仍稳留 70-95 秒爆款成片）。\n"
+        "- 请把素材里不同维度的痛点打消、面料手感/克重/垂感实测、版型结构细节、各颜色风格气质对比、不同季节与多场景搭配都完整保留，每段有新信息增量；同时严守单段不拖沓（不塞纯唠嗑水话）与禁半截句！\n"
         f"{hook_hint_line}"
         "【《塞纳回忆》抖音女装爆款五幕黄金结构（靠专业带货编导逻辑判断，节奏层层递进）】\n"
-        "① hook — 黄金前 3 秒强 Hook（短平快 1-2 句、总长约 2-6s）：\n"
+        "① hook — 黄金前 3 秒强 Hook（短平快 1-2 句、总长约 3-6s，一刀入魂不拖沓）：\n"
         "   - 以下 5 类高抓手开场均属优质爆款 Hook，请顺应素材本身语境挑选最自然、最抓人的一类：\n"
         "     a) 精准场景直击问句 Hook（如「要参加公司年会吗姐妹们 / 要参加一些大型的商务场合吗」「年底小型聚会穿什么」等一秒命中目标客群真实刚需场景的提问开场）；\n"
         "     b) 情绪氛围定调 Hook（如「这件衣服站在那就是清冷挂的」）；\n"
@@ -688,14 +750,14 @@ def _build_story_prompt(
         "     d) 显瘦显腿长视觉实证 Hook（如「你整个人穿出1米8大长腿的感觉」）；\n"
         "     e) 高端工艺/专柜级背书 Hook（如「穿进专柜毫无压力」「如果蕾丝有等级给到夯」「克重非常高一个醋酸能达到300多克」）；\n"
         "   - 严禁连词起句（如「而且/所以/但是/然后/那」），严禁平淡唠嗑铺垫，严禁缺少主语或指代悬空的无头句！\n"
-        "② selling_point — 痛点直击 + 核心面料/版型王炸（约 15-25s）：\n"
-        "   - 顺着 Hook 立即打消女生买这款女装最担心的显胖/显壮/扎皮肤/透/显老/鼓包等顾虑，亮出面料克重、垂感、剪裁版型王炸。\n"
-        "③ proof — 工艺细节实证 + 上身效果佐证（约 15-25s）：\n"
-        "   - 用看得见的走线、领口、袖型、收腰、插肩、显瘦显高实测等细节夯实信任，话题与第二幕递进流畅、绝不生硬跳题。\n"
-        "④ styling — 多场景穿搭 + 配色种草（约 15-25s）：\n"
-        "   - 讲清怎么搭（单穿/叠穿/配裤配裙）、什么季节和场合穿（通勤/约会/旅游/聚会）、不同颜色各自的风格气质区分。\n"
-        "⑤ closing — 干脆温暖的情绪收尾（约 3-8s）：\n"
-        "   - 一句利落有温度的审美价值收束，干净落幕（严禁任何报价、尺码、库存、催单、慎拍、原版/大货对比或大牌擦边）。\n"
+        "② selling_point — 痛点直击 + 核心面料/版型王炸（约 25-35s）：\n"
+        "   - 顺着 Hook 充分打消女生买这款女装最担心的显胖/显壮/扎皮肤/透/显老/鼓包/冰凉/起皱等多维度顾虑，把面料克重、手感、弹性、垂感与剪裁版型王炸讲透。\n"
+        "③ proof — 工艺细节实证 + 上身效果佐证（约 25-35s）：\n"
+        "   - 用看得见的走线、领口、袖型、收腰/后腰松紧、插肩、里衬、多层工艺与显瘦显高上身实测细节全方位夯实信任，话题与第二幕递进流畅、绝不生硬跳题。\n"
+        "④ styling — 多场景穿搭 + 全色系对比种草（约 25-35s）：\n"
+        "   - 完整讲清怎么搭（单穿/叠穿/配裤配裙配靴配外套）、什么季节和场合穿（通勤/约会/旅游/聚会/秋冬叠穿），并把所有主推颜色各自的风格气质与上身对比讲饱满。\n"
+        "⑤ closing — 干脆温暖的情绪收尾（约 5-10s）：\n"
+        "   - 利落有温度、有审美高度的收束落幕（严禁任何报价、尺码、库存、催单、慎拍、原版/大货对比或大牌擦边）。\n"
         "【硬性剪辑铁律】\n"
         "- 全程只围绕唯一主品（main_product），彻底排除串品、交易废话、场控互动、原版/大货/打版/品牌定制擦边句。\n"
         "- 短平快完整句：理想单句 2-8s，严控超过 10s 的连续唠嗑铺垫段；坚决剔除 2-3 遍车轱辘复读与残缺半截句。\n"
@@ -710,7 +772,7 @@ def _build_story_prompt(
 def run_semantic_story(
     clauses: list[LiteClause],
     *,
-    target_seconds: str = "55-100",
+    target_seconds: str = DEFAULT_STORY_TARGET_SECONDS,
     product_hint: str = "",
     distill_batch_size: int = STORY_DISTILL_BATCH_SIZE,
     two_stage_min_clauses: int = STORY_TWO_STAGE_MIN_CLAUSES,
@@ -721,6 +783,9 @@ def run_semantic_story(
     revision_feedback: str = "",
     previous_ordered_ids: list[int] | None = None,
     exclude_clause_ids: set[int] | None = None,
+    expand_duration_only: bool = False,
+    current_duration_seconds: float | None = None,
+    hard_min_seconds: float = STORY_HARD_MIN_SECONDS,
     llm_fn: LlmJsonFn | None = None,
     provider: str | None = None,
     model: str | None = None,
@@ -803,6 +868,9 @@ def run_semantic_story(
         hook_candidate_ids=set(resolved_hook_ids),
         revision_feedback=revision_feedback,
         previous_ordered_ids=previous_ordered_ids,
+        expand_duration_only=expand_duration_only,
+        current_duration_seconds=current_duration_seconds,
+        hard_min_seconds=hard_min_seconds,
     )
     data = invoke_llm_json(prompt, STORY_SCHEMA, llm_fn=llm_fn, provider=provider, model=model, cwd=cwd)
     main_product = str(data.get("main_product") or stage_a_product or product_hint or "主推女装").strip()

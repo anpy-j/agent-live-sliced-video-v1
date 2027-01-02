@@ -364,7 +364,11 @@ class Application:
         return cfg
 
     def _create_direct_job(self, payload: dict[str, Any]) -> dict[str, Any]:
-        from .pipeline_versions import PRO_CUT_DEFAULT_TARGET_STR, normalize_version
+        from .pipeline_versions import (
+            DIRECT_PUBLISH_DEFAULT_TARGET_STR,
+            PRO_CUT_DEFAULT_TARGET_STR,
+            normalize_version,
+        )
         version = normalize_version(payload.get("pipeline_version"))
         source = Path(str(payload.get("source_path", ""))).expanduser().resolve()
         if not source.is_file():
@@ -387,11 +391,12 @@ class Application:
         elif target_seconds_str:
             target_seconds = target_seconds_str
         else:
-            target_seconds = (
-                PRO_CUT_DEFAULT_TARGET_STR
-                if version in {"pro_cut", "direct_publish"}
-                else "70-90"
-            )
+            if version == "direct_publish":
+                target_seconds = DIRECT_PUBLISH_DEFAULT_TARGET_STR
+            elif version == "pro_cut":
+                target_seconds = PRO_CUT_DEFAULT_TARGET_STR
+            else:
+                target_seconds = "70-90"
         raw_export = payload.get("export_dir")
         if raw_export is None or not str(raw_export).strip():
             raw_export = self.store.get_setting("export_dir")
@@ -434,7 +439,11 @@ class Application:
 
     def _create_timeline_job(self, payload: dict[str, Any], *,
                              job_type: str = "timeline") -> dict[str, Any]:
-        from .pipeline_versions import PRO_CUT_DEFAULT_TARGET_STR, normalize_version
+        from .pipeline_versions import (
+            DIRECT_PUBLISH_DEFAULT_TARGET_STR,
+            PRO_CUT_DEFAULT_TARGET_STR,
+            normalize_version,
+        )
         from .timeline import load_virtual_timeline
         version = normalize_version(payload.get("pipeline_version"))
         target = (payload.get("draft_path") or payload.get("timeline_path") or
@@ -486,11 +495,14 @@ class Application:
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"目标时长格式错误: {exc}") from exc
             else:
-                target_seconds = target_seconds_str or (
-                    PRO_CUT_DEFAULT_TARGET_STR
-                    if version in {"pro_cut", "direct_publish"}
-                    else "70-90"
-                )
+                if target_seconds_str:
+                    target_seconds = target_seconds_str
+                elif version == "direct_publish":
+                    target_seconds = DIRECT_PUBLISH_DEFAULT_TARGET_STR
+                elif version == "pro_cut":
+                    target_seconds = PRO_CUT_DEFAULT_TARGET_STR
+                else:
+                    target_seconds = "70-90"
 
         raw_export = payload.get("export_dir")
         if raw_export is None or not str(raw_export).strip():

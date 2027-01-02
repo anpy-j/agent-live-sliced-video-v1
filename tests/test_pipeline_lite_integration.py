@@ -18,8 +18,11 @@ from agent_video.jianying import (
 )
 from agent_video.pipeline_lite.models import LiteRunResult
 from agent_video.pipeline_versions import (
+    DIRECT_PUBLISH_DEFAULT_TARGET,
+    DIRECT_PUBLISH_DEFAULT_TARGET_STR,
     DIRECT_PUBLISH_STAGES,
     DRAFT_CLEAN_STAGES,
+    PRO_CUT_DEFAULT_TARGET_STR,
     normalize_version,
     stages_for,
 )
@@ -34,6 +37,9 @@ def test_pipeline_versions_lite_normalization_and_stages() -> None:
     assert normalize_version("direct-publish") == "direct_publish"
     assert stages_for("draft_clean", STAGE_DEFINITIONS) == DRAFT_CLEAN_STAGES
     assert stages_for("direct_publish", STAGE_DEFINITIONS) == DIRECT_PUBLISH_STAGES
+    assert DIRECT_PUBLISH_DEFAULT_TARGET == (95.0, 130.0)
+    assert DIRECT_PUBLISH_DEFAULT_TARGET_STR == "95-130"
+    assert PRO_CUT_DEFAULT_TARGET_STR == "55-120"
     with pytest.raises(ValueError):
         normalize_version("unknown_lite_mode")
 

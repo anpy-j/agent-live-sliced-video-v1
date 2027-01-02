@@ -34,12 +34,12 @@ DEFAULT_VISION_MODELS = ("hy4.1-flash", "glm-5.3-flash")
 MIN_BROLL_DURATION = 1.2
 PREFERRED_BROLL_MIN_DURATION = 3.0
 MAX_BROLL_DURATION = 8.0
-BATCH_GRID_SIZE = 5  # 每批高清网格图 4-6 组，彻底废除 28 行超长竖拼图
+BATCH_GRID_SIZE = 6  # 每批高清网格图 4-6 组，彻底废除 28 行超长竖拼图
 MIN_BATCH_GRID_SIZE = 4
 MAX_BATCH_GRID_SIZE = 6
-MAX_A_SLOTS = 20
+MAX_A_SLOTS = 36  # 适配 95-130s 成片（通常 25-35 个 span，分批 4-6 组高清网格）
 MAX_B_CANDIDATES = 24
-MAX_OVERLAYS_PER_VIDEO = 5
+MAX_OVERLAYS_PER_VIDEO = 6  # 95-130s 成片优质 B-Roll 配额上限（2-6 段，继续严格执行四重硬门禁 + 高清二审）
 MAX_HD_VERIFY_ATTEMPTS_PER_SLOT = 3
 HD_FACE_HEIGHT_RATIO_LIMIT = 0.24
 HD_FACE_AREA_RATIO_LIMIT = 0.095
@@ -1689,7 +1689,7 @@ def validate_and_build_overlays(
             if _try_assign(aid, bid, reason, is_static_cutaway=False):
                 break
 
-    # 其次为 >6-8s 静态纯口播槽位按音画语义贴合度与同色一致安排无口型风险展示空镜（最高 2-5 个，宁缺毋滥）
+    # 其次为 >6-8s 静态纯口播槽位按音画语义贴合度与同色一致安排无口型风险展示空镜（最高 2-6 个，宁缺毋滥）
     for aid, bid, reason in preferred_static_pairs:
         _try_assign(aid, bid, reason, is_static_cutaway=True)
     safe_static_ids = [
@@ -2204,11 +2204,36 @@ def replan_broll_after_story_rewrite(
     if not refreshed_a_slots:
         return [], vision_meta
 
+    # 过滤掉与新定稿 final_spans 物理区间重叠的 B 候选（防止扩充自愈把原未选段选入 A 轨后造成自垫重复）
+    def _b_overlaps_final_spans(b_item: dict[str, Any]) -> bool:
+        b_src = os.path.normcase(str(b_item.get("source_path") or ""))
+        b_s0 = float(b_item.get("source_start") or 0.0)
+        b_s1 = float(b_item.get("source_end") or 0.0)
+        for sp in final_spans:
+            if os.path.normcase(sp.source_path) != b_src:
+                continue
+            ov = min(b_s1, sp.source_end) - max(b_s0, sp.source_start)
+            if ov >= 0.35:
+                return True
+        return False
+
+    non_overlap_b_meta = [b for b in b_meta if not _b_overlaps_final_spans(b)]
+    allowed_b_ids = {str(b.get("id") or "") for b in non_overlap_b_meta}
     prev_rejected = set(vision_meta.get("hd_rejected_b_ids") or [])
     filtered_b_vr = [
         cand for cand in orig_b_vr
-        if isinstance(cand, dict) and str(cand.get("id") or "") not in prev_rejected
+        if isinstance(cand, dict)
+        and str(cand.get("id") or "") in allowed_b_ids
+        and str(cand.get("id") or "") not in prev_rejected
     ]
+    if not non_overlap_b_meta or not filtered_b_vr:
+        return [], {
+            **vision_meta,
+            "a_count": len(a_rows),
+            "a_batch_collages": [str(p) for p in a_collage_paths],
+            "replanned_after_rewrite": True,
+            "warnings": list(vision_meta.get("warnings") or []) + ["扩充定稿后无非重叠可用 B-Roll 候选，宁缺毋滥保留原 A 镜头"],
+        }
     new_vision_data: dict[str, Any] = {
         "main_garment_color": main_garment_color,
         "a_slots": refreshed_a_slots,
@@ -2218,7 +2243,7 @@ def replan_broll_after_story_rewrite(
     proposed, val_warnings = validate_and_build_overlays(
         new_vision_data,
         final_spans,
-        b_meta,
+        non_overlap_b_meta,
         max_overlays=max_overlays,
     )
     should_hd_verify = (
@@ -2235,7 +2260,7 @@ def replan_broll_after_story_rewrite(
             proposed,
             new_vision_data,
             final_spans,
-            b_meta,
+            non_overlap_b_meta,
             work,
             main_product=main_product,
             verify_fn=verify_fn,

@@ -383,7 +383,7 @@ async function renderJianyingDrafts(force=false){
     toast(draft.folder?`已加入文件夹「${draft.folder}」`:'草稿整理已保存');
   };
   $('#draftSearch').addEventListener('input',e=>{prefs.query=e.target.value;draw()});
-  const descriptions={direct_publish:"AI 直发成片：音频缓存转写 → 文案与字幕校对 → 视觉巡检静音垫镜 → 发布质检门；绿灯直出 MP4 + 剪映草稿，黄灯落草稿供复核",draft_clean:"AI 去杂底稿：音频缓存转写 → AI 语义去杂 → 直写剪映可编辑底稿（快速出稿）",v1:"原有流程，保留句单元和时长约束",pro_cut:"爆款精剪：三洗漏斗（全文粗捞→导演重排→观众终审）、共享缓存与防撞车（默认 55–120s 弹性上限，不硬凑）与去重配乐后处理",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标",clean_cut:"纯净粗剪：零 AI 去杂，复用 S1/S2 规则直出合片 + SRT 字幕 + TXT 文案"};
+  const descriptions={direct_publish:"AI 直发成片（目标 95–130s，硬下限 ≥90s）：音频缓存转写 → 文案与字幕校对 → 视觉巡检静音垫镜 → 发布质检门；绿灯直出 MP4 + 剪映草稿，黄灯落草稿供复核",draft_clean:"AI 去杂底稿：音频缓存转写 → AI 语义去杂 → 直写剪映可编辑底稿（快速出稿）",v1:"原有流程，保留句单元和时长约束",pro_cut:"爆款精剪：三洗漏斗（全文粗捞→导演重排→观众终审）、共享缓存与防撞车（默认 55–120s 弹性上限，不硬凑）与去重配乐后处理",v2:"完整表达整理、编排和独立验收",v3:"逐子句精选，时长为软目标",clean_cut:"纯净粗剪：零 AI 去杂，复用 S1/S2 规则直出合片 + SRT 字幕 + TXT 文案"};
   const legacyBtn=$('#draftLegacyVersionButton'),legacyMenu=$('#draftLegacyVersionMenu');
   const syncDraftVersionUi=()=>{
     const isLegacy=legacyVersions.includes(prefs.pipelineVersion);
@@ -553,8 +553,8 @@ async function enqueueJianyingDraft(draft,defaults,button){
   if(!timeline)return;
   button.disabled=true;button.classList.add('is-queuing');button.innerHTML='<span>加入中…</span>';
   try{
-    const targetMin=['pro_cut','direct_publish'].includes(pipelineVersion)?55:(defaults.target_min||120);
-    const targetMax=['pro_cut','direct_publish'].includes(pipelineVersion)?120:(defaults.target_max||180);
+    const targetMin=pipelineVersion==='direct_publish'?95:(pipelineVersion==='pro_cut'?55:(defaults.target_min||120));
+    const targetMax=pipelineVersion==='direct_publish'?130:(pipelineVersion==='pro_cut'?120:(defaults.target_max||180));
     const submittedTitle=suggestedTitleForDraft(draft,pipelineVersion);
     const body={job_type:'timeline',pipeline_version:pipelineVersion,draft_path:timeline.path,title:submittedTitle,draft_name:draft.name,auto_title:true,product_name:'',export_mode:isMergeOnly?'merge':(defaults.export_mode||'segments'),export_dir:defaults.export_dir||''};
     if(!isNoTarget){body.target_min=targetMin;body.target_max=targetMax;}
@@ -1249,7 +1249,7 @@ function syncPipelineVersionUi(){
   const directExport=$('#newJobForm [name="export_mode"]');
   if($('#directVersionHint')){
     $('#directVersionHint').style.display=(directClean||directProCut||directDraftClean||directPublish)?'block':'none';
-    if(directPublish)$('#directVersionHint').textContent='AI 直发成片自动完成音频转写、文案与字幕校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯拦截并落草稿待复核。';
+    if(directPublish)$('#directVersionHint').textContent='AI 直发成片（目标 95–130s，硬下限 ≥90s）自动完成音频转写、文案与字幕校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯拦截并落草稿待复核。';
     else if(directDraftClean)$('#directVersionHint').textContent='AI 去杂底稿仅保留有效表达并直写剪映可编辑草稿，不渲染 MP4，快速出底稿。';
     else if(directProCut)$('#directVersionHint').textContent='选择 爆款精剪 自动启用共享缓存、黄金前 3 秒、防撞车、去水气口快剪（默认 55–120s 弹性上限，宁缺毋滥不硬凑）与去重后处理。';
     else if(directClean)$('#directVersionHint').textContent='纯净粗剪跳过 AI，复用 S1/S2 词表去杂与 0.5s 区间合并，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。';
@@ -1269,7 +1269,7 @@ function syncPipelineVersionUi(){
   const timelineExport=$('#newJobForm [name="timeline_export_mode"]');
   if($('#timelineVersionHint')){
     $('#timelineVersionHint').style.display=(timelineClean||timelineProCut||timelineDraftClean||timelineDirectPub)?'block':'none';
-    if(timelineDirectPub)$('#timelineVersionHint').textContent='AI 直发成片自动完成音频转写、文案与字幕校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯拦截并落草稿待复核。';
+    if(timelineDirectPub)$('#timelineVersionHint').textContent='AI 直发成片（目标 95–130s，硬下限 ≥90s）自动完成音频转写、文案与字幕校对、视觉巡检静音垫镜与发布质检门；绿灯直出成片 MP4 与剪映草稿，黄灯拦截并落草稿待复核。';
     else if(timelineDraftClean)$('#timelineVersionHint').textContent='AI 去杂底稿仅保留有效表达并直写剪映可编辑草稿，不渲染 MP4，快速出底稿。';
     else if(timelineProCut)$('#timelineVersionHint').textContent='选择 爆款精剪 自动预设 55–120s 弹性上限（干货多少出多少、不硬凑）并启用共享缓存、黄金前 3 秒与去重后处理。';
     else if(timelineClean)$('#timelineVersionHint').textContent='纯净粗剪跳过 AI，与 V1 共享 S1 转写缓存，固定输出合并版 MP4 并同步生成 SRT 字幕与 TXT 分段文案。';
@@ -1395,8 +1395,8 @@ async function openNewJobForDraft(draft,defaults={}){
   title.dataset.userEdited='true';
   title.dataset.autoTitle='true';
   title.dataset.draftName=draft.name;
-  $('#newJobForm [name="timeline_target_min"]').value=String(['pro_cut','direct_publish'].includes(version)?55:(defaults.target_min||120));
-  $('#newJobForm [name="timeline_target_max"]').value=String(['pro_cut','direct_publish'].includes(version)?120:(defaults.target_max||180));
+  $('#newJobForm [name="timeline_target_min"]').value=String(version==='direct_publish'?95:(version==='pro_cut'?55:(defaults.target_min||120)));
+  $('#newJobForm [name="timeline_target_max"]').value=String(version==='direct_publish'?130:(version==='pro_cut'?120:(defaults.target_max||180)));
   $('#newJobForm [name="timeline_export_dir"]').value=defaults.export_dir||'D:\\切片\\袁艺灵\\AI粗筛视频';
   $('#newJobForm [name="timeline_export_mode"]').value=defaults.export_mode||'segments';
   syncTimelineDurationChips();
@@ -1426,23 +1426,22 @@ $$('#durationPresets .preset-chip').forEach(chip => {
 $('#newJobForm [name="target_min"]')?.addEventListener('input', syncDurationChips);
 $('#newJobForm [name="target_max"]')?.addEventListener('input', syncDurationChips);
 $('#directPipelineVersion')?.addEventListener('change', e => {
-  const isWide = ['pro_cut', 'direct_publish'].includes(e.target.value);
+  const ver = e.target.value;
   const minInput = $('#newJobForm [name="target_min"]');
   const maxInput = $('#newJobForm [name="target_max"]');
   if (minInput && maxInput) {
-    minInput.value = isWide ? '55' : '70';
-    maxInput.value = isWide ? '120' : '90';
+    minInput.value = ver === 'direct_publish' ? '95' : (ver === 'pro_cut' ? '55' : '70');
+    maxInput.value = ver === 'direct_publish' ? '130' : (ver === 'pro_cut' ? '120' : '90');
     syncDurationChips();
   }
 });
 $('#timelinePipelineVersion')?.addEventListener('change', e => {
   const version = e.target.value;
-  const isWide = ['pro_cut', 'direct_publish'].includes(version);
   const minInput = $('#newJobForm [name="timeline_target_min"]');
   const maxInput = $('#newJobForm [name="timeline_target_max"]');
   if (minInput && maxInput) {
-    minInput.value = isWide ? '55' : '70';
-    maxInput.value = isWide ? '120' : '90';
+    minInput.value = version === 'direct_publish' ? '95' : (version === 'pro_cut' ? '55' : '70');
+    maxInput.value = version === 'direct_publish' ? '130' : (version === 'pro_cut' ? '120' : '90');
     syncTimelineDurationChips();
   }
   const mode = $('input[name="job_mode_select"]:checked')?.value || 'direct';
@@ -1525,8 +1524,8 @@ $('#newJobForm').addEventListener('submit',async e=>{
         const isCleanCut = pipelineVersion === 'clean_cut';
         const isNoTarget = ['clean_cut', 'draft_clean'].includes(pipelineVersion);
         const isMergeOnly = ['clean_cut', 'draft_clean', 'direct_publish'].includes(pipelineVersion);
-        const targetMin = parseFloat($('#newJobForm [name="timeline_target_min"]')?.value) || (['pro_cut', 'direct_publish'].includes(pipelineVersion) ? 55 : 70);
-        const targetMax = parseFloat($('#newJobForm [name="timeline_target_max"]')?.value) || (['pro_cut', 'direct_publish'].includes(pipelineVersion) ? 120 : 90);
+        const targetMin = parseFloat($('#newJobForm [name="timeline_target_min"]')?.value) || (pipelineVersion === 'direct_publish' ? 95 : (pipelineVersion === 'pro_cut' ? 55 : 70));
+        const targetMax = parseFloat($('#newJobForm [name="timeline_target_max"]')?.value) || (pipelineVersion === 'direct_publish' ? 130 : (pipelineVersion === 'pro_cut' ? 120 : 90));
         if (!isNoTarget && targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
         if (!isNoTarget && targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
         const submittedTitle = title ? applyDraftVersionSuffix(title, pipelineVersion) : '';
@@ -1553,8 +1552,8 @@ $('#newJobForm').addEventListener('submit',async e=>{
       const isCleanCut = pipelineVersion === 'clean_cut';
       const isNoTarget = ['clean_cut', 'draft_clean'].includes(pipelineVersion);
       const isMergeOnly = ['clean_cut', 'draft_clean', 'direct_publish'].includes(pipelineVersion);
-      const targetMin = parseFloat(f.get('target_min')) || (['pro_cut', 'direct_publish'].includes(pipelineVersion) ? 55 : 70);
-      const targetMax = parseFloat(f.get('target_max')) || (['pro_cut', 'direct_publish'].includes(pipelineVersion) ? 120 : 90);
+      const targetMin = parseFloat(f.get('target_min')) || (pipelineVersion === 'direct_publish' ? 95 : (pipelineVersion === 'pro_cut' ? 55 : 70));
+      const targetMax = parseFloat(f.get('target_max')) || (pipelineVersion === 'direct_publish' ? 130 : (pipelineVersion === 'pro_cut' ? 120 : 90));
       if (!isNoTarget && targetMin <= 0) throw new Error('最短时长必须大于 0 秒');
       if (!isNoTarget && targetMax < targetMin) throw new Error('最长时长不能小于最短时长');
       payload = {
@@ -1575,10 +1574,10 @@ $('#newJobForm').addEventListener('submit',async e=>{
     e.target.reset();
     if($('#directPipelineVersion')) $('#directPipelineVersion').value = 'direct_publish';
     if($('#timelinePipelineVersion')) $('#timelinePipelineVersion').value = 'direct_publish';
-    $('#newJobForm [name="target_min"]').value = '55';
-    $('#newJobForm [name="target_max"]').value = '120';
-    $('#newJobForm [name="timeline_target_min"]').value = '55';
-    $('#newJobForm [name="timeline_target_max"]').value = '120';
+    $('#newJobForm [name="target_min"]').value = '95';
+    $('#newJobForm [name="target_max"]').value = '130';
+    $('#newJobForm [name="timeline_target_min"]').value = '95';
+    $('#newJobForm [name="timeline_target_max"]').value = '130';
     syncDurationChips();
     syncTimelineDurationChips();
     $('#newJobForm [name="title"]').dataset.userEdited='';
