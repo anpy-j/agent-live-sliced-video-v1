@@ -25,6 +25,7 @@ BUNDLED_FONT_LICENSE_PATH = BUNDLED_FONTS_DIR / "OFL-LICENSE.txt"
 DEFAULT_DEDUP_CONFIG: dict[str, Any] = {
     "version": 1,
     "export_mode": "segments",
+    "draft_use_dedup_segments": True,
     "burn_subtitles": False,
     "pip": {
         "enabled": True,
@@ -38,15 +39,16 @@ DEFAULT_DEDUP_CONFIG: dict[str, Any] = {
         "enabled": True,
         "text": "袁艺灵穿搭精选",
         "opacity": 0.10,
-        "font_size": 34,
+        "font_size": 20,
+        "angle_deg": -15.0,
         "cycle_seconds": 32.0,
         "margin_ratio": 0.05,
     },
     "corner_stickers": {
-        "enabled": False,
+        "enabled": True,
         "folder": "",
-        "peek_ratio": 0.06,
-        "opacity": 0.22,
+        "peek_ratio": 0.07,
+        "opacity": 0.55,
         "random_rotate": True,
     },
     "basic_dedup": {
@@ -123,6 +125,10 @@ def normalize_dedup_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     if raw_export_mode == "merge":
         raw_export_mode = "merged"
     base["export_mode"] = raw_export_mode if raw_export_mode in EXPORT_MODES else "segments"
+    base["draft_use_dedup_segments"] = _as_bool(
+        raw.get("draft_use_dedup_segments"),
+        base["draft_use_dedup_segments"],
+    )
     base["burn_subtitles"] = _as_bool(raw.get("burn_subtitles"), base["burn_subtitles"])
 
     raw_pip = raw.get("pip") if isinstance(raw.get("pip"), dict) else {}
@@ -147,7 +153,8 @@ def normalize_dedup_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     text_val = str(raw_sig.get("text") if "text" in raw_sig else sig["text"]).strip()
     sig["text"] = text_val[:40] if text_val else DEFAULT_DEDUP_CONFIG["moving_signature"]["text"]
     sig["opacity"] = _as_float(raw_sig.get("opacity"), sig["opacity"], low=0.02, high=0.60)
-    sig["font_size"] = _as_int(raw_sig.get("font_size"), sig["font_size"], low=16, high=96)
+    sig["font_size"] = _as_int(raw_sig.get("font_size"), sig["font_size"], low=12, high=48)
+    sig["angle_deg"] = _as_float(raw_sig.get("angle_deg"), sig["angle_deg"], low=-45.0, high=45.0, digits=1)
     sig["cycle_seconds"] = _as_float(raw_sig.get("cycle_seconds"), sig["cycle_seconds"], low=8.0, high=120.0, digits=2)
     sig["margin_ratio"] = _as_float(raw_sig.get("margin_ratio"), sig["margin_ratio"], low=0.02, high=0.18, digits=3)
 
@@ -156,7 +163,7 @@ def normalize_dedup_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cs["enabled"] = _as_bool(raw_cs.get("enabled"), cs["enabled"])
     cs["folder"] = str(raw_cs.get("folder") or "").strip()
     cs["peek_ratio"] = _as_float(raw_cs.get("peek_ratio"), cs["peek_ratio"], low=0.02, high=0.16, digits=3)
-    cs["opacity"] = _as_float(raw_cs.get("opacity"), cs["opacity"], low=0.02, high=0.85)
+    cs["opacity"] = _as_float(raw_cs.get("opacity"), cs["opacity"], low=0.02, high=0.90)
     cs["random_rotate"] = _as_bool(raw_cs.get("random_rotate"), cs["random_rotate"])
 
     raw_basic = raw.get("basic_dedup") if isinstance(raw.get("basic_dedup"), dict) else {}

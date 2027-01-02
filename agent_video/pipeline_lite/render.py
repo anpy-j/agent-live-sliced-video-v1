@@ -158,42 +158,38 @@ def render_moving_signature_png(
     text: str,
     output_path: Path,
     *,
-    font_size: int = 34,
+    font_size: int = 20,
     opacity: float = 0.10,
+    angle_deg: float = -15.0,
     max_width: int = 1080,
 ) -> tuple[Path, int, int]:
-    """用 Pillow + 仓库内置开源思源黑体预渲染精确透明度 PNG，彻底规避 Windows drawtext/Fontconfig 问题。"""
+    """用 Pillow + 仓库内置开源思源黑体预渲染小号斜体精确透明度 PNG，彻底规避 Windows drawtext/Fontconfig 问题。"""
     clean_text = to_simplified(str(text or "袁艺灵穿搭精选")).strip() or "袁艺灵穿搭精选"
-    target_size = max(14, int(font_size))
+    target_size = max(12, min(48, int(font_size)))
     font = _load_bundled_pil_font(target_size)
 
     probe = ImageDraw.Draw(Image.new("RGBA", (16, 16), (0, 0, 0, 0)))
     bbox = probe.textbbox((0, 0), clean_text, font=font)
     tw = max(1, bbox[2] - bbox[0])
     # 小分辨率测试视频等场景下自动等比缩小，确保签名有完整四向移动行程
-    limit_w = max(80, int(max_width * 0.78))
+    limit_w = max(72, int(max_width * 0.72))
     if tw > limit_w:
-        scaled = max(14, int(target_size * (limit_w / tw)))
+        scaled = max(12, int(target_size * (limit_w / tw)))
         font = _load_bundled_pil_font(scaled)
         bbox = probe.textbbox((0, 0), clean_text, font=font)
         tw = max(1, bbox[2] - bbox[0])
 
     th = max(1, bbox[3] - bbox[1])
     pad_x = 12
-    pad_y = 8
+    pad_y = 10
     img_w = tw + pad_x * 2
     img_h = th + pad_y * 2
-    # 保证偶数宽高，提升 FFmpeg overlay 兼容性
-    if img_w % 2:
-        img_w += 1
-    if img_h % 2:
-        img_h += 1
 
     canvas = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
 
     alpha = max(1, min(255, int(round(255.0 * float(opacity)))))
-    shadow_alpha = max(1, int(round(alpha * 0.45)))
+    shadow_alpha = max(1, int(round(alpha * 0.48)))
     origin_x = pad_x - bbox[0]
     origin_y = pad_y - bbox[1]
 
@@ -201,9 +197,31 @@ def render_moving_signature_png(
     draw.text((origin_x + 1, origin_y + 1), clean_text, font=font, fill=(12, 16, 24, shadow_alpha))
     draw.text((origin_x, origin_y), clean_text, font=font, fill=(255, 255, 255, alpha))
 
+    # 抗锯齿倾斜旋转（expand=True, resample=BICUBIC）
+    clamped_angle = max(-45.0, min(45.0, float(angle_deg)))
+    if abs(clamped_angle) > 0.05:
+        resample_bicubic = getattr(Image, "Resampling", Image).BICUBIC
+        canvas = canvas.rotate(clamped_angle, resample=resample_bicubic, expand=True)
+        # 紧裁多余全透明边距，保留轻微抗锯齿余量
+        nz_bbox = canvas.getbbox()
+        if nz_bbox is not None:
+            x0 = max(0, nz_bbox[0] - 4)
+            y0 = max(0, nz_bbox[1] - 4)
+            x1 = min(canvas.width, nz_bbox[2] + 4)
+            y1 = min(canvas.height, nz_bbox[3] + 4)
+            canvas = canvas.crop((x0, y0, x1, y1))
+
+    # 保证偶数宽高，提升 FFmpeg overlay 兼容性
+    final_w = canvas.width + (canvas.width % 2)
+    final_h = canvas.height + (canvas.height % 2)
+    if final_w != canvas.width or final_h != canvas.height:
+        padded = Image.new("RGBA", (final_w, final_h), (0, 0, 0, 0))
+        padded.paste(canvas, (0, 0))
+        canvas = padded
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(output_path, format="PNG")
-    return output_path, img_w, img_h
+    return output_path, canvas.width, canvas.height
 
 
 def build_four_way_signature_expr(
@@ -247,48 +265,85 @@ def build_four_way_signature_expr(
     return x_expr, y_expr
 
 
-def _generate_procedural_corner_badge(size: int, variant: int) -> Image.Image:
-    """零版权程序化生成柔光/星光角标素材（纯算法绘制，绝无第三方素材侵权风险）。"""
-    dim = max(48, int(size))
+def _generate_procedural_corner_badge(size: int, variant: int, corner_name: str = "top_left") -> Image.Image:
+    """零版权程序化生成精致轻奢装饰角标（纯算法绘制，浅深底色均肉眼清晰精致，绝无侵权风险）。"""
+    dim = max(56, int(size))
     img = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    cx = dim / 2.0
-    cy = dim / 2.0
+    # 焦点略微偏向画布内侧象限，让四角优雅露边时主体星芒、丝带圆弧与宝石点位完整清晰可见
+    cx = dim * 0.54
+    cy = dim * 0.54
     palettes = [
-        ((255, 244, 214), (242, 202, 138)),  # 暖金柔光
-        ((220, 250, 245), (120, 232, 214)),  # 天青灵雾
-        ((244, 234, 255), (188, 160, 255)),  # 星辉淡紫
-        ((255, 236, 242), (248, 186, 208)),  # 轻奢柔粉
+        ((255, 248, 224), (242, 198, 118), (186, 136, 56)),  # 香槟鎏金
+        ((232, 255, 250), (112, 226, 206), (52, 152, 140)),  # 翡翠青雾
+        ((248, 238, 255), (196, 164, 255), (124, 92, 196)),  # 星辉丁香
+        ((255, 240, 245), (248, 178, 204), (194, 108, 142)),  # 轻奢玫瑰金
     ]
-    core_rgb, halo_rgb = palettes[variant % len(palettes)]
+    core_rgb, halo_rgb, rim_rgb = palettes[variant % len(palettes)]
 
-    # 柔和同心径向光晕
+    # 1. 柔和底光晕（低模糊半径保持轮廓利落不发虚）
     glow = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
-    for step in range(5, 0, -1):
-        r = dim * 0.44 * (step / 5.0)
-        a = int(38 + (5 - step) * 28)
+    for step in range(4, 0, -1):
+        r = dim * 0.42 * (step / 4.0)
+        a = int(52 + (4 - step) * 38)
         gdraw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*halo_rgb, a))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(2.0, dim * 0.09)))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(1.5, dim * 0.045)))
     img = Image.alpha_composite(img, glow)
 
-    # 精致四角星芒（4-point star）+ 伴星微点
-    star = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(star)
-    r_outer = dim * 0.34
-    r_inner = dim * 0.08
+    # 2. 精致双层装饰弧环 + 暗色微描边（确保在白底/浅色衣物上同样肉眼清晰）
+    ornament = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(ornament)
+    ring_r = dim * 0.36
+    ring_w = max(2, int(round(dim * 0.036)))
+    odraw.ellipse(
+        [cx - ring_r - 1, cy - ring_r - 1, cx + ring_r + 1, cy + ring_r + 1],
+        outline=(24, 28, 38, 145),
+        width=ring_w + 2,
+    )
+    odraw.ellipse(
+        [cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r],
+        outline=(*halo_rgb, 235),
+        width=ring_w,
+    )
+    inner_r = dim * 0.27
+    odraw.ellipse(
+        [cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r],
+        outline=(*core_rgb, 185),
+        width=max(1, ring_w - 1),
+    )
+
+    # 3. 高对比四角星芒（主星 + 描边 + 伴星珍珠点）
+    r_outer = dim * 0.33
+    r_inner = dim * 0.095
     pts: list[tuple[float, float]] = []
+    shadow_pts: list[tuple[float, float]] = []
     for i in range(8):
         ang = math.radians(i * 45.0)
         rad = r_outer if i % 2 == 0 else r_inner
-        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
-    sdraw.polygon(pts, fill=(*core_rgb, 230))
-    for ox, oy, sr in [(-0.24, -0.22, 0.045), (0.25, -0.18, 0.035), (0.20, 0.24, 0.04)]:
+        px = cx + math.cos(ang) * rad
+        py = cy + math.sin(ang) * rad
+        pts.append((px, py))
+        shadow_pts.append((px + 1.2, py + 1.2))
+    odraw.polygon(shadow_pts, fill=(22, 26, 36, 155))
+    odraw.polygon(pts, fill=(*core_rgb, 250), outline=(*rim_rgb, 220))
+
+    # 伴星与珍珠微点
+    for ox, oy, sr in [(-0.22, 0.20, 0.055), (0.24, -0.18, 0.050), (0.22, 0.23, 0.062), (-0.18, -0.22, 0.045)]:
         px = cx + dim * ox
         py = cy + dim * oy
-        pr = max(1.5, dim * sr)
-        sdraw.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(255, 255, 255, 210))
-    img = Image.alpha_composite(img, star)
+        pr = max(2.0, dim * sr)
+        odraw.ellipse([px - pr - 1, py - pr - 1, px + pr + 1, py + pr + 1], fill=(22, 26, 36, 130))
+        odraw.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(255, 255, 255, 245))
+
+    img = Image.alpha_composite(img, ornament)
+
+    # 根据四个角落镜像翻转，使重心始终朝向画布内侧优雅露边
+    if corner_name == "top_right":
+        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    elif corner_name == "bottom_left":
+        img = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    elif corner_name == "bottom_right":
+        img = img.transpose(Image.Transpose.ROTATE_180)
     return img
 
 
@@ -301,27 +356,43 @@ def _apply_image_opacity(img: Image.Image, opacity: float) -> Image.Image:
     return rgba
 
 
+def _alpha_composite_clipped(canvas: Image.Image, overlay: Image.Image, x: int, y: int) -> None:
+    """将带负坐标偏移的贴纸精确裁切后合成到画布，彻底避免负 dest 导致的贴纸丢失或错位。"""
+    dst_x = max(0, int(x))
+    dst_y = max(0, int(y))
+    src_x = max(0, -int(x))
+    src_y = max(0, -int(y))
+    vis_w = min(canvas.width - dst_x, overlay.width - src_x)
+    vis_h = min(canvas.height - dst_y, overlay.height - src_y)
+    if vis_w <= 0 or vis_h <= 0:
+        return
+    cropped = overlay.crop((src_x, src_y, src_x + vis_w, src_y + vis_h))
+    canvas.alpha_composite(cropped, dest=(dst_x, dst_y))
+
+
 def prepare_corner_sticker_overlays(
     width: int,
     height: int,
     work_dir: Path,
     *,
     sticker_files: list[str],
-    peek_ratio: float = 0.06,
-    opacity: float = 0.22,
+    peek_ratio: float = 0.07,
+    opacity: float = 0.55,
     random_rotate: bool = True,
     rng: random.Random | None = None,
 ) -> tuple[Path | None, list[dict[str, Any]]]:
-    """构建四角露边贴纸层：静态/程序化贴纸合成为 1 张全幅透明 PNG；动态 GIF 返回 FFmpeg 叠层列表。"""
+    """构建四角露边贴纸层：修正露边几何（保留约 78% 优雅露出四角、仅 22% 藏出画外，绝不再裁掉 3/4），支持自定义文件夹或内置零版权装饰角标。"""
     chooser = rng or random.Random()
-    peek_px = max(16, int(round(width * max(0.02, min(0.16, float(peek_ratio))))))
-    # 贴纸尺寸为露边宽度的 2 倍，圆心置于四角顶点附近，保证仅露边角约 peek_ratio 且不挡画面主体
-    sticker_size = max(36, peek_px * 2)
+    clamped_peek = max(0.02, min(0.16, float(peek_ratio)))
+    peek_px = max(24, int(round(width * clamped_peek)))
+    # 约 78% 露出在画面四角（宽/高占画幅约 peek_ratio），22% 轻藏于画外形成精致露边角角，绝不挡主播与主体
+    sticker_size = max(48, int(round(peek_px / 0.78)))
+    inset = max(4, sticker_size - peek_px)
     corner_positions = [
-        ("top_left", -sticker_size // 2, -sticker_size // 2),
-        ("top_right", width - sticker_size // 2, -sticker_size // 2),
-        ("bottom_left", -sticker_size // 2, height - sticker_size // 2),
-        ("bottom_right", width - sticker_size // 2, height - sticker_size // 2),
+        ("top_left", -inset, -inset),
+        ("top_right", width - sticker_size + inset, -inset),
+        ("bottom_left", -inset, height - sticker_size + inset),
+        ("bottom_right", width - sticker_size + inset, height - sticker_size + inset),
     ]
 
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -354,18 +425,22 @@ def prepare_corner_sticker_overlays(
                     "size": sticker_size,
                     "x": cx_pos,
                     "y": cy_pos,
-                    "opacity": max(0.02, min(0.85, float(opacity))),
+                    "opacity": max(0.02, min(0.90, float(opacity))),
                 }
             )
             continue
 
-        badge = loaded_img if loaded_img is not None else _generate_procedural_corner_badge(sticker_size, variants[idx])
+        badge = (
+            loaded_img
+            if loaded_img is not None
+            else _generate_procedural_corner_badge(sticker_size, variants[idx], corner_name=corner_name)
+        )
         badge = badge.resize((sticker_size, sticker_size), resample)
         if random_rotate:
-            angle = chooser.uniform(-22.0, 22.0)
+            angle = chooser.uniform(-16.0, 16.0)
             badge = badge.rotate(angle, resample=Image.Resampling.BICUBIC, expand=False)
         badge = _apply_image_opacity(badge, opacity)
-        canvas.alpha_composite(badge, dest=(cx_pos, cy_pos))
+        _alpha_composite_clipped(canvas, badge, cx_pos, cy_pos)
         has_static = True
 
     static_path: Path | None = None
@@ -857,14 +932,14 @@ def render_direct_publish(
 
     static_sticker_png: Path | None = None
     anim_gifs: list[dict[str, Any]] = []
-    if cs_cfg.get("enabled", False):
+    if cs_cfg.get("enabled", True):
         static_sticker_png, anim_gifs = prepare_corner_sticker_overlays(
             width,
             height,
             work_dir,
             sticker_files=list(selected_assets.get("corner_stickers") or []),
-            peek_ratio=float(cs_cfg.get("peek_ratio", 0.06)),
-            opacity=float(cs_cfg.get("opacity", 0.22)),
+            peek_ratio=float(cs_cfg.get("peek_ratio", 0.07)),
+            opacity=float(cs_cfg.get("opacity", 0.55)),
             random_rotate=bool(cs_cfg.get("random_rotate", True)),
             rng=rng,
         )
@@ -874,8 +949,9 @@ def render_direct_publish(
         sig_asset = render_moving_signature_png(
             str(sig_cfg.get("text") or "袁艺灵穿搭精选"),
             work_dir / "moving_signature.png",
-            font_size=int(sig_cfg.get("font_size", 34)),
+            font_size=int(sig_cfg.get("font_size", 20)),
             opacity=float(sig_cfg.get("opacity", 0.10)),
+            angle_deg=float(sig_cfg.get("angle_deg", -15.0)),
             max_width=width,
         )
 
@@ -996,6 +1072,7 @@ def render_direct_publish(
         "bgm_used": str(resolved_bgm) if resolved_bgm else None,
         "overlay_count": len(active_overlays),
         "signature_png": str(sig_asset[0]) if sig_asset else None,
+        "corner_stickers_png": str(static_sticker_png) if static_sticker_png else None,
         "applied_dedup_layers": applied_layers,
         "dedup_snapshot": snapshot,
         "width": width,

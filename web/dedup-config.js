@@ -99,6 +99,7 @@
     const checkedMode = q('input[name="dcExportMode"]:checked')?.value || 'segments';
     return {
       export_mode: checkedMode,
+      draft_use_dedup_segments: Boolean(q('#dcDraftUseDedupSegments')?.checked),
       burn_subtitles: Boolean(q('#dcBurnSubtitles')?.checked),
       pip: {
         enabled: Boolean(q('#dcPipEnabled')?.checked),
@@ -112,15 +113,16 @@
         enabled: Boolean(q('#dcSigEnabled')?.checked),
         text: (q('#dcSigText')?.value || '').trim() || '袁艺灵穿搭精选',
         opacity: pctToDecimal(q('#dcSigOpacity')?.value, 0.10),
-        font_size: Number(q('#dcSigFontSize')?.value ?? 34),
+        font_size: Number(q('#dcSigFontSize')?.value ?? 20),
+        angle_deg: Number(q('#dcSigAngleDeg')?.value ?? -15),
         cycle_seconds: Number(q('#dcSigCycleSeconds')?.value ?? 32),
         margin_ratio: 0.05,
       },
       corner_stickers: {
         enabled: Boolean(q('#dcStickersEnabled')?.checked),
         folder: (q('#dcStickersFolder')?.value || '').trim(),
-        peek_ratio: pctToDecimal(q('#dcStickersPeek')?.value, 0.06),
-        opacity: pctToDecimal(q('#dcStickersOpacity')?.value, 0.22),
+        peek_ratio: pctToDecimal(q('#dcStickersPeek')?.value, 0.07),
+        opacity: pctToDecimal(q('#dcStickersOpacity')?.value, 0.55),
         random_rotate: Boolean(q('#dcStickersRandomRotate')?.checked),
       },
       basic_dedup: {
@@ -156,6 +158,8 @@
     if (modeRadio) modeRadio.checked = true;
     syncExportModeCards(root);
 
+    q('#dcDraftUseDedupSegments').checked = cfg.draft_use_dedup_segments !== false;
+
     q('#dcPipEnabled').checked = pip.enabled !== false;
     q('#dcPipFolder').value = pip.folder || '';
     q('#dcPipImgOpacity').value = decimalToPct(pip.image_opacity ?? 0.01, 1);
@@ -165,13 +169,14 @@
     q('#dcSigEnabled').checked = sig.enabled !== false;
     q('#dcSigText').value = sig.text || '袁艺灵穿搭精选';
     q('#dcSigOpacity').value = decimalToPct(sig.opacity ?? 0.10, 10);
-    q('#dcSigFontSize').value = Number(sig.font_size ?? 34);
+    q('#dcSigFontSize').value = Number(sig.font_size ?? 20);
+    q('#dcSigAngleDeg').value = Number(sig.angle_deg ?? -15);
     q('#dcSigCycleSeconds').value = Number(sig.cycle_seconds ?? 32);
 
-    q('#dcStickersEnabled').checked = Boolean(cs.enabled);
+    q('#dcStickersEnabled').checked = cs.enabled !== false;
     q('#dcStickersFolder').value = cs.folder || '';
-    q('#dcStickersPeek').value = decimalToPct(cs.peek_ratio ?? 0.06, 6);
-    q('#dcStickersOpacity').value = decimalToPct(cs.opacity ?? 0.22, 22);
+    q('#dcStickersPeek').value = decimalToPct(cs.peek_ratio ?? 0.07, 7);
+    q('#dcStickersOpacity').value = decimalToPct(cs.opacity ?? 0.55, 55);
     q('#dcStickersRandomRotate').checked = cs.random_rotate !== false;
 
     q('#dcBurnSubtitles').checked = Boolean(cfg.burn_subtitles);
@@ -245,6 +250,17 @@
                   <b>两者都出</b>
                 </div>
                 <small>同时渲染完整合并 MP4 与按顺序编号的独立分段文件夹，方便直发与剪映二创兼得。</small>
+              </label>
+            </div>
+
+            <div class="dedup-draft-link-bar">
+              <div class="dedup-draft-link-copy">
+                <b>剪映草稿直接引用已去重分段 MP4（所见即所得）</b>
+                <small>默认开启：先渲染含画中画、四角露边贴纸、小号斜体移动签名与静音 B-Roll 的去重分段 MP4，再让剪映主轨直接引用这些分段并按实测精确时长对齐可编辑字幕轨；关闭则回退引用原始录像切片。</small>
+              </div>
+              <label class="dedup-toggle">
+                <input type="checkbox" id="dcDraftUseDedupSegments">
+                <span>直连去重分段</span>
               </label>
             </div>
           </section>
@@ -331,13 +347,18 @@
                 </label>
                 <label class="dedup-field">
                   <span>字号（px）</span>
-                  <input type="number" id="dcSigFontSize" min="16" max="96" step="1">
-                  <small>默认 34</small>
+                  <input type="number" id="dcSigFontSize" min="12" max="48" step="1">
+                  <small>默认 20（小号克制）</small>
                 </label>
-                <label class="dedup-field" style="grid-column:1/-1">
-                  <span>四向完整循环周期（秒）</span>
+                <label class="dedup-field">
+                  <span>倾斜角度（°）</span>
+                  <input type="number" id="dcSigAngleDeg" min="-45" max="45" step="1">
+                  <small>默认 -15°（抗锯齿斜体）</small>
+                </label>
+                <label class="dedup-field">
+                  <span>循环周期（秒）</span>
                   <input type="number" id="dcSigCycleSeconds" min="8" max="120" step="1">
-                  <small>默认 32 秒（每段行程 8 秒匀速平滑移动）</small>
+                  <small>默认 32 秒（每段 8 秒）</small>
                 </label>
               </div>
 
@@ -381,7 +402,7 @@
                 <span class="dedup-card-index">03</span>
                 <div>
                   <h2>四角露边贴纸</h2>
-                  <small>默认关闭，随时可开；仅从四角轻微露边不遮挡人物主体，留空自动使用内置零版权柔光星光角标</small>
+                  <small>默认开启；四角优雅露边清晰可见且不遮挡主播与主体，留空自动使用内置零版权精致角标</small>
                 </div>
               </div>
               <label class="dedup-toggle">
@@ -407,12 +428,12 @@
               <label class="dedup-field">
                 <span>四角露边比例（%）</span>
                 <input type="number" id="dcStickersPeek" min="2" max="16" step="0.5">
-                <small>默认 6% · 只露边角不挡主体</small>
+                <small>默认 7% · 四角优雅露边不挡主体</small>
               </label>
               <label class="dedup-field">
                 <span>贴纸透明度（%）</span>
-                <input type="number" id="dcStickersOpacity" min="2" max="85" step="1">
-                <small>默认 22%</small>
+                <input type="number" id="dcStickersOpacity" min="2" max="90" step="1">
+                <small>默认 55% · 肉眼清晰精致</small>
               </label>
               <label class="dedup-field" style="align-content:center">
                 <span>每次随机轮换与微转</span>

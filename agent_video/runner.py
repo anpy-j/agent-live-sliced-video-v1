@@ -1103,12 +1103,28 @@ class JobRunner:
                 )
                 dest_seg_dir = Path(next_available_dir(str(folder), seg_folder_name))
                 dest_seg_dir.mkdir(parents=True, exist_ok=True)
+                seg_path_map: dict[str, str] = {}
                 for seg_src in seg_files:
                     if job_id and job_id in self._cancelled:
                         raise JobCancelled()
                     dest_seg = dest_seg_dir / seg_src.name
                     shutil.copy2(seg_src, dest_seg)
                     exported_files.append(dest_seg)
+                    seg_path_map[str(seg_src.resolve())] = str(dest_seg.resolve())
+                # 若剪映草稿直连已去重分段 MP4，导出到最终目录后同步将草稿引用重定向到真实存在的最终导出路径
+                draft_info = manifest.get("draft_info") if isinstance(manifest.get("draft_info"), dict) else None
+                if (
+                    seg_path_map
+                    and draft_info
+                    and draft_info.get("source_mode") == "dedup_segments"
+                    and draft_info.get("draft_dir")
+                ):
+                    try:
+                        from .pipeline_lite.draft_writer import retarget_jianying_draft_sources
+
+                        retarget_jianying_draft_sources(draft_info["draft_dir"], seg_path_map)
+                    except Exception:
+                        pass
                 if not has_merged:
                     for key in ("output_srt", "output_txt"):
                         raw_sidecar = manifest.get(key)

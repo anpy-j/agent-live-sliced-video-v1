@@ -260,15 +260,117 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _pair_spans_with_dedup_segments(
+    spans: list[VideoSpan],
+    dedup_segments: list[dict[str, Any]],
+) -> list[tuple[VideoSpan, dict[str, Any]]]:
+    """将 VideoSpan 与已渲染的去重分段 MP4 精确配对（优先按 span_id，其次按顺序对齐）。"""
+    span_by_id = {sp.span_id: sp for sp in spans}
+    pairs: list[tuple[VideoSpan, dict[str, Any]]] = []
+    used_span_ids: set[str] = set()
+    for idx, seg_item in enumerate(dedup_segments):
+        if not isinstance(seg_item, dict):
+            continue
+        raw_path = str(seg_item.get("path") or "").strip()
+        if not raw_path:
+            continue
+        sid = str(seg_item.get("span_id") or "").strip()
+        matched_span: VideoSpan | None = None
+        if sid and sid in span_by_id and sid not in used_span_ids:
+            matched_span = span_by_id[sid]
+        elif idx < len(spans) and spans[idx].span_id not in used_span_ids:
+            matched_span = spans[idx]
+        if matched_span is None:
+            continue
+        used_span_ids.add(matched_span.span_id)
+        pairs.append((matched_span, seg_item))
+    return pairs
+
+
+def retarget_jianying_draft_sources(
+    draft_dir: str | Path,
+    path_mapping: dict[str, str],
+) -> int:
+    """将剪映草稿中引用的视频文件路径原子重定向到最终导出目录（保证草稿永远指向真实存在的最终分段文件）。"""
+    if not path_mapping:
+        return 0
+    ddir = Path(draft_dir).expanduser().resolve()
+    content_path = ddir / "draft_content.json"
+    meta_path = ddir / "draft_meta_info.json"
+    if not content_path.is_file():
+        return 0
+
+    norm_map: dict[str, Path] = {}
+    for old_raw, new_raw in path_mapping.items():
+        if not old_raw or not new_raw:
+            continue
+        old_posix = _posix_path(Path(old_raw))
+        new_p = Path(new_raw).expanduser().resolve()
+        norm_map[os.path.normcase(old_posix)] = new_p
+        norm_map[os.path.normcase(str(Path(old_raw).expanduser().resolve()))] = new_p
+
+    if not norm_map:
+        return 0
+
+    def _lookup_new(raw_val: str) -> Path | None:
+        if not raw_val:
+            return None
+        key1 = os.path.normcase(raw_val.replace("\\", "/"))
+        if key1 in norm_map:
+            return norm_map[key1]
+        try:
+            key2 = os.path.normcase(_posix_path(Path(raw_val)))
+            return norm_map.get(key2)
+        except Exception:
+            return None
+
+    updated = 0
+    content = json.loads(content_path.read_text(encoding="utf-8"))
+    for vid in (content.get("materials") or {}).get("videos") or []:
+        if not isinstance(vid, dict):
+            continue
+        new_p = _lookup_new(str(vid.get("path") or ""))
+        if new_p is not None:
+            vid["path"] = _posix_path(new_p)
+            vid["material_name"] = new_p.name
+            updated += 1
+    if updated > 0:
+        _atomic_write_json(content_path, content)
+
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta_changed = False
+        for group in meta.get("draft_materials") or []:
+            if not isinstance(group, dict) or group.get("type") != 0:
+                continue
+            for entry in group.get("value") or []:
+                if not isinstance(entry, dict):
+                    continue
+                new_p = _lookup_new(str(entry.get("file_Path") or ""))
+                if new_p is not None:
+                    entry["file_Path"] = _posix_path(new_p)
+                    entry["extra_info"] = new_p.name
+                    meta_changed = True
+        if meta_changed:
+            _atomic_write_json(meta_path, meta)
+
+    return updated
+
+
 def write_jianying_draft(
     spans: list[VideoSpan],
     *,
     overlays: list[BRollOverlay] | None = None,
+    dedup_segments: list[dict[str, Any]] | None = None,
     draft_name: str,
     draft_root: str | Path | None = None,
     video_meta_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """写入剪映 12.1 标准明文 3 轨草稿（主口播轨 + 可选静音 B-Roll 轨 + 纠错字幕轨）。"""
+    """写入剪映 12.1 标准明文草稿：
+    - 若传入 ``dedup_segments``（直连已去重分段 MP4 模式）：主视频轨直接按顺序引用已去重的分段 MP4（所见即所得，含画中画/贴纸/签名/B-Roll），
+      可编辑字幕轨严格按每个分段 MP4 的实测精确时长累加偏移同步对齐；
+    - 否则（传统 3 轨模式）：主口播原素材切片轨 + 可选静音 B-Roll 轨 + 纠错字幕轨。
+    """
     if not spans:
         raise ValueError("至少需要 1 个有效主轨片段才能写入剪映草稿")
 
@@ -291,7 +393,21 @@ def write_jianying_draft(
                 meta_cache[key] = _probe_video_meta(p)
         return p, meta_cache[key]
 
-    first_src, first_meta = _get_meta(spans[0].source_path)
+    dedup_pairs = _pair_spans_with_dedup_segments(spans, dedup_segments) if dedup_segments else []
+    use_dedup_mode = bool(dedup_pairs) and all(
+        Path(str(seg_item["path"])).expanduser().is_file()
+        or (
+            video_meta_map is not None
+            and (
+                str(seg_item["path"]) in video_meta_map
+                or str(Path(str(seg_item["path"])).expanduser().resolve()) in video_meta_map
+            )
+        )
+        for _, seg_item in dedup_pairs
+    )
+
+    first_probe_path = str(dedup_pairs[0][1]["path"]) if use_dedup_mode else spans[0].source_path
+    first_src, first_meta = _get_meta(first_probe_path)
     width = int(first_meta.get("width") or DEFAULT_WIDTH)
     height = int(first_meta.get("height") or DEFAULT_HEIGHT)
     fps = _normalize_draft_fps(first_meta.get("fps"))
@@ -307,108 +423,197 @@ def write_jianying_draft(
     main_segments: list[dict[str, Any]] = []
     broll_segments: list[dict[str, Any]] = []
     text_segments: list[dict[str, Any]] = []
+    dedup_segment_paths: list[str] = []
 
-    # 1. tracks[0]: 主口播轨 (volume=1.0, render_index=0, track_render_index=0)
     cursor_us = 0
-    all_clauses: list[LiteClause] = []
-    for sp in spans:
-        src_p, meta = _get_meta(sp.source_path)
-        t_start_us = int(round(sp.target_start * 1_000_000)) if sp.target_end > sp.target_start else cursor_us
-        t_dur_us = int(round(sp.target_duration * 1_000_000))
-        if t_dur_us < MIN_SEGMENT_US:
-            continue
-        s_start_us = max(0, int(round(sp.source_start * 1_000_000)))
-        vm, sm, cm, scmm, vocm, seg = _make_video_bundle(
-            source_path=src_p,
-            meta=meta,
-            source_start_us=s_start_us,
-            target_start_us=t_start_us,
-            target_dur_us=t_dur_us,
-            speed=sp.speed,
-            volume=1.0,
-            render_index=0,
-            track_render_index=0,
-        )
-        video_materials.append(vm)
-        speed_materials.append(sm)
-        canvas_materials.append(cm)
-        scm_materials.append(scmm)
-        vocal_materials.append(vocm)
-        main_segments.append(seg)
-        cursor_us = max(cursor_us, t_start_us + t_dur_us)
-        all_clauses.extend(sp.clauses)
 
-    # 2. tracks[1]: 静音 B-Roll 覆画轨（仅当有垫镜时写入）
-    for ov in sorted(overlays or [], key=lambda x: x.target_start):
-        t_start_us = max(0, int(round(ov.target_start * 1_000_000)))
-        t_dur_us = int(round(ov.target_duration * 1_000_000))
-        if t_dur_us < MIN_SEGMENT_US:
-            continue
-        src_p, meta = _get_meta(ov.source_path)
-        s_start_us = max(0, int(round(ov.source_start * 1_000_000)))
-        vm, sm, cm, scmm, vocm, seg = _make_video_bundle(
-            source_path=src_p,
-            meta=meta,
-            source_start_us=s_start_us,
-            target_start_us=t_start_us,
-            target_dur_us=t_dur_us,
-            speed=ov.speed,
-            volume=0.0,
-            render_index=1,
-            track_render_index=1,
-        )
-        video_materials.append(vm)
-        speed_materials.append(sm)
-        canvas_materials.append(cm)
-        scm_materials.append(scmm)
-        vocal_materials.append(vocm)
-        broll_segments.append(seg)
+    if use_dedup_mode:
+        # 直连已去重分段 MP4 模式：主视频轨按顺序引用去重分段，字幕按每段实测精确时长累加偏移对齐
+        prev_sub_end_us = 0
+        for sp, seg_item in dedup_pairs:
+            seg_p, meta = _get_meta(str(seg_item["path"]))
+            probed_dur_us = int(meta.get("duration_us") or 0)
+            fallback_dur_s = float(seg_item.get("duration_seconds") or sp.target_duration or 0.0)
+            actual_dur_us = probed_dur_us if probed_dur_us >= MIN_SEGMENT_US else int(round(fallback_dur_s * 1_000_000))
+            if actual_dur_us < MIN_SEGMENT_US:
+                continue
 
-    has_broll = bool(broll_segments)
-    text_track_render_index = 2 if has_broll else 1
+            vm, sm, cm, scmm, vocm, seg = _make_video_bundle(
+                source_path=seg_p,
+                meta={**meta, "duration_us": max(probed_dur_us, actual_dur_us)},
+                source_start_us=0,
+                target_start_us=cursor_us,
+                target_dur_us=actual_dur_us,
+                speed=1.0,
+                volume=1.0,
+                render_index=0,
+                track_render_index=0,
+            )
+            video_materials.append(vm)
+            speed_materials.append(sm)
+            canvas_materials.append(cm)
+            scm_materials.append(scmm)
+            vocal_materials.append(vocm)
+            main_segments.append(seg)
+            dedup_segment_paths.append(str(seg_p))
 
-    # 3. 纠错字幕轨 (render_index=14000, track_render_index=2 或 1)
-    prev_sub_end_us = 0
-    for clause in all_clauses:
-        txt = to_simplified(clause.display_text).strip()
-        if not txt or clause.target_start is None or clause.target_end is None:
-            continue
-        s_us = max(prev_sub_end_us, int(round(clause.target_start * 1_000_000)))
-        e_us = min(cursor_us, int(round(clause.target_end * 1_000_000)))
-        if e_us - s_us < MIN_SEGMENT_US:
-            continue
-        prev_sub_end_us = e_us
-        tid = _new_uuid()
-        aid = _new_uuid()
-        text_materials.append(_build_subtitle_material(tid, txt))
-        anim_materials.append({"id": aid, "type": "sticker_animation", "animations": []})
-        text_segments.append(
-            {
-                "id": _new_uuid(),
-                "material_id": tid,
-                "target_timerange": {"start": s_us, "duration": e_us - s_us},
-                "render_timerange": {"start": 0, "duration": 0},
-                "speed": 1.0,
-                "volume": 1.0,
-                "last_nonzero_volume": 1.0,
-                "visible": True,
-                "render_index": 14000,
-                "track_render_index": text_track_render_index,
-                "track_attribute": 0,
-                "clip": {
-                    "alpha": 1.0,
-                    "flip": {"horizontal": False, "vertical": False},
-                    "rotation": 0.0,
-                    "scale": {"x": 1.0, "y": 1.0},
-                    "transform": {"x": 0.0, "y": -0.78},
-                },
-                "uniform_scale": {"on": True, "value": 1.0},
-                "extra_material_refs": [aid],
-                "common_keyframes": [],
-                "keyframe_refs": [],
-                "source": "segmentsourcenormal",
-            }
-        )
+            # 按当前分段 MP4 实测精确时长映射该段内所有可编辑字幕
+            span_t0 = float(sp.target_start)
+            span_t1 = float(sp.target_end) if sp.target_end > sp.target_start else (span_t0 + max(0.05, sp.target_duration))
+            span_orig_dur = max(0.05, span_t1 - span_t0)
+            actual_dur_s = actual_dur_us / 1_000_000.0
+            dur_scale = max(0.5, min(2.0, actual_dur_s / span_orig_dur))
+            seg_end_us = cursor_us + actual_dur_us
+
+            for clause in sp.clauses:
+                txt = to_simplified(clause.display_text).strip()
+                if not txt:
+                    continue
+                if clause.target_start is not None and clause.target_end is not None:
+                    local_s = max(0.0, min(span_orig_dur, float(clause.target_start) - span_t0))
+                    local_e = max(local_s, min(span_orig_dur, float(clause.target_end) - span_t0))
+                else:
+                    local_s = 0.0
+                    local_e = min(span_orig_dur, max(0.05, clause.duration))
+                s_us = max(prev_sub_end_us, cursor_us + int(round(local_s * dur_scale * 1_000_000)))
+                e_us = min(seg_end_us, cursor_us + int(round(local_e * dur_scale * 1_000_000)))
+                if e_us - s_us < MIN_SEGMENT_US:
+                    continue
+                prev_sub_end_us = e_us
+                tid = _new_uuid()
+                aid = _new_uuid()
+                text_materials.append(_build_subtitle_material(tid, txt))
+                anim_materials.append({"id": aid, "type": "sticker_animation", "animations": []})
+                text_segments.append(
+                    {
+                        "id": _new_uuid(),
+                        "material_id": tid,
+                        "target_timerange": {"start": s_us, "duration": e_us - s_us},
+                        "render_timerange": {"start": 0, "duration": 0},
+                        "speed": 1.0,
+                        "volume": 1.0,
+                        "last_nonzero_volume": 1.0,
+                        "visible": True,
+                        "render_index": 14000,
+                        "track_render_index": 1,
+                        "track_attribute": 0,
+                        "clip": {
+                            "alpha": 1.0,
+                            "flip": {"horizontal": False, "vertical": False},
+                            "rotation": 0.0,
+                            "scale": {"x": 1.0, "y": 1.0},
+                            "transform": {"x": 0.0, "y": -0.78},
+                        },
+                        "uniform_scale": {"on": True, "value": 1.0},
+                        "extra_material_refs": [aid],
+                        "common_keyframes": [],
+                        "keyframe_refs": [],
+                        "source": "segmentsourcenormal",
+                    }
+                )
+            cursor_us = seg_end_us
+        has_broll = False
+    else:
+        # 1. tracks[0]: 主口播轨 (volume=1.0, render_index=0, track_render_index=0)
+        all_clauses: list[LiteClause] = []
+        for sp in spans:
+            src_p, meta = _get_meta(sp.source_path)
+            t_start_us = int(round(sp.target_start * 1_000_000)) if sp.target_end > sp.target_start else cursor_us
+            t_dur_us = int(round(sp.target_duration * 1_000_000))
+            if t_dur_us < MIN_SEGMENT_US:
+                continue
+            s_start_us = max(0, int(round(sp.source_start * 1_000_000)))
+            vm, sm, cm, scmm, vocm, seg = _make_video_bundle(
+                source_path=src_p,
+                meta=meta,
+                source_start_us=s_start_us,
+                target_start_us=t_start_us,
+                target_dur_us=t_dur_us,
+                speed=sp.speed,
+                volume=1.0,
+                render_index=0,
+                track_render_index=0,
+            )
+            video_materials.append(vm)
+            speed_materials.append(sm)
+            canvas_materials.append(cm)
+            scm_materials.append(scmm)
+            vocal_materials.append(vocm)
+            main_segments.append(seg)
+            cursor_us = max(cursor_us, t_start_us + t_dur_us)
+            all_clauses.extend(sp.clauses)
+
+        # 2. tracks[1]: 静音 B-Roll 覆画轨（仅当有垫镜时写入）
+        for ov in sorted(overlays or [], key=lambda x: x.target_start):
+            t_start_us = max(0, int(round(ov.target_start * 1_000_000)))
+            t_dur_us = int(round(ov.target_duration * 1_000_000))
+            if t_dur_us < MIN_SEGMENT_US:
+                continue
+            src_p, meta = _get_meta(ov.source_path)
+            s_start_us = max(0, int(round(ov.source_start * 1_000_000)))
+            vm, sm, cm, scmm, vocm, seg = _make_video_bundle(
+                source_path=src_p,
+                meta=meta,
+                source_start_us=s_start_us,
+                target_start_us=t_start_us,
+                target_dur_us=t_dur_us,
+                speed=ov.speed,
+                volume=0.0,
+                render_index=1,
+                track_render_index=1,
+            )
+            video_materials.append(vm)
+            speed_materials.append(sm)
+            canvas_materials.append(cm)
+            scm_materials.append(scmm)
+            vocal_materials.append(vocm)
+            broll_segments.append(seg)
+
+        has_broll = bool(broll_segments)
+        text_track_render_index = 2 if has_broll else 1
+
+        # 3. 纠错字幕轨 (render_index=14000, track_render_index=2 或 1)
+        prev_sub_end_us = 0
+        for clause in all_clauses:
+            txt = to_simplified(clause.display_text).strip()
+            if not txt or clause.target_start is None or clause.target_end is None:
+                continue
+            s_us = max(prev_sub_end_us, int(round(clause.target_start * 1_000_000)))
+            e_us = min(cursor_us, int(round(clause.target_end * 1_000_000)))
+            if e_us - s_us < MIN_SEGMENT_US:
+                continue
+            prev_sub_end_us = e_us
+            tid = _new_uuid()
+            aid = _new_uuid()
+            text_materials.append(_build_subtitle_material(tid, txt))
+            anim_materials.append({"id": aid, "type": "sticker_animation", "animations": []})
+            text_segments.append(
+                {
+                    "id": _new_uuid(),
+                    "material_id": tid,
+                    "target_timerange": {"start": s_us, "duration": e_us - s_us},
+                    "render_timerange": {"start": 0, "duration": 0},
+                    "speed": 1.0,
+                    "volume": 1.0,
+                    "last_nonzero_volume": 1.0,
+                    "visible": True,
+                    "render_index": 14000,
+                    "track_render_index": text_track_render_index,
+                    "track_attribute": 0,
+                    "clip": {
+                        "alpha": 1.0,
+                        "flip": {"horizontal": False, "vertical": False},
+                        "rotation": 0.0,
+                        "scale": {"x": 1.0, "y": 1.0},
+                        "transform": {"x": 0.0, "y": -0.78},
+                    },
+                    "uniform_scale": {"on": True, "value": 1.0},
+                    "extra_material_refs": [aid],
+                    "common_keyframes": [],
+                    "keyframe_refs": [],
+                    "source": "segmentsourcenormal",
+                }
+            )
 
     tracks: list[dict[str, Any]] = [
         {
@@ -558,6 +763,8 @@ def write_jianying_draft(
         "draft_id": draft_id,
         "draft_name": final_name,
         "draft_dir": str(draft_dir),
+        "source_mode": "dedup_segments" if use_dedup_mode else "raw_source",
+        "dedup_segment_paths": dedup_segment_paths,
         "track_count": len(tracks),
         "main_segment_count": len(main_segments),
         "broll_segment_count": len(broll_segments),
@@ -565,3 +772,22 @@ def write_jianying_draft(
         "source_count": len(unique_sources),
         "duration_ms": int(round(cursor_us / 1000.0)),
     }
+
+
+def write_jianying_draft_from_dedup_segments(
+    spans: list[VideoSpan],
+    dedup_segments: list[dict[str, Any]],
+    *,
+    draft_name: str,
+    draft_root: str | Path | None = None,
+    video_meta_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """显式入口：直接基于已渲染的去重分段 MP4 写入所见即所得剪映草稿（主视频轨 + 实测时长精准对齐字幕轨）。"""
+    return write_jianying_draft(
+        spans,
+        overlays=[],
+        dedup_segments=dedup_segments,
+        draft_name=draft_name,
+        draft_root=draft_root,
+        video_meta_map=video_meta_map,
+    )

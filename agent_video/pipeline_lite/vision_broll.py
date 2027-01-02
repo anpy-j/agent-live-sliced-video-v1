@@ -20,10 +20,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from agent_video.ai import _workbuddy_cli_entries, _workbuddy_node
 
+from .dedup_config import BUNDLED_FONT_PATH
 from .models import BRollOverlay, LiteClause, VideoSpan
 
 VisionFn = Callable[[Path, str, list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
@@ -33,16 +34,22 @@ DEFAULT_VISION_MODELS = ("hy4.1-flash", "glm-5.3-flash")
 MIN_BROLL_DURATION = 1.2
 PREFERRED_BROLL_MIN_DURATION = 3.0
 MAX_BROLL_DURATION = 8.0
-MAX_A_SLOTS = 12
-MAX_B_CANDIDATES = 16
+BATCH_GRID_SIZE = 5  # 每批高清网格图 4-6 组，彻底废除 28 行超长竖拼图
+MIN_BATCH_GRID_SIZE = 4
+MAX_BATCH_GRID_SIZE = 6
+MAX_A_SLOTS = 20
+MAX_B_CANDIDATES = 24
+MAX_OVERLAYS_PER_VIDEO = 5
 MAX_HD_VERIFY_ATTEMPTS_PER_SLOT = 3
 HD_FACE_HEIGHT_RATIO_LIMIT = 0.24
 HD_FACE_AREA_RATIO_LIMIT = 0.095
 MIN_BROLL_SPEED = 0.90
 MAX_BROLL_SPEED = 1.15
 MIN_OVERLAY_COVER = 0.50
-LONG_STATIC_TALK_SECONDS = 15.0
+LONG_STATIC_TALK_SECONDS = 7.0
+SINGLE_STATIC_SPAN_SECONDS = 6.5
 ALLOWED_BROLL_POSTURES = ("standing_full", "standing_upper")
+BAD_A_ISSUES = frozenset({"sitting", "closeup_talking", "looking_down", "occluded", "bad"})
 VALID_BROLL_POSTURES = (
     "standing_full",
     "standing_upper",
@@ -64,7 +71,27 @@ _POSTURE_LABELS = {
 }
 _VALID_SAFE_MOUTH = ("none", "side", "partial")
 _SHOWCASE_TOPIC_RE = re.compile(
-    r"(?:版型|面料|材质|质感|显瘦|上身|垂感|工艺|细节|蕾丝|羊毛|插肩|肩|领|袖|腰|背|侧面|走动|搭配|穿|内搭|外套|颜色|克重|密度|门幅|纱线|钻|显白|显贵|修身|宽松|线条|廓形)"
+    r"(?:版型|面料|材质|质感|显瘦|上身|垂感|工艺|细节|蕾丝|羊毛|插肩|肩|领|袖|腰|背|侧面|走动|搭配|穿|内搭|外套|颜色|克重|密度|门幅|纱线|钻|显白|显贵|修身|宽松|线条|廓形|长腿|腿型|比例|裙长|裤长|下摆)"
+)
+_FULL_BODY_TOPIC_RE = re.compile(
+    r"(?:全身|显高|大长腿|腿型|腿长|比例|廓形|下摆|裙长|裤长|走路|步态|走动|垂感|高挑|侧面|背面|显瘦|拖地|开叉|腰臀比|整体|上身效果|搭配|穿一套|套穿)"
+)
+_UPPER_DETAIL_TOPIC_RE = re.compile(
+    r"(?:领口|v领|圆领|方领|翻领|袖口|袖子|插肩|肩线|肩宽|面料|蕾丝|羊毛|真丝|羊绒|针织|纹理|工艺|细节|纽扣|扣子|走线|水钻|奥地利钻|不扎|亲肤|刺绣|质感|门幅|克重|针距|盘扣)",
+    re.IGNORECASE,
+)
+_COLOR_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("black", ("黑", "墨黑", "玄黑", "炭黑", "black")),
+    ("white", ("纯白", "本白", "雪白", "白", "white")),
+    ("cream", ("米白", "奶白", "象牙白", "米色", "杏", "燕麦", "奶油", "香槟", "beige", "cream", "ivory")),
+    ("grey", ("灰", "银灰", "炭灰", "浅灰", "深灰", "grey", "gray")),
+    ("brown", ("咖", "棕", "驼", "焦糖", "摩卡", "可可", "卡其", "大地", "brown", "camel", "khaki")),
+    ("blue", ("蓝", "藏青", "牛仔", "雾霾蓝", "天蓝", "宝蓝", "深蓝", "blue", "navy")),
+    ("red", ("红", "酒红", "枣红", "勃艮第", "车厘子", "正红", "red", "burgundy")),
+    ("pink", ("粉", "裸粉", "樱花粉", "藕粉", "玫红", "桃粉", "pink", "rose")),
+    ("green", ("绿", "墨绿", "牛油果", "军绿", "豆绿", "薄荷", "green")),
+    ("yellow", ("黄", "鹅黄", "姜黄", "柠檬黄", "金黄", "yellow")),
+    ("purple", ("紫", "香芋紫", "丁香紫", "浅紫", "深紫", "purple")),
 )
 
 _STRIPPED_OVERLAY_ENV_KEYS = (
@@ -592,6 +619,111 @@ def detect_closeup_face_guard(
     return result
 
 
+def _load_badge_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """加载高清网格标签大字体（优先内置思源黑体，异常时安全回退默认字体）。"""
+    try:
+        if BUNDLED_FONT_PATH.is_file():
+            font = ImageFont.truetype(str(BUNDLED_FONT_PATH), max(14, int(size)))
+            try:
+                font.set_variation_by_axes([700])
+            except Exception:
+                pass
+            return font
+    except Exception:
+        pass
+    try:
+        return ImageFont.load_default(size=max(14, int(size)))
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def build_batch_grid_collage(
+    rows: list[tuple[str, list[Image.Image]]],
+    output_path: Path,
+    *,
+    title: str = "BATCH HD GRID",
+    accent: tuple[int, int, int] = (48, 86, 148),
+    reference_row: tuple[str, list[Image.Image]] | None = None,
+    thumb_size: tuple[int, int] = (200, 356),
+    cols_per_grid: int = 2,
+) -> Path:
+    """生成分批高清网格拼图（每批 4-6 组，2 列宽画幅 + 超大号醒目标签 A1/B1，彻底消除 28 行竖图串行幻觉）。"""
+    tw, th = thumb_size
+    frame_gap = 6
+    cell_pad = 12
+    cell_header_h = 54
+    cell_w = tw * 3 + frame_gap * 2 + cell_pad * 2
+    cell_h = cell_header_h + th + cell_pad * 2
+    grid_gap = 18
+    banner_h = 56
+    cols = max(1, min(int(cols_per_grid), max(1, len(rows))))
+    num_grid_rows = max(1, (len(rows) + cols - 1) // cols)
+
+    ref_h = 0
+    ref_tw, ref_th = 136, 240
+    if reference_row is not None and reference_row[1]:
+        ref_h = 40 + ref_th + 16
+
+    canvas_w = grid_gap + cols * cell_w + (cols - 1) * grid_gap + grid_gap
+    canvas_h = banner_h + ref_h + grid_gap + num_grid_rows * cell_h + (num_grid_rows - 1) * grid_gap + grid_gap
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (18, 20, 26))
+    draw = ImageDraw.Draw(canvas)
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    banner_font = _load_badge_font(26)
+    badge_font = _load_badge_font(38)
+    sub_font = _load_badge_font(18)
+
+    # 顶部标题条
+    draw.rectangle([0, 0, canvas_w, banner_h], fill=accent)
+    draw.text((20, 14), title, fill=(255, 255, 255), font=banner_font)
+
+    y_start = banner_h
+    # 可选主品外观参考条（仅用于 B 候选批，确保肉眼直连对比同款同色防串色）
+    if reference_row is not None and reference_row[1]:
+        ref_id, ref_frames = reference_row
+        draw.rectangle([0, y_start, canvas_w, y_start + ref_h], fill=(28, 34, 48))
+        draw.rectangle([grid_gap, y_start + 8, grid_gap + 280, y_start + 36], fill=(215, 165, 42))
+        draw.text((grid_gap + 10, y_start + 12), f"MAIN GARMENT REF ({ref_id})", fill=(18, 20, 26), font=sub_font)
+        rx = grid_gap
+        ry = y_start + 42
+        for idx, rf in enumerate(ref_frames[:3]):
+            resized = rf.convert("RGB").resize((ref_tw, ref_th), resample)
+            canvas.paste(resized, (rx + idx * (ref_tw + 10), ry))
+        draw.line([(0, y_start + ref_h - 2), (canvas_w, y_start + ref_h - 2)], fill=(235, 195, 70), width=3)
+        y_start += ref_h
+
+    for idx, (slot_id, frames) in enumerate(rows):
+        r_idx = idx // cols
+        c_idx = idx % cols
+        cx = grid_gap + c_idx * (cell_w + grid_gap)
+        cy = y_start + grid_gap + r_idx * (cell_h + grid_gap)
+
+        # 单元格高亮外框
+        draw.rectangle([cx, cy, cx + cell_w, cy + cell_h], fill=(32, 36, 46), outline=(120, 140, 180), width=3)
+        # 单元格头部：超大号醒目 ID 徽章（A1 / B1）+ 首/中/尾标注
+        draw.rectangle([cx + 2, cy + 2, cx + cell_w - 2, cy + cell_header_h], fill=(22, 26, 36))
+        badge_w = max(116, len(slot_id) * 32 + 32)
+        draw.rectangle([cx + 8, cy + 6, cx + 8 + badge_w, cy + cell_header_h - 6], fill=(246, 202, 68))
+        draw.text((cx + 22, cy + 7), slot_id, fill=(14, 16, 22), font=badge_font)
+        draw.text(
+            (cx + badge_w + 22, cy + 16),
+            "15% START   |   50% MID   |   85% END",
+            fill=(215, 225, 240),
+            font=sub_font,
+        )
+
+        fy = cy + cell_header_h + cell_pad // 2
+        for f_idx, frame in enumerate(frames[:3]):
+            fx = cx + cell_pad + f_idx * (tw + frame_gap)
+            resized = frame.convert("RGB").resize((tw, th), resample)
+            canvas.paste(resized, (fx, fy))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(output_path, format="JPEG", quality=90)
+    return output_path
+
+
 def build_ab_collage(
     a_rows: list[tuple[str, list[Image.Image]]],
     b_rows: list[tuple[str, list[Image.Image]]],
@@ -599,11 +731,11 @@ def build_ab_collage(
     *,
     thumb_size: tuple[int, int] = (180, 320),
 ) -> Path:
-    """将 A 区（上半区）与 B 区（下半区）拼成 1 张高清晰度上下合并带编号缩略图。"""
+    """将小批量 A 区与 B 区拼成带大号醒目标签的高清对照图（保留兼容入口；长批量由 build_batch_grid_collage 分批执行）。"""
     tw, th = thumb_size
     pad = 10
-    label_w = 62
-    banner_h = 34
+    label_w = 84
+    banner_h = 40
     row_h = th + pad
     cols = 3
     canvas_w = label_w + cols * (tw + pad) + pad
@@ -615,14 +747,17 @@ def build_ab_collage(
     canvas = Image.new("RGB", (canvas_w, canvas_h), (24, 24, 28))
     draw = ImageDraw.Draw(canvas)
     resample = getattr(Image, "Resampling", Image).LANCZOS
+    badge_font = _load_badge_font(30)
+    banner_font = _load_badge_font(20)
 
     def _draw_section(title: str, rows: list[tuple[str, list[Image.Image]]], y_offset: int, accent: tuple[int, int, int]) -> None:
         draw.rectangle([0, y_offset, canvas_w, y_offset + banner_h], fill=accent)
-        draw.text((12, y_offset + 10), title, fill=(255, 255, 255))
+        draw.text((12, y_offset + 9), title, fill=(255, 255, 255), font=banner_font)
         cur_y = y_offset + banner_h + 4
         for slot_id, frames in rows:
-            draw.rectangle([4, cur_y, label_w - 4, cur_y + th], fill=(42, 42, 48))
-            draw.text((14, cur_y + th // 2 - 6), slot_id, fill=(255, 230, 120))
+            draw.rectangle([4, cur_y, label_w - 4, cur_y + th], fill=(42, 46, 58))
+            draw.rectangle([8, cur_y + th // 2 - 24, label_w - 8, cur_y + th // 2 + 24], fill=(246, 202, 68))
+            draw.text((16, cur_y + th // 2 - 18), slot_id, fill=(14, 16, 22), font=badge_font)
             for idx, frame in enumerate(frames[:3]):
                 resized = frame.resize((tw, th), resample)
                 x = label_w + idx * (tw + pad)
@@ -810,34 +945,99 @@ def _span_talks_about_showcase(sp: VideoSpan) -> bool:
     return bool(_SHOWCASE_TOPIC_RE.search(text))
 
 
+def _preferred_posture_for_span(sp: VideoSpan) -> str:
+    """根据口播语义判断音画最贴合的 B-Roll 景别：讲全身廓形/腿型优先 standing_full，讲领口面料细节优先 standing_upper。"""
+    text = "".join(c.display_text for c in sp.clauses)
+    full_hits = len(_FULL_BODY_TOPIC_RE.findall(text))
+    upper_hits = len(_UPPER_DETAIL_TOPIC_RE.findall(text))
+    if upper_hits > full_hits and upper_hits > 0:
+        return "standing_upper"
+    if full_hits > 0:
+        return "standing_full"
+    return "standing_full"
+
+
+def _extract_color_families(desc: str) -> set[str]:
+    low = str(desc or "").strip().lower()
+    if not low:
+        return set()
+    matched: set[str] = set()
+    for family, tokens in _COLOR_FAMILIES:
+        if any(tok in low for tok in tokens):
+            matched.add(family)
+    return matched
+
+
+def _is_color_mismatch(main_color_desc: str, cand_color_desc: str) -> bool:
+    """当主品颜色与 B 候选颜色均明确给出且色系完全冲突（防串色）时返回 True。"""
+    main_fams = _extract_color_families(main_color_desc)
+    cand_fams = _extract_color_families(cand_color_desc)
+    if not main_fams or not cand_fams:
+        return False
+    if main_fams & cand_fams:
+        return False
+    # 白/米白/奶油系在直播灯光下易有细微色差表述，不误判为串色
+    near_white = {"white", "cream"}
+    if main_fams <= near_white and cand_fams <= near_white:
+        return False
+    return True
+
+
+def _rank_b_candidates_for_span(
+    cand_ids: list[str],
+    approved_b: dict[str, dict[str, Any]],
+    sp: VideoSpan,
+) -> list[str]:
+    """按音画语义贴合度（讲全身配 standing_full、讲领口面料配 standing_upper）与嘴型安全度排序。"""
+    preferred_posture = _preferred_posture_for_span(sp)
+    mouth_rank = {"none": 0, "side": 1, "partial": 2}
+    return sorted(
+        cand_ids,
+        key=lambda bid: (
+            0 if approved_b[bid]["posture"] == preferred_posture else 1,
+            _POSTURE_RANK.get(approved_b[bid]["posture"], 9),
+            mouth_rank.get(approved_b[bid]["mouth_visibility"], 9),
+            bid,
+        ),
+    )
+
+
 def _find_long_static_showcase_slots(
     a_spans: list[VideoSpan],
     bad_a: dict[str, str],
 ) -> dict[str, str]:
-    """识别单调静态纯口播 >15s 且正在讲版型/面料/上身效果的可垫镜槽位。"""
+    """识别单段 >= 6.5s 或连续静态纯口播 >= 7.0s 的可垫镜槽位（放宽静态口播节奏优化空间）。"""
     eligible: dict[str, str] = {}
     run_dur = 0.0
     run_spans: list[VideoSpan] = []
 
     def _flush_run() -> None:
         nonlocal run_dur, run_spans
-        if run_dur > LONG_STATIC_TALK_SECONDS and run_spans:
-            # 优先挑单段 >15s 的讲版型/面料/上身效果槽位；否则挑该长连续口播中最长且讲展示卖点的槽位（>=4s）
+        if run_dur >= LONG_STATIC_TALK_SECONDS and run_spans:
+            # 1) 单段 >= 6.5s 的静态口播均列为可插空镜槽位（优先卖点展示句）
             direct_long = [
                 sp for sp in run_spans
-                if sp.target_duration > LONG_STATIC_TALK_SECONDS and _span_talks_about_showcase(sp)
+                if sp.target_duration >= SINGLE_STATIC_SPAN_SECONDS
+                and (_span_talks_about_showcase(sp) or sp.target_duration >= 8.0)
             ]
             if direct_long:
                 for sp in direct_long:
-                    eligible[sp.span_id] = f"单调静态纯口播超{sp.target_duration:.1f}s，插入同款无口型展示空镜提节奏"
+                    eligible[sp.span_id] = (
+                        f"静态口播达{sp.target_duration:.1f}s（超过6-8s阈值），插入同款无口型展示空镜提节奏"
+                    )
             else:
+                # 2) 多段短句连续静态口播 >= 7.0s，从中挑选 >= 3.0s 且最适合展示的槽位
                 showcase_cands = [
                     sp for sp in run_spans
-                    if sp.target_duration >= 4.0 and _span_talks_about_showcase(sp)
+                    if sp.target_duration >= 3.0 and _span_talks_about_showcase(sp)
                 ]
+                if not showcase_cands:
+                    showcase_cands = [sp for sp in run_spans if sp.target_duration >= 3.5]
                 if showcase_cands:
                     best = max(showcase_cands, key=lambda sp: sp.target_duration)
-                    eligible[best.span_id] = f"连续静态口播超{run_dur:.1f}s，于卖点展示段插入同款无口型空镜"
+                    eligible[best.span_id] = (
+                        f"连续静态口播超{run_dur:.1f}s，于展示卖点段插入同款无口型空镜"
+                    )
         run_dur = 0.0
         run_spans = []
 
@@ -855,9 +1055,10 @@ def _collect_approved_b_candidates(
     vision_result: dict[str, Any],
     b_candidates: list[dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """解析一审视觉结果并执行四重硬门禁，返回 (approved_b_by_id, warnings)。"""
+    """解析一审视觉结果并执行四重硬门禁 + 颜色一致性防串色检查，返回 (approved_b_by_id, warnings)。"""
     warnings: list[str] = []
     b_by_id = {b["id"]: b for b in b_candidates}
+    main_color_desc = str(vision_result.get("main_garment_color") or "").strip()
     approved_b: dict[str, dict[str, Any]] = {}
     for item in vision_result.get("b_candidates") or []:
         if not isinstance(item, dict):
@@ -869,11 +1070,17 @@ def _collect_approved_b_candidates(
         same_prod = item.get("same_product_same_color") is True
         posture = str(item.get("posture") or "other").strip().lower()
         mouth = str(item.get("mouth_visibility") or "clear").strip().lower()
+        color_desc = str(item.get("color_desc") or "").strip()
         if not wearing_main:
             warnings.append(f"拒绝垫镜 {bid}：主播未上身穿着主品衣服")
             continue
         if not same_prod:
             warnings.append(f"拒绝垫镜 {bid}：非同款同色（防串品）")
+            continue
+        if main_color_desc and color_desc and _is_color_mismatch(main_color_desc, color_desc):
+            warnings.append(
+                f"拒绝垫镜 {bid}：颜色不一致防串色（主品：{main_color_desc} vs 候选：{color_desc}）"
+            )
             continue
         if posture not in ALLOWED_BROLL_POSTURES:
             label = _POSTURE_LABELS.get(posture, posture or "unknown")
@@ -887,7 +1094,8 @@ def _collect_approved_b_candidates(
             "wearing_main_garment": True,
             "posture": posture,
             "mouth_visibility": mouth,
-            "visual_tag": str(item.get("visual_tag") or "站立上身展示"),
+            "color_desc": color_desc,
+            "visual_tag": str(item.get("visual_tag") or ("站立全身展示" if posture == "standing_full" else "站立上身展示")),
         }
     return approved_b, warnings
 
@@ -1123,17 +1331,12 @@ def verify_and_refine_overlays(
     bad_a_ids = {
         str(item.get("id") or "")
         for item in (vision_result.get("a_slots") or [])
-        if isinstance(item, dict) and str(item.get("quality") or "good").strip().lower() == "bad"
+        if isinstance(item, dict)
+        and (
+            str(item.get("quality") or "good").strip().lower() == "bad"
+            or str(item.get("issue") or "none").strip().lower() in BAD_A_ISSUES
+        )
     }
-    mouth_rank = {"none": 0, "side": 1, "partial": 2}
-    ordered_pool = sorted(
-        approved_b.keys(),
-        key=lambda bid: (
-            _POSTURE_RANK.get(approved_b[bid]["posture"], 9),
-            mouth_rank.get(approved_b[bid]["mouth_visibility"], 9),
-            bid,
-        ),
-    )
 
     accepted_b: set[str] = set()
     rejected_b: set[str] = set()
@@ -1157,8 +1360,9 @@ def verify_and_refine_overlays(
             continue
         is_static_cutaway = aid not in bad_a_ids
 
-        # 构建本槽位的候选尝试队列：首选一审拟采纳项，随后按 standing_full > standing_upper、none > side 顺延替补
+        # 构建本槽位的候选尝试队列：首选一审拟采纳项，随后按音画语义景别贴合度 + none > side 顺延替补
         # 注意：本地零成本 face_guard 拦截不消耗视觉模型复检配额，最多调用 max_attempts_per_slot 次视觉模型
+        ordered_pool = _rank_b_candidates_for_span(list(approved_b.keys()), approved_b, sp)
         fallback_bids = [
             bid for bid in ordered_pool
             if bid != orig_bid
@@ -1279,14 +1483,17 @@ def validate_and_build_overlays(
     vision_result: dict[str, Any],
     a_spans: list[VideoSpan],
     b_candidates: list[dict[str, Any]],
+    *,
+    max_overlays: int = MAX_OVERLAYS_PER_VIDEO,
 ) -> tuple[list[BRollOverlay], list[str]]:
-    """对视觉模型输出执行严格防翻车硬校验，生成合法静音 B-Roll 覆画列表。"""
+    """对视觉模型输出执行严格防翻车硬校验 + 音画语义/颜色贴合匹配，生成 0~max_overlays 段合法静音 B-Roll。"""
     span_by_id = {sp.span_id: sp for sp in a_spans}
+    overlay_cap = max(1, int(max_overlays))
 
-    # 1. 解析并硬校验 B-Roll 候选（四重铁律硬拒：未上身穿着主品必拒、非同款同色必拒、非站立姿态必拒、嘴部清晰可见必拒）
+    # 1. 解析并硬校验 B-Roll 候选（四重铁律硬拒 + 颜色一致防串色）
     approved_b, warnings = _collect_approved_b_candidates(vision_result, b_candidates)
 
-    # 2. 筛选画面评为 bad 的 A 槽位 + 单调静态纯口播 >15s 且讲版型/面料/上身效果的槽位
+    # 2. 筛选 A 轨问题槽位（坐姿、近景大头唠嗑、低头整理、遮挡/背身/糊镜）+ >6-8s 静态纯口播槽位
     bad_a: dict[str, str] = {}
     for item in vision_result.get("a_slots") or []:
         if not isinstance(item, dict):
@@ -1295,8 +1502,18 @@ def validate_and_build_overlays(
         if aid not in span_by_id:
             continue
         quality = str(item.get("quality") or "good").strip().lower()
-        if quality == "bad":
-            bad_a[aid] = str(item.get("reason") or "画面不佳")
+        issue = str(item.get("issue") or "none").strip().lower()
+        if quality == "bad" or issue in BAD_A_ISSUES:
+            reason_txt = str(item.get("reason") or "").strip()
+            if not reason_txt:
+                issue_labels = {
+                    "sitting": "坐姿口播",
+                    "closeup_talking": "近景大头唠嗑",
+                    "looking_down": "低头整理/看手机",
+                    "occluded": "画面遮挡/糊镜",
+                }
+                reason_txt = issue_labels.get(issue, "画面不佳")
+            bad_a[aid] = reason_txt
 
     long_static_a = _find_long_static_showcase_slots(a_spans, bad_a)
     eligible_a = {**long_static_a, **bad_a}
@@ -1307,7 +1524,8 @@ def validate_and_build_overlays(
             warnings.append("无严格合格的站立主品上身 B-Roll 候选，宁缺毋滥保留原 A 镜头")
         return [], warnings
 
-    # 3. 优先尊重模型明确指定的 assignments（仅限已通过全部硬门禁的 approved_b），兜底仅从严格合格候选中按 standing_full > standing_upper 及 mouth_visibility 排序补配
+    # 3. 优先尊重模型明确指定的 assignments（仅限已通过全部硬门禁的 approved_b），
+    #    其余槽位按音画语义景别贴合度（讲全身配 standing_full、讲领口面料配 standing_upper）与嘴型安全度补配
     preferred_bad_pairs: list[tuple[str, str, str]] = []
     preferred_static_pairs: list[tuple[str, str, str]] = []
     for item in vision_result.get("assignments") or []:
@@ -1322,15 +1540,7 @@ def validate_and_build_overlays(
         elif aid in long_static_a:
             preferred_static_pairs.append((aid, bid, str(item.get("reason") or long_static_a[aid])))
 
-    mouth_rank = {"none": 0, "side": 1, "partial": 2}
-    remaining_b = sorted(
-        approved_b.keys(),
-        key=lambda bid: (
-            _POSTURE_RANK.get(approved_b[bid]["posture"], 9),
-            mouth_rank.get(approved_b[bid]["mouth_visibility"], 9),
-            bid,
-        ),
-    )
+    all_approved_ids = list(approved_b.keys())
 
     used_a: set[str] = set()
     used_b: set[str] = set()
@@ -1345,6 +1555,8 @@ def validate_and_build_overlays(
         )
 
     def _try_assign(aid: str, bid: str, reason: str, *, is_static_cutaway: bool = False) -> bool:
+        if len(overlays) >= overlay_cap:
+            return False
         if aid in used_a or bid in used_b:
             return False
         sp = span_by_id[aid]
@@ -1354,82 +1566,52 @@ def validate_and_build_overlays(
         b_end = float(cand["source_end"])
         if _overlaps_used(b_src, b_start, b_end):
             return False
-        b_dur = b_end - b_start
-        a_dur = sp.target_duration
-        if a_dur < MIN_OVERLAY_COVER or b_dur < MIN_OVERLAY_COVER:
-            return False
-
-        # 时长对齐：bad 槽位优先从头覆盖；长静态纯口播 >15s 居中/错开开头自然插空镜
-        if is_static_cutaway and a_dur > b_dur * 1.35:
-            speed = 1.0
-            cov_dur = min(b_dur, MAX_BROLL_DURATION, max(3.0, a_dur * 0.42))
-            use_end = min(b_end, b_start + cov_dur)
-            cov_dur = use_end - b_start
-            if cov_dur < MIN_OVERLAY_COVER:
-                return False
-            offset = min(3.0, max(0.5, (a_dur - cov_dur) * 0.5))
-            cov_start = sp.target_start + offset
-            cov_end = min(sp.target_end, cov_start + cov_dur)
-        else:
-            cov_start = sp.target_start
-            ratio = b_dur / a_dur
-            if MIN_BROLL_SPEED <= ratio <= MAX_BROLL_SPEED:
-                speed = round(ratio, 4)
-                use_end = b_end
-                cov_end = sp.target_end
-            elif b_dur > a_dur * MAX_BROLL_SPEED:
-                speed = 1.0
-                use_end = b_start + a_dur
-                cov_end = sp.target_end
-            else:
-                speed = MIN_BROLL_SPEED
-                cov_dur = b_dur / speed
-                if cov_dur < MIN_OVERLAY_COVER:
-                    return False
-                use_end = b_end
-                cov_end = min(sp.target_end, sp.target_start + cov_dur)
-
-        overlays.append(
-            BRollOverlay(
-                overlay_id=f"BR{len(overlays) + 1}",
-                target_start=round(cov_start, 3),
-                target_end=round(cov_end, 3),
-                source_path=b_src,
-                source_start=round(b_start, 3),
-                source_end=round(use_end, 3),
-                speed=speed,
-                reason=reason,
-                visual_tag=cand["visual_tag"],
-                a_slot_id=aid,
-                b_candidate_id=bid,
-            )
+        ov = _build_overlay_for_pair(
+            sp,
+            cand,
+            overlay_id=f"BR{len(overlays) + 1}",
+            reason=reason,
+            is_static_cutaway=is_static_cutaway,
         )
+        if ov is None:
+            return False
+        overlays.append(ov)
         used_a.add(aid)
         used_b.add(bid)
-        used_ranges.append((b_src, b_start, use_end))
+        used_ranges.append((b_src, ov.source_start, ov.source_end))
         return True
 
-    # 优先解决 bad 槽位
+    # 优先解决 bad 槽位（坐姿/近景大头/低头整理/遮挡）
     for aid, bid, reason in preferred_bad_pairs:
         _try_assign(aid, bid, reason, is_static_cutaway=False)
     for aid, reason in bad_a.items():
-        if aid in used_a:
+        if aid in used_a or len(overlays) >= overlay_cap:
             continue
-        for bid in remaining_b:
+        ranked_bids = _rank_b_candidates_for_span(all_approved_ids, approved_b, span_by_id[aid])
+        for bid in ranked_bids:
             if _try_assign(aid, bid, reason, is_static_cutaway=False):
                 break
 
-    # 其次为单调静态纯口播 >15s 且讲版型/面料/上身效果的槽位安排同款无口型风险展示空镜
+    # 其次为 >6-8s 静态纯口播槽位按音画语义贴合度安排无口型风险展示空镜（最高 2-5 个，宁缺毋滥）
     for aid, bid, reason in preferred_static_pairs:
         _try_assign(aid, bid, reason, is_static_cutaway=True)
-    safe_static_b = [
-        bid for bid in remaining_b
+    safe_static_ids = [
+        bid for bid in all_approved_ids
         if approved_b[bid]["mouth_visibility"] in ("none", "side")
     ]
-    for aid, reason in long_static_a.items():
-        if aid in used_a:
+    # 优先给时长更长、有展示卖点主题的静态槽位分配垫镜
+    static_order = sorted(
+        long_static_a.items(),
+        key=lambda kv: (
+            0 if _span_talks_about_showcase(span_by_id[kv[0]]) else 1,
+            -span_by_id[kv[0]].target_duration,
+        ),
+    )
+    for aid, reason in static_order:
+        if aid in used_a or len(overlays) >= overlay_cap:
             continue
-        for bid in safe_static_b:
+        ranked_static = _rank_b_candidates_for_span(safe_static_ids, approved_b, span_by_id[aid])
+        for bid in ranked_static:
             if _try_assign(aid, bid, reason, is_static_cutaway=True):
                 break
 
@@ -1529,6 +1711,59 @@ def remap_overlays_for_healed_spans(
     return remapped
 
 
+def _chunk_list(items: list[Any], size: int) -> list[list[Any]]:
+    step = max(1, int(size))
+    return [items[i:i + step] for i in range(0, len(items), step)]
+
+
+def _build_a_batch_prompt(a_batch_meta: list[dict[str, Any]], *, main_product: str, batch_idx: int, total_batches: int) -> str:
+    brief = "\n".join(f"- {a['id']}（{a['duration']:.1f}s）：{a['text']}" for a in a_batch_meta)
+    return (
+        f"你是抖音高端女装短视频 A 轨画面体检导演（当前主品：{main_product or '主推女装'}，第 {batch_idx}/{total_batches} 批）。\n"
+        "请仔细查看该高清网格图（每格顶部有超大号黄色编号 A1/A2...，格内从左到右为该段首/中/尾 3 帧），逐段体检并仅返回严格 JSON：\n"
+        '{"main_garment_color":"主播所穿主品衣服颜色与核心款式特征（如黑色蕾丝长袖/米白羊毛开衫）",'
+        '"a_slots":[{"id":"A1","quality":"good"|"bad",'
+        '"issue":"none"|"sitting"|"closeup_talking"|"looking_down"|"occluded"|"static_long",'
+        '"reason":"简短具体视觉依据"}]}\n'
+        f"本批口播段参考时长与台词：\n{brief}\n"
+        "【A 轨逐段体检标准（精准识别需垫镜槽位）】\n"
+        "- sitting：主播坐姿讲解（强烈建议用站立全身/上身展示空镜替换）；标 quality=\"bad\", issue=\"sitting\"；\n"
+        "- closeup_talking：近景大头唠嗑、画面中仅见头肩看不清衣服版型；标 quality=\"bad\", issue=\"closeup_talking\"；\n"
+        "- looking_down：低头整理衣服、看手机/看提词器/侧头跟助理交流；标 quality=\"bad\", issue=\"looking_down\"；\n"
+        "- occluded：镜头严重遮挡、背身离镜、糊掉或人员穿帮；标 quality=\"bad\", issue=\"occluded\"；\n"
+        "- static_long：正常站立口播但单段 >= 6.5s 画面几乎静止单调；标 quality=\"good\", issue=\"static_long\"；\n"
+        "- 画面清晰且动态自然展示衣服：标 quality=\"good\", issue=\"none\"。"
+    )
+
+
+def _build_b_batch_prompt(
+    b_batch_meta: list[dict[str, Any]],
+    *,
+    main_product: str,
+    main_garment_color: str,
+    batch_idx: int,
+    total_batches: int,
+) -> str:
+    color_hint = f"（A 轨主品颜色与款式参考：{main_garment_color}）" if main_garment_color else ""
+    ids_str = "、".join(b["id"] for b in b_batch_meta)
+    return (
+        f"你是抖音高端女装短视频静音空镜（B-Roll）筛选导演（当前主品：{main_product or '主推女装'}{color_hint}，第 {batch_idx}/{total_batches} 批）。\n"
+        "请仔细查看该高清网格图：顶部金色参考条（MAIN GARMENT REF）为 A 轨主品原貌，下方每格顶部有超大号黄色编号 "
+        f"{ids_str}（每格首/中/尾 3 帧），逐个核验并仅返回严格 JSON：\n"
+        '{"b_candidates":[{"id":"B1","wearing_main_garment":true|false,"same_product_same_color":true|false,'
+        '"color_desc":"画面中衣服实际颜色（如黑色/米白/焦糖棕）",'
+        '"posture":"standing_full"|"standing_upper"|"sitting"|"chatting_or_phone"|"holding_only"|"occluded"|"other",'
+        '"mouth_visibility":"none"|"side"|"partial"|"clear",'
+        '"visual_tag":"站立全身显瘦/转身走动/站立上身版型/领口面料细节"}]}\n'
+        "【四重铁律硬门禁（严禁放水、严防串品串色、严防假口型）】\n"
+        "1. wearing_main_garment：主播必须真正把主品穿在身上（手拎/挂衣架/叠桌上/未穿必填 false）。\n"
+        "2. same_product_same_color：必须与顶部 MAIN GARMENT REF 同款同色，换款或换色必填 false，并如实写 color_desc。\n"
+        "3. posture：仅 standing_full（站立全身/大半身走动转身廓形）或 standing_upper（站立上身/领口/袖口/面料展示）为合格；"
+        "坐姿(sitting)、聊天看手机(chatting_or_phone)、仅手持衣架(holding_only)、遮挡(occluded)必须如实标注。\n"
+        "4. mouth_visibility：正脸清晰开口说话必须标 clear；背身/转身/局部展示标 none；侧脸/低头/远景全身微动标 side 或 partial。"
+    )
+
+
 def plan_broll_overlays(
     spans: list[VideoSpan],
     all_clauses: list[LiteClause],
@@ -1538,19 +1773,31 @@ def plan_broll_overlays(
     vision_fn: VisionFn | None = None,
     verify_fn: VerifyFn | None = None,
     enable_hd_verify: bool | None = None,
+    batch_size: int = BATCH_GRID_SIZE,
+    max_overlays: int = MAX_OVERLAYS_PER_VIDEO,
     models: tuple[str, ...] = DEFAULT_VISION_MODELS,
 ) -> tuple[list[BRollOverlay], dict[str, Any]]:
-    """执行两段式视觉检查 + 拟采纳垫镜高清 3 联帧二审；视觉不可用时优雅降级为 0 垫镜。"""
+    """分批高清网格一审（每批 4-6 组，彻底废除 28 行竖图）+ 音画语义贴合匹配 + 1080x640 高清 3 联帧二审。"""
     work = Path(workspace).expanduser().resolve() / "vision"
     work.mkdir(parents=True, exist_ok=True)
-    meta: dict[str, Any] = {"engine": "none", "collage_path": None, "warnings": [], "a_count": 0, "b_count": 0}
+    effective_batch = max(MIN_BATCH_GRID_SIZE, min(MAX_BATCH_GRID_SIZE, int(batch_size)))
+    meta: dict[str, Any] = {
+        "engine": "none",
+        "collage_path": None,
+        "a_batch_collages": [],
+        "b_batch_collages": [],
+        "batch_size": effective_batch,
+        "warnings": [],
+        "a_count": 0,
+        "b_count": 0,
+    }
 
     a_rows: list[tuple[str, list[Image.Image]]] = []
     a_meta: list[dict[str, Any]] = []
     for sp in spans[:MAX_A_SLOTS]:
         frames = extract_three_frames(sp.source_path, sp.source_start, sp.source_end, work)
         if frames:
-            snippet = "".join(c.display_text for c in sp.clauses)[:40]
+            snippet = "".join(c.display_text for c in sp.clauses)[:48]
             a_rows.append((sp.span_id, frames))
             a_meta.append(
                 {
@@ -1559,6 +1806,7 @@ def plan_broll_overlays(
                     "target_end": sp.target_end,
                     "duration": round(sp.target_duration, 2),
                     "text": snippet,
+                    "preferred_posture": _preferred_posture_for_span(sp),
                 }
             )
 
@@ -1583,59 +1831,144 @@ def plan_broll_overlays(
         meta["warnings"].append("缺少可比对的 A/B 抽帧样本，跳过静音垫镜（0 垫镜）")
         return [], meta
 
-    collage_path = build_ab_collage(a_rows, b_rows, work / "ab_collage.jpg")
-    meta["collage_path"] = str(collage_path)
+    # 按每批 4-6 组生成独立高清网格图（A 轨批 + 带主品参考条的 B 候选批）
+    a_row_batches = _chunk_list(a_rows, effective_batch)
+    a_meta_batches = _chunk_list(a_meta, effective_batch)
+    b_row_batches = _chunk_list(b_rows, effective_batch)
+    b_meta_batches = _chunk_list(b_meta, effective_batch)
+    ref_row = a_rows[0]
 
-    a_brief_lines = "\n".join(
-        f"- {a['id']}（{a['duration']:.1f}s）：{a['text']}" for a in a_meta
-    )
-    prompt = (
-        f"你是女装短视频画面质检与空镜导演（当前主品：{main_product or '主推女装'}）。\n"
-        "请仔细查看高清晰度上下合并缩略图（上半区 A1..An 为口播原画面，下半区 B1..Bm 为全时间线均匀采样的未选候选静音空镜；每行 3 帧为该片段首/中/尾），"
-        "一次性返回严格 JSON：\n"
-        '{"a_slots":[{"id":"A1","quality":"good"|"bad","reason":"简短原因"}],'
-        '"b_candidates":[{"id":"B1","wearing_main_garment":true,"same_product_same_color":true,'
-        '"posture":"standing_full"|"standing_upper"|"sitting"|"chatting_or_phone"|"holding_only"|"occluded"|"other",'
-        '"mouth_visibility":"none"|"side"|"partial"|"clear","visual_tag":"站立全身显瘦/转身走动/站立上身版型/面料细节"}],'
-        '"assignments":[{"a_id":"A2","b_id":"B1","reason":"替换原因"}]}\n'
-        f"各口播段参考时长与主题：\n{a_brief_lines}\n"
-        "【选镜硬标准（严格执行，宁缺毋滥）】\n"
-        "1. 仅当 A 画面出现严重遮挡/背身离镜/糊掉/乱入干扰时才标 bad，正常自然口播标 good。\n"
-        "2. 每个 B 候选必须如实填写全部必填字段：\n"
-        "   - wearing_main_garment（bool）：主播是否已经把主品衣服真正穿在自己身上（若只是手拎、挂衣架、叠在桌上或穿了别件衣服，必须填 false）。\n"
-        "   - same_product_same_color（bool）：与上半区 A-Roll 主推款式及颜色完全一致才填 true，串品/换色必须填 false。\n"
-        "   - posture（7 选 1 枚举，看清首中尾 3 帧人物姿态与背景高度）：\n"
-        "     * standing_full：主播站立展示全身或大半身（含走动/转身/整体穿搭廓形）——最高优先级；\n"
-        "     * standing_upper：主播站立展示上半身/腰身/领口/袖口上身效果——次高优先级；\n"
-        "     * sitting：主播坐在椅子/凳子/桌前；\n"
-        "     * chatting_or_phone：闲聊互动、低头看手机/看屏幕/看提词器/和助理对话；\n"
-        "     * holding_only：仅手持衣服/挂衣架展示/未上身；\n"
-        "     * occluded：镜头严重遮挡、失焦糊屏、人员穿帮；\n"
-        "     * other：其他不符合站立上身展示的画面。\n"
-        "   - mouth_visibility：正脸清晰说话必须标 clear；背身/转身/纯身形或服装特写标 none；侧脸/低头标 side 或 partial。\n"
-        "3. 四重铁律硬拒：仅允许同时满足 wearing_main_garment==true、same_product_same_color==true、posture 为 standing_full 或 standing_upper、且 mouth_visibility!=clear 的 B 候选参与分配；严禁选用坐着、聊天、看手机、仅手持/衣架、未穿主品、遮挡或正脸清晰说话的画面；每个 B 候选最多使用 1 次。\n"
-        "4. 优先用 standing_full 其次 standing_upper 的合格候选替换 bad 槽位或 >15s 单调静态纯口播的版型/面料卖点段；若无严格合格候选，assignments 必须返回空数组 []，绝不强塞不合格画面。"
-    )
+    a_collage_paths: list[Path] = []
+    for idx, batch_rows in enumerate(a_row_batches, start=1):
+        p = build_batch_grid_collage(
+            batch_rows,
+            work / f"a_grid_batch_{idx:02d}.jpg",
+            title=f"A-ROLL CHECKUP BATCH {idx}/{len(a_row_batches)} ({batch_rows[0][0]}..{batch_rows[-1][0]})",
+            accent=(42, 76, 138),
+        )
+        a_collage_paths.append(p)
 
-    vision_data: dict[str, Any] | None = None
+    b_collage_paths: list[Path] = []
+    for idx, batch_rows in enumerate(b_row_batches, start=1):
+        p = build_batch_grid_collage(
+            batch_rows,
+            work / f"b_grid_batch_{idx:02d}.jpg",
+            title=f"B-ROLL CANDIDATES BATCH {idx}/{len(b_row_batches)} ({batch_rows[0][0]}..{batch_rows[-1][0]})",
+            accent=(38, 114, 86),
+            reference_row=ref_row,
+        )
+        b_collage_paths.append(p)
+
+    meta["a_batch_collages"] = [str(p) for p in a_collage_paths]
+    meta["b_batch_collages"] = [str(p) for p in b_collage_paths]
+    meta["collage_path"] = str(b_collage_paths[0] if b_collage_paths else a_collage_paths[0])
+
+    merged_a_slots: list[dict[str, Any]] = []
+    merged_b_candidates: list[dict[str, Any]] = []
+    merged_assignments: list[dict[str, Any]] = []
+    main_garment_color = ""
+    engines_used: list[str] = []
+
     if vision_fn is not None:
-        vision_data = vision_fn(collage_path, prompt, a_meta, b_meta)
         meta["engine"] = "injected"
-    else:
-        vision_data, info = _call_workbuddy_vision(collage_path, prompt, models=models)
-        if vision_data is not None:
-            meta["engine"] = info
+        # 若 A/B 均在单批内（例如轻量单测），保持单次注入调用兼容；若跨多批则分批调用并聚合结果
+        if len(a_collage_paths) == 1 and len(b_collage_paths) == 1:
+            combined_prompt = (
+                _build_a_batch_prompt(a_meta_batches[0], main_product=main_product, batch_idx=1, total_batches=1)
+                + "\n\n"
+                + _build_b_batch_prompt(
+                    b_meta_batches[0],
+                    main_product=main_product,
+                    main_garment_color="",
+                    batch_idx=1,
+                    total_batches=1,
+                )
+            )
+            res = vision_fn(b_collage_paths[0], combined_prompt, a_meta, b_meta) or {}
+            if res.get("main_garment_color"):
+                main_garment_color = str(res["main_garment_color"]).strip()
+            merged_a_slots.extend(res.get("a_slots") or [])
+            merged_b_candidates.extend(res.get("b_candidates") or [])
+            merged_assignments.extend(res.get("assignments") or [])
         else:
-            meta["warnings"].append(f"WorkBuddy 视觉降级：{info}")
-            vision_data, codex_info = _call_codex_vision(collage_path, prompt)
-            if vision_data is not None:
-                meta["engine"] = codex_info
-            else:
-                meta["warnings"].append(f"Codex 视觉不可用，优雅降级 0 垫镜：{codex_info}")
-                return [], meta
+            for idx, (ap, am) in enumerate(zip(a_collage_paths, a_meta_batches), start=1):
+                aprompt = _build_a_batch_prompt(am, main_product=main_product, batch_idx=idx, total_batches=len(a_collage_paths))
+                ares = vision_fn(ap, aprompt, am, []) or {}
+                if not main_garment_color and ares.get("main_garment_color"):
+                    main_garment_color = str(ares["main_garment_color"]).strip()
+                merged_a_slots.extend(ares.get("a_slots") or [])
+                merged_assignments.extend(ares.get("assignments") or [])
+            for idx, (bp, bm) in enumerate(zip(b_collage_paths, b_meta_batches), start=1):
+                bprompt = _build_b_batch_prompt(
+                    bm,
+                    main_product=main_product,
+                    main_garment_color=main_garment_color,
+                    batch_idx=idx,
+                    total_batches=len(b_collage_paths),
+                )
+                bres = vision_fn(bp, bprompt, [], bm) or {}
+                merged_b_candidates.extend(bres.get("b_candidates") or [])
+                merged_assignments.extend(bres.get("assignments") or [])
+    else:
+        def _invoke_vision_batch(
+            img_path: Path,
+            batch_prompt: str,
+            req_keys: tuple[str, ...],
+            tag: str,
+        ) -> dict[str, Any] | None:
+            data, info = _call_workbuddy_vision(img_path, batch_prompt, models=models, required_any_keys=req_keys)
+            if data is not None:
+                if info not in engines_used:
+                    engines_used.append(info)
+                return data
+            meta["warnings"].append(f"{tag} WorkBuddy 视觉降级：{info}")
+            data, codex_info = _call_codex_vision(img_path, batch_prompt, required_any_keys=req_keys)
+            if data is not None:
+                if codex_info not in engines_used:
+                    engines_used.append(codex_info)
+                return data
+            meta["warnings"].append(f"{tag} Codex 视觉不可用：{codex_info}")
+            return None
 
+        for idx, (ap, am) in enumerate(zip(a_collage_paths, a_meta_batches), start=1):
+            aprompt = _build_a_batch_prompt(am, main_product=main_product, batch_idx=idx, total_batches=len(a_collage_paths))
+            ares = _invoke_vision_batch(ap, aprompt, ("a_slots",), f"A轨批次{idx}")
+            if ares:
+                if not main_garment_color and ares.get("main_garment_color"):
+                    main_garment_color = str(ares["main_garment_color"]).strip()
+                merged_a_slots.extend(ares.get("a_slots") or [])
+
+        for idx, (bp, bm) in enumerate(zip(b_collage_paths, b_meta_batches), start=1):
+            bprompt = _build_b_batch_prompt(
+                bm,
+                main_product=main_product,
+                main_garment_color=main_garment_color,
+                batch_idx=idx,
+                total_batches=len(b_collage_paths),
+            )
+            bres = _invoke_vision_batch(bp, bprompt, ("b_candidates",), f"B候选批次{idx}")
+            if bres:
+                merged_b_candidates.extend(bres.get("b_candidates") or [])
+
+        meta["engine"] = engines_used[0] if engines_used else "unavailable"
+        if not merged_b_candidates:
+            meta["warnings"].append("所有 B 候选视觉批次未返回有效结果，优雅降级 0 垫镜")
+            return [], meta
+
+    vision_data: dict[str, Any] = {
+        "main_garment_color": main_garment_color,
+        "a_slots": merged_a_slots,
+        "b_candidates": merged_b_candidates,
+        "assignments": merged_assignments,
+    }
     meta["vision_result"] = vision_data
-    overlays, val_warnings = validate_and_build_overlays(vision_data, spans, b_meta)
+    meta["main_garment_color"] = main_garment_color
+    overlays, val_warnings = validate_and_build_overlays(
+        vision_data,
+        spans,
+        b_meta,
+        max_overlays=max_overlays,
+    )
     meta["warnings"].extend(val_warnings)
 
     should_hd_verify = (

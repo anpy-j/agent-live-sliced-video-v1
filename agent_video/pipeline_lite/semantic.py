@@ -38,6 +38,10 @@ _HARD_DROP_KEYWORDS = (
 )
 DEFAULT_CLEAN_BATCH_SIZE = 240
 DEFAULT_CLEAN_WORKERS = 3
+STORY_TWO_STAGE_MIN_CLAUSES = 260
+STORY_TWO_STAGE_MIN_CHARS = 9000
+STORY_DISTILL_BATCH_SIZE = 200
+STORY_DISTILL_WORKERS = 3
 
 CLEAN_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -59,6 +63,23 @@ CLEAN_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["main_product", "decisions"],
+}
+
+DISTILL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "main_product": {"type": "string", "minLength": 1},
+        "hook_ids": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 0},
+        },
+        "keep_ids": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 0},
+        },
+    },
+    "required": ["main_product", "hook_ids", "keep_ids"],
 }
 
 STORY_SCHEMA: dict[str, Any] = {
@@ -228,11 +249,20 @@ def _deterministic_hard_block_map(
     return reasons_by_id
 
 
-def _format_clause_lines(clauses: list[LiteClause]) -> str:
+def _format_clause_lines(
+    clauses: list[LiteClause],
+    *,
+    hook_ids: set[int] | None = None,
+) -> str:
     lines: list[str] = []
+    hooks = hook_ids or set()
     for c in clauses:
         grp = f" [句组S{c.split_from}]" if c.split_from is not None else ""
-        lines.append(f"[{c.id}] ({c.start:.1f}s-{c.end:.1f}s){grp} {_to_simplified(c.display_text)}")
+        hk = " [王炸Hook候选]" if c.id in hooks else ""
+        dur = max(0.0, c.end - c.start)
+        lines.append(
+            f"[{c.id}] ({c.start:.1f}s-{c.end:.1f}s, {dur:.1f}s){grp}{hk} {_to_simplified(c.display_text)}"
+        )
     return "\n".join(lines)
 
 
@@ -468,23 +498,228 @@ def _expand_story_sentence_groups(
     return expanded
 
 
+def _build_distill_prompt(batch: list[LiteClause], *, product_hint: str, batch_idx: int, total_batches: int) -> str:
+    hint_line = f"主品提示：{product_hint}\n" if product_hint else ""
+    return (
+        f"你是顶级抖音高端女装带货短视频提纯编导（分块精筛第 {batch_idx}/{total_batches} 块）。\n"
+        f"{hint_line}"
+        "本阶段目标：从长直播口播片段中快速提纯高价值带货句，彻底解决长上下文淹没问题，为下一阶段【抖音女装爆款五幕结构重排】准备高密度精华候选池。\n"
+        "【请严格完成两件事】\n"
+        "1. hook_ids（必须专门捞出并全部保留本块内所有王炸 Hook 候选句，宁可多留几句给总编导挑，绝不能漏掉金句）：\n"
+        "   - 情绪氛围定调句（一秒种草高级感、显贵、法式/老钱/千金氛围）；\n"
+        "   - 痛点反差击穿句（直击女生担心的显胖/扎/透/显老/鼓包/显壮并瞬间反转）；\n"
+        "   - 显瘦显腿长/视觉实证句（如「1米8大长腿」「穿完薄一圈」「腰细一截」等具象画面冲击）；\n"
+        "   - 高端工艺/专柜级背书句（如「穿进专柜毫无压力」「如果蕾丝有等级给到夯」等硬核信任钩子）。\n"
+        "2. keep_ids（本块内所有高价值主品带货句，按原顺序返回 id）：\n"
+        "   - 痛点解决、面料材质与版型核心卖点、工艺细节实证、上身效果佐证、多场景穿搭（单穿/叠穿/季节）与配色区分、干脆温暖的情绪收尾。\n"
+        "【坚决踢除】\n"
+        "- 纯直播互动、拍链接、报价格/尺码/库存/加单/催单/发货期、串品介绍、无信息增量的唠嗑铺垫与车轱辘复读。\n"
+        "- 带相同 [句组S*] 标记的半句必须同留或同删，严禁只留半句。\n\n"
+        f"本块子句清单：\n{_format_clause_lines(batch)}"
+    )
+
+
+def _distill_story_candidates(
+    eligible: list[LiteClause],
+    *,
+    product_hint: str = "",
+    batch_size: int = STORY_DISTILL_BATCH_SIZE,
+    max_workers: int = STORY_DISTILL_WORKERS,
+    llm_fn: LlmJsonFn | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    cwd: Path | None = None,
+) -> tuple[str, list[LiteClause], list[int], int]:
+    """阶段 A：长直播分块提纯高价值带货句，并专门捞出保留所有王炸 Hook 候选。"""
+    batches = _chunk_clauses_preserving_groups(eligible, batch_size=batch_size)
+    if not batches:
+        return product_hint or "主推女装", [], [], 0
+
+    main_product = (product_hint or "").strip()
+    total_batches = len(batches)
+
+    def _run_batch(idx: int, batch: list[LiteClause], hint: str) -> dict[str, Any]:
+        prompt = _build_distill_prompt(batch, product_hint=hint, batch_idx=idx + 1, total_batches=total_batches)
+        return invoke_llm_json(
+            prompt,
+            DISTILL_SCHEMA,
+            llm_fn=llm_fn,
+            provider=provider,
+            model=model,
+            cwd=cwd,
+        )
+
+    batch_results: list[dict[str, Any]] = []
+    if total_batches == 1:
+        batch_results.append(_run_batch(0, batches[0], main_product))
+    elif llm_fn is not None or max_workers <= 1:
+        for idx, batch in enumerate(batches):
+            res = _run_batch(idx, batch, main_product)
+            if not main_product and res.get("main_product"):
+                main_product = str(res["main_product"]).strip()
+            batch_results.append(res)
+    else:
+        start_idx = 0
+        if not main_product:
+            first_res = _run_batch(0, batches[0], "")
+            batch_results.append(first_res)
+            main_product = str(first_res.get("main_product") or "").strip()
+            start_idx = 1
+        rem = list(enumerate(batches[start_idx:], start=start_idx))
+        if rem:
+            workers = max(1, min(int(max_workers), len(rem)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_run_batch, idx, b, main_product) for idx, b in rem]
+                for fut in futs:
+                    batch_results.append(fut.result())
+
+    valid_ids = {c.id for c in eligible}
+    hook_id_set: set[int] = set()
+    keep_id_set: set[int] = set()
+    for data in batch_results:
+        if not main_product and data.get("main_product"):
+            main_product = str(data.get("main_product") or "").strip()
+        for raw_cid in data.get("hook_ids") or []:
+            try:
+                cid = int(raw_cid)
+            except (TypeError, ValueError):
+                continue
+            if cid in valid_ids:
+                hook_id_set.add(cid)
+                keep_id_set.add(cid)
+        for raw_cid in data.get("keep_ids") or []:
+            try:
+                cid = int(raw_cid)
+            except (TypeError, ValueError):
+                continue
+            if cid in valid_ids:
+                keep_id_set.add(cid)
+
+    # 完整句组联动补齐，确保进入阶段 B 的候选池无残缺半句
+    groups: dict[int, list[int]] = {}
+    for c in eligible:
+        if c.split_from is not None:
+            groups.setdefault(c.split_from, []).append(c.id)
+    for members in groups.values():
+        if any(cid in hook_id_set for cid in members):
+            hook_id_set.update(members)
+        if any(cid in keep_id_set for cid in members):
+            keep_id_set.update(members)
+
+    distilled = [c for c in eligible if c.id in keep_id_set]
+    if not distilled:
+        # 极端兜底：若提纯全空则回退原候选池，避免流程中断
+        distilled = list(eligible)
+    ordered_hook_ids = [c.id for c in distilled if c.id in hook_id_set]
+    return main_product or product_hint or "主推女装", distilled, ordered_hook_ids, total_batches
+
+
+def _build_story_prompt(
+    candidates: list[LiteClause],
+    *,
+    target_seconds: str,
+    product_hint: str,
+    hook_candidate_ids: set[int] | None = None,
+    revision_feedback: str = "",
+    previous_ordered_ids: list[int] | None = None,
+) -> str:
+    hint_line = f"主品提示：{product_hint}\n" if product_hint else ""
+    hook_hint_line = (
+        "（下方已用 [王炸Hook候选] 标出前序提纯捞出的高潜开场金句，请结合语境与五幕节奏从中甄选或挖掘最强开场！）\n"
+        if hook_candidate_ids
+        else ""
+    )
+    revision_block = ""
+    if revision_feedback.strip():
+        prev_line = (
+            f"上一版顺序：{previous_ordered_ids}\n"
+            if previous_ordered_ids
+            else ""
+        )
+        revision_block = (
+            "\n【质检官返修指令（本轮自愈重写必须彻底整改！）】\n"
+            f"{prev_line}"
+            f"质检官具体意见：{revision_feedback.strip()}\n"
+            "请务必按意见换掉平淡/连词起句/无头悬空的开头，并重新编排五幕递进结构；绝不要原样照抄上一版开头或只做简单删句凑合！\n"
+        )
+
+    return (
+        "你是顶级抖音高端女装带货短视频总编导，请基于以下候选子句，严格按【《塞纳回忆》抖音女装爆款五幕结构】完成挑选与叙事重排。\n"
+        f"{hint_line}"
+        f"目标弹性成片时长：{target_seconds} 秒（建议 55-100 秒，宁缺毋滥，绝不硬凑水话！）。\n"
+        f"{hook_hint_line}"
+        "【《塞纳回忆》抖音女装爆款五幕黄金结构（靠专业带货编导逻辑判断，节奏层层递进）】\n"
+        "① hook — 黄金前 3 秒强 Hook（短平快 1-2 句、总长约 2-6s）：\n"
+        "   - 一秒定调氛围 / 痛点反差击穿 / 显瘦显腿长视觉实证 / 高端工艺专柜级背书\n"
+        "     （范式标杆如「穿进专柜毫无压力」「1米8大长腿」「如果蕾丝有等级给到夯」这类一出口就抓人的王炸完整句）；\n"
+        "   - 严禁连词起句（如「而且/所以/但是/然后/那」），严禁平淡唠嗑铺垫，严禁缺少主语或指代悬空的无头句！\n"
+        "② selling_point — 痛点直击 + 核心面料/版型王炸（约 15-25s）：\n"
+        "   - 顺着 Hook 立即打消女生买这款女装最担心的显胖/显壮/扎皮肤/透/显老/鼓包等顾虑，亮出面料克重、垂感、剪裁版型王炸。\n"
+        "③ proof — 工艺细节实证 + 上身效果佐证（约 15-25s）：\n"
+        "   - 用看得见的走线、领口、袖型、收腰、插肩、显瘦显高实测等细节夯实信任，话题与第二幕递进流畅、绝不生硬跳题。\n"
+        "④ styling — 多场景穿搭 + 配色种草（约 15-25s）：\n"
+        "   - 讲清怎么搭（单穿/叠穿/配裤配裙）、什么季节和场合穿（通勤/约会/旅游/聚会）、不同颜色各自的风格气质区分。\n"
+        "⑤ closing — 干脆温暖的情绪收尾（约 3-8s）：\n"
+        "   - 一句利落有温度的审美价值收束，干净落幕（严禁任何报价、尺码、库存、催单、慎拍、原版/大货对比或大牌擦边）。\n"
+        "【硬性剪辑铁律】\n"
+        "- 全程只围绕唯一主品（main_product），彻底排除串品、交易废话、场控互动、原版/大货/打版/品牌定制擦边句。\n"
+        "- 短平快完整句：理想单句 2-8s，严控超过 10s 的连续唠嗑铺垫段；坚决剔除 2-3 遍车轱辘复读与残缺半截句。\n"
+        "- 严守完整句保护：带相同 [句组S*] 的子句必须整句同留且按原句顺序紧邻出现。\n"
+        "- 不拆因果块：存在因果/转折承接的相邻句子必须保持自然逻辑连贯。\n"
+        "- sections 按 hook -> selling_point -> proof -> styling -> closing 依次编排，ordered_ids 与 sections 顺序完全一致。\n"
+        f"{revision_block}\n"
+        f"子句清单：\n{_format_clause_lines(candidates, hook_ids=hook_candidate_ids)}"
+    )
+
+
 def run_semantic_story(
     clauses: list[LiteClause],
     *,
-    target_seconds: str = "55-120",
+    target_seconds: str = "55-100",
     product_hint: str = "",
+    distill_batch_size: int = STORY_DISTILL_BATCH_SIZE,
+    two_stage_min_clauses: int = STORY_TWO_STAGE_MIN_CLAUSES,
+    two_stage_min_chars: int = STORY_TWO_STAGE_MIN_CHARS,
+    max_workers: int = STORY_DISTILL_WORKERS,
+    prebuilt_pool: list[LiteClause] | None = None,
+    hook_candidate_ids: list[int] | None = None,
+    revision_feedback: str = "",
+    previous_ordered_ids: list[int] | None = None,
+    exclude_clause_ids: set[int] | None = None,
     llm_fn: LlmJsonFn | None = None,
     provider: str | None = None,
     model: str | None = None,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    """模式 B（AI 直发成片）：上游硬合规预筛 + 单轮全局语义挑选与带货叙事重排 + 后置兜底。"""
-    if not clauses:
-        return {"main_product": product_hint or "", "selected_clauses": [], "sections": [], "ordered_ids": []}
+    """模式 B（AI 直发成片）：硬合规预筛 + 长直播两阶段语义提纯与《塞纳回忆》五幕爆款重排 + 后置兜底。"""
+    if not clauses and not prebuilt_pool:
+        return {
+            "main_product": product_hint or "",
+            "selected_clauses": [],
+            "sections": [],
+            "ordered_ids": [],
+            "two_stage": False,
+            "distill_batch_count": 0,
+            "distilled_count": 0,
+            "hook_candidate_ids": [],
+            "distilled_clauses": [],
+        }
 
-    # 1. 上游确定性硬合规预筛，先剥离违规句与同句组
-    pre_blocked = _deterministic_hard_block_map(clauses)
-    eligible = [c for c in clauses if c.id not in pre_blocked]
+    excluded = set(exclude_clause_ids or ())
+    source_clauses = list(prebuilt_pool) if prebuilt_pool is not None else list(clauses)
+
+    # 1. 上游确定性硬合规预筛，先剥离违规句、已排除问题句及其同句组
+    pre_blocked = _deterministic_hard_block_map(source_clauses)
+    if excluded:
+        groups_all: dict[int, list[int]] = {}
+        for c in source_clauses:
+            if c.split_from is not None:
+                groups_all.setdefault(c.split_from, []).append(c.id)
+        for members in groups_all.values():
+            if any(cid in excluded for cid in members):
+                excluded.update(members)
+
+    eligible = [c for c in source_clauses if c.id not in pre_blocked and c.id not in excluded]
     if not eligible:
         return {
             "main_product": product_hint or "主推女装",
@@ -492,28 +727,50 @@ def run_semantic_story(
             "sections": [],
             "ordered_ids": [],
             "pre_blocked_count": len(pre_blocked),
+            "two_stage": False,
+            "distill_batch_count": 0,
+            "distilled_count": 0,
+            "hook_candidate_ids": [],
+            "distilled_clauses": [],
         }
 
-    hint_line = f"主品提示：{product_hint}\n" if product_hint else ""
-    prompt = (
-        "你是顶级抖音高端女装带货短视频总编导，请从以下口播子句中完成【单轮全局挑选与叙事重排】。\n"
-        f"{hint_line}"
-        f"目标弹性成片时长：{target_seconds} 秒（上限弹性控制，宁缺毋滥，绝不硬凑水话！）。\n"
-        "【叙事结构】\n"
-        "1. hook：强痛点反差 / 情绪画面开头（严禁强行把本来已经很顺畅的好开头改烂！）。\n"
-        "2. selling_point / proof：核心卖点、面料工艺、版型显瘦与信任证明。\n"
-        "3. styling：上身穿搭与真实穿着场景。\n"
-        "4. closing：自然收尾（严禁任何报价、尺码、库存、催单、慎拍、原版/大货对比、品牌定制或大牌擦边）。\n"
-        "【铁律】\n"
-        "- 只围绕唯一主品（main_product），彻底排除串品、交易废话、场控互动、原版/大货/打版/品牌定制擦边句。\n"
-        "- 坚决剔除任何 2-3 遍自我复述/车轱辘口水句（例如同一意思或数字连说两三遍）、残缺半截句（如语序断残的“是不是很好看袖子”）。\n"
-        "- 严控节奏与密度：追求短平快、高信息密度卖点推进，严禁选入超过 25 秒且夹带铺垫废话的超长单一连续段，可只摘取精华句。\n"
-        "- 严守完整句保护：带相同 [句组S*] 的子句必须整句同留且按原句顺序紧邻出现。\n"
-        "- 不拆因果块：存在因果/转折承接的相邻句子必须保持连贯顺序。\n\n"
-        f"子句清单：\n{_format_clause_lines(eligible)}"
+    # 2. 判断是否触发两阶段语义编导（解决长直播 lost-in-the-middle）
+    total_chars = sum(len(_to_simplified(c.display_text)) for c in eligible)
+    need_two_stage = (
+        prebuilt_pool is None
+        and (len(eligible) > int(two_stage_min_clauses) or total_chars > int(two_stage_min_chars))
+    )
+
+    stage_a_product = (product_hint or "").strip()
+    distill_batch_count = 0
+    resolved_hook_ids: list[int] = [cid for cid in (hook_candidate_ids or []) if cid not in pre_blocked and cid not in excluded]
+
+    if need_two_stage:
+        stage_a_product, stage_b_pool, stage_a_hooks, distill_batch_count = _distill_story_candidates(
+            eligible,
+            product_hint=stage_a_product,
+            batch_size=distill_batch_size,
+            max_workers=max_workers,
+            llm_fn=llm_fn,
+            provider=provider,
+            model=model,
+            cwd=cwd,
+        )
+        resolved_hook_ids = stage_a_hooks
+    else:
+        stage_b_pool = eligible
+
+    # 3. 阶段 B：基于精华候选池按《塞纳回忆》五幕爆款结构编导重排
+    prompt = _build_story_prompt(
+        stage_b_pool,
+        target_seconds=target_seconds,
+        product_hint=stage_a_product,
+        hook_candidate_ids=set(resolved_hook_ids),
+        revision_feedback=revision_feedback,
+        previous_ordered_ids=previous_ordered_ids,
     )
     data = invoke_llm_json(prompt, STORY_SCHEMA, llm_fn=llm_fn, provider=provider, model=model, cwd=cwd)
-    main_product = str(data.get("main_product") or product_hint or "主推女装").strip()
+    main_product = str(data.get("main_product") or stage_a_product or product_hint or "主推女装").strip()
 
     role_by_id: dict[int, str] = {}
     sections = data.get("sections") or []
@@ -527,7 +784,8 @@ def run_semantic_story(
             role_by_id.setdefault(cid_int, role)
             section_ids.append(cid_int)
 
-    raw_ordered = [int(cid) for cid in (data.get("ordered_ids") or section_ids) if int(cid) not in pre_blocked]
+    blocked_all = set(pre_blocked.keys()) | excluded
+    raw_ordered = [int(cid) for cid in (data.get("ordered_ids") or section_ids) if int(cid) not in blocked_all]
     final_ids = _expand_story_sentence_groups(raw_ordered, eligible)
 
     by_id = {c.id: c for c in eligible}
@@ -556,6 +814,11 @@ def run_semantic_story(
         "sections": sections,
         "ordered_ids": [c.id for c in selected],
         "pre_blocked_count": len(pre_blocked),
+        "two_stage": need_two_stage,
+        "distill_batch_count": distill_batch_count,
+        "distilled_count": len(stage_b_pool),
+        "hook_candidate_ids": resolved_hook_ids,
+        "distilled_clauses": stage_b_pool,
     }
 
 

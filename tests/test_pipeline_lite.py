@@ -788,6 +788,7 @@ def test_dedup_config_persistence_and_folder_selection(tmp_path: Path):
 
     cfg_path = tmp_path / "data" / "pipeline_lite_dedup.json"
     default_cfg = load_dedup_config(cfg_path)
+    assert default_cfg["draft_use_dedup_segments"] is True
     assert default_cfg["burn_subtitles"] is False
     assert default_cfg["pip"]["enabled"] is True
     assert default_cfg["pip"]["image_opacity"] == 0.01
@@ -795,10 +796,12 @@ def test_dedup_config_persistence_and_folder_selection(tmp_path: Path):
     assert default_cfg["moving_signature"]["enabled"] is True
     assert default_cfg["moving_signature"]["text"] == "袁艺灵穿搭精选"
     assert default_cfg["moving_signature"]["opacity"] == 0.10
-    assert default_cfg["moving_signature"]["font_size"] == 34
+    assert default_cfg["moving_signature"]["font_size"] == 20
+    assert default_cfg["moving_signature"]["angle_deg"] == -15.0
     assert default_cfg["moving_signature"]["cycle_seconds"] == 32.0
-    assert default_cfg["corner_stickers"]["enabled"] is False
-    assert default_cfg["corner_stickers"]["peek_ratio"] == 0.06
+    assert default_cfg["corner_stickers"]["enabled"] is True
+    assert default_cfg["corner_stickers"]["peek_ratio"] == 0.07
+    assert default_cfg["corner_stickers"]["opacity"] == 0.55
     assert default_cfg["basic_dedup"]["bgm_volume"] == 0.14
     assert default_cfg["basic_dedup"]["strip_metadata"] is True
 
@@ -808,23 +811,30 @@ def test_dedup_config_persistence_and_folder_selection(tmp_path: Path):
     saved = save_dedup_config(
         cfg_path,
         {
+            "draft_use_dedup_segments": False,
             "burn_subtitles": True,
             "pip": {"enabled": True, "folder": str(tmp_path / "mixed"), "image_opacity": 0.02},
-            "moving_signature": {"text": "自定义签名", "opacity": 0.15, "cycle_seconds": 24},
-            "corner_stickers": {"enabled": True, "peek_ratio": 0.08},
+            "moving_signature": {"text": "自定义签名", "opacity": 0.15, "font_size": 24, "angle_deg": -20, "cycle_seconds": 24},
+            "corner_stickers": {"enabled": False, "peek_ratio": 0.08, "opacity": 0.6},
         },
     )
     assert cfg_path.is_file()
     reloaded = load_dedup_config(cfg_path)
     assert reloaded == saved
+    assert reloaded["draft_use_dedup_segments"] is False
     assert reloaded["burn_subtitles"] is True
     assert reloaded["moving_signature"]["text"] == "自定义签名"
-    assert reloaded["corner_stickers"]["enabled"] is True
+    assert reloaded["moving_signature"]["font_size"] == 24
+    assert reloaded["moving_signature"]["angle_deg"] == -20.0
+    assert reloaded["corner_stickers"]["enabled"] is False
 
     reset_cfg = reset_dedup_config(cfg_path)
+    assert reset_cfg["draft_use_dedup_segments"] is True
     assert reset_cfg["burn_subtitles"] is False
     assert reset_cfg["moving_signature"]["text"] == "袁艺灵穿搭精选"
-    assert reset_cfg["corner_stickers"]["enabled"] is False
+    assert reset_cfg["moving_signature"]["font_size"] == 20
+    assert reset_cfg["moving_signature"]["angle_deg"] == -15.0
+    assert reset_cfg["corner_stickers"]["enabled"] is True
 
     # 混合目录
     mixed = tmp_path / "mixed"
@@ -1185,4 +1195,496 @@ def test_vision_broll_phase21_hd_verify_swap_drop_and_low_speech_weighting(tmp_p
     assert diags_drop[0]["passed"] is False and diags_drop[0]["swapped_to"] is None
     assert len(diags_drop[0]["attempts"]) == 3 and set(drop_rej) == {"B1", "B2", "B3"}
     assert any("宁缺毋滥" in w for w in drop_warns)
+
+
+# 18. Phase 3：长直播两阶段语义提纯（防 lost-in-the-middle + 专门捞出王炸 Hook + 《塞纳回忆》五幕范式）
+def test_phase3_two_stage_semantic_distill_and_viral_five_act_prompt():
+    clauses: list[LiteClause] = []
+    for i in range(320):
+        if i == 150:
+            txt = "这件穿进专柜毫无压力，如果蕾丝有等级直接给到夯"
+        elif i == 240:
+            txt = "上身直接穿出1米8大长腿，完全不扎皮肤也不显胖"
+        elif i == 260:
+            txt = "领口和插肩走线全部做包边工艺，通勤约会单穿叠穿都绝美"
+        elif i == 290:
+            txt = "喜欢精致高级感的姐妹这件一定不要错过"
+        else:
+            txt = f"日常面料版型口播测试第{i}句"
+        clauses.append(LiteClause(id=i, start=i * 2.5, end=i * 2.5 + 2.2, text=txt))
+
+    distill_calls: list[str] = []
+    story_prompts: list[str] = []
+
+    def mock_two_stage_llm(prompt: str, schema: dict):
+        props = schema.get("properties", {})
+        if "hook_ids" in props and "keep_ids" in props:
+            distill_calls.append(prompt)
+            ids = [
+                int(tok[1:-1])
+                for tok in prompt.split()
+                if tok.startswith("[") and tok.endswith("]") and tok[1:-1].isdigit()
+            ]
+            hooks = [cid for cid in ids if cid in (150, 240)]
+            keeps = [cid for cid in ids if cid in (150, 240, 260, 290, 10, 210)]
+            return {"main_product": "法式蕾丝连衣裙", "hook_ids": hooks, "keep_ids": keeps}
+        story_prompts.append(prompt)
+        return {
+            "main_product": "法式蕾丝连衣裙",
+            "sections": [
+                {"role": "hook", "ids": [150]},
+                {"role": "selling_point", "ids": [240]},
+                {"role": "proof", "ids": [260]},
+                {"role": "closing", "ids": [290]},
+            ],
+            "ordered_ids": [150, 240, 260, 290],
+        }
+
+    res = run_semantic_story(clauses, llm_fn=mock_two_stage_llm)
+    assert res["two_stage"] is True
+    assert res["distill_batch_count"] == 2  # 320 句按 200/块分 2 块
+    assert len(distill_calls) == 2
+    assert len(story_prompts) == 1
+    assert set(res["hook_candidate_ids"]) == {150, 240}
+    assert res["ordered_ids"] == [150, 240, 260, 290]
+    assert "《塞纳回忆》" in story_prompts[0]
+    assert "[王炸Hook候选]" in story_prompts[0]
+    assert "穿进专柜毫无压力" in story_prompts[0]
+    assert "1米8大长腿" in story_prompts[0]
+
+
+# 19. Phase 3：hook_ok=false 与 structure_flow_ok=false 正式纳入 blocker + 携带质检意见真重写自愈
+def test_phase3_hook_structure_blockers_and_story_rewrite_self_heal(tmp_path: Path):
+    safe_clauses = [
+        LiteClause(id=0, start=0.0, end=2.0, text="而且你们看一下这件衣服", target_start=0.0, target_end=2.0),
+        LiteClause(id=1, start=2.0, end=4.0, text="这件穿进专柜毫无压力显瘦一圈", target_start=2.0, target_end=4.0),
+    ]
+    # 19a. 即使模型返回 score=92 且 blockers=[]，只要 hook_ok=false 必须强制拦截为 yellow + blocker
+    gate_hook = evaluate_publish_gate(
+        safe_clauses,
+        llm_fn=lambda p, s: {
+            "score": 92,
+            "hook_ok": False,
+            "structure_flow_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "开头连词起句且平淡，请换用专柜级背书句开场",
+            "warnings": [],
+        },
+    )
+    assert gate_hook.status == "yellow" and not gate_hook.passed and gate_hook.score <= 79
+    assert gate_hook.checks["needs_story_rewrite"] is True
+    assert any("Hook" in b for b in gate_hook.blockers)
+
+    # 19b. structure_flow_ok=false 同样强制拦截为 yellow + blocker
+    gate_struct = evaluate_publish_gate(
+        safe_clauses,
+        llm_fn=lambda p, s: {
+            "score": 90,
+            "hook_ok": True,
+            "structure_flow_ok": False,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "中段跳题，请按五幕结构重排",
+            "warnings": [],
+        },
+    )
+    assert gate_struct.status == "yellow" and not gate_struct.passed and gate_struct.score <= 79
+    assert gate_struct.checks["needs_story_rewrite"] is True
+    assert any("结构" in b for b in gate_struct.blockers)
+
+    # 19c. 端到端真重写自愈：第 1 轮开头平淡触发 hook_ok=false & structure_flow_ok=false，第 2 轮携带质检官意见重排并转绿灯
+    mp4 = _make_test_mp4(tmp_path / "rewrite_heal.mp4", duration_s=4.5)
+
+    def mock_asr(wav_path: str, workdir: str):
+        sents = [
+            {"start": 0.0, "end": 1.2, "text": "而且今天跟大家聊一下这件衣服。"},
+            {"start": 1.2, "end": 2.4, "text": "这件穿进专柜毫无压力直接穿出大长腿。"},
+            {"start": 2.4, "end": 3.5, "text": "精纺羊毛完全不扎皮肤走线超细腻。"},
+            {"start": 3.5, "end": 4.3, "text": "通勤约会单穿叠穿都很显贵。"},
+        ]
+        words = [{"s": s["start"], "e": s["end"], "w": s["text"]} for s in sents]
+        return sents, words
+
+    story_calls: list[str] = []
+    gate_calls = 0
+
+    def rewrite_llm(prompt: str, schema: dict):
+        nonlocal gate_calls
+        props = schema.get("properties", {})
+        if "ordered_ids" in props:
+            story_calls.append(prompt)
+            if len(story_calls) == 1:
+                return {
+                    "main_product": "精纺羊毛连衣裙",
+                    "sections": [
+                        {"role": "hook", "ids": [0]},
+                        {"role": "selling_point", "ids": [2]},
+                        {"role": "styling", "ids": [3]},
+                    ],
+                    "ordered_ids": [0, 2, 3],
+                }
+            # 第二轮重写必须收到质检官返修指令并换掉平淡开头 [0] -> 王炸开头 [1]
+            assert "质检官返修指令" in prompt
+            assert "换用专柜级背书" in prompt
+            return {
+                "main_product": "精纺羊毛连衣裙",
+                "sections": [
+                    {"role": "hook", "ids": [1]},
+                    {"role": "selling_point", "ids": [2]},
+                    {"role": "styling", "ids": [3]},
+                ],
+                "ordered_ids": [1, 2, 3],
+            }
+        if "corrections" in props:
+            return {"corrections": []}
+        gate_calls += 1
+        if gate_calls == 1:
+            return {
+                "score": 76,
+                "hook_ok": False,
+                "structure_flow_ok": False,
+                "single_product_ok": True,
+                "fluency_ok": True,
+                "compliance_ok": True,
+                "blockers": ["开头连词起句且缺乏王炸抓手"],
+                "blocker_clause_ids": [],
+                "revision_advice": "请换用专柜级背书和显腿长金句开场，并按五幕结构递进",
+                "warnings": [],
+            }
+        return {
+            "score": 94,
+            "hook_ok": True,
+            "structure_flow_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "",
+            "warnings": [],
+        }
+
+    res = run_lite_pipeline(
+        mp4,
+        tmp_path / "ws_rewrite",
+        mode=VERSION_DIRECT_PUBLISH,
+        draft_root=tmp_path / "drafts",
+        shared_dir=tmp_path / "shared",
+        asr_fn=mock_asr,
+        llm_fn=rewrite_llm,
+        skip_vision=True,
+        align_audio=False,
+        min_heal_duration=1.5,
+    )
+    assert len(story_calls) == 2
+    assert gate_calls == 2
+    assert res.status == "succeeded"
+    assert res.quality_gate and res.quality_gate.passed and res.quality_gate.score == 94
+    assert res.metadata["self_heal"]["triggered"] is True
+    assert "rewrite_story" in res.metadata["self_heal"]["strategy"]
+    assert res.metadata["self_heal"]["healed_to_green"] is True
+    final_ids = [c.id for sp in res.spans for c in sp.clauses]
+    assert final_ids == [1, 2, 3]
+
+
+# 20. Phase 3：分批高清网格图 B-Roll + A 轨问题体检 + 2-5 个上限 + 音画语义/颜色贴合防串色
+def test_phase3_batched_grid_broll_semantic_color_and_quota(tmp_path: Path):
+    from agent_video.pipeline_lite.vision_broll import (
+        MAX_OVERLAYS_PER_VIDEO,
+        build_batch_grid_collage,
+        plan_broll_overlays,
+    )
+
+    # 20a. 分批高清网格图（每批 5 组，2 列宽画幅而非 28 行长竖图）
+    sample_frames = [Image.fromarray(np.random.randint(50, 210, (180, 100, 3), dtype=np.uint8)) for _ in range(3)]
+    grid_rows = [(f"B{i}", sample_frames) for i in range(1, 6)]
+    grid_path = build_batch_grid_collage(
+        grid_rows,
+        tmp_path / "b_batch_01.jpg",
+        title="B-ROLL BATCH 1/2",
+        reference_row=("A1", sample_frames),
+    )
+    assert grid_path.is_file()
+    with Image.open(grid_path) as gim:
+        # 2 列高清网格宽度应 > 1200 且高度适中（绝非 > 8000px 的 28 行竖条）
+        assert gim.width > 1200 and gim.height < 2200
+
+    # 20b. A 轨问题识别（sitting / closeup_talking / looking_down / >6.5s 静态口播）+ 音画语义匹配 + 颜色防串色 + 上限 2-5
+    spans = [
+        VideoSpan("A1", "live.mp4", 0.0, 5.0, target_start=0.0, target_end=5.0, clauses=[LiteClause(0, 0.0, 5.0, "上身直接穿出1米8大长腿显高全身廓形超绝")]),
+        VideoSpan("A2", "live.mp4", 10.0, 15.0, target_start=5.0, target_end=10.0, clauses=[LiteClause(1, 10.0, 15.0, "看看这个V领领口蕾丝面料和插肩工艺细节")]),
+        VideoSpan("A3", "live.mp4", 20.0, 28.0, target_start=10.0, target_end=18.0, clauses=[LiteClause(2, 20.0, 28.0, "整条裙子走路下摆垂感显瘦比例太棒了")]),
+        VideoSpan("A4", "live.mp4", 30.0, 35.0, target_start=18.0, target_end=23.0, clauses=[LiteClause(3, 30.0, 35.0, "袖口和肩线走线非常服帖完全不扎")]),
+        VideoSpan("A5", "live.mp4", 40.0, 48.0, target_start=23.0, target_end=31.0, clauses=[LiteClause(4, 40.0, 48.0, "高挑显瘦全身搭配效果超高级")]),
+    ]
+    b_cands = [
+        {"id": f"B{i}", "source_path": "live.mp4", "source_start": 100.0 + i * 10.0, "source_end": 105.0 + i * 10.0}
+        for i in range(1, 8)
+    ]
+    vr = {
+        "main_garment_color": "黑色蕾丝连衣裙",
+        "a_slots": [
+            {"id": "A1", "quality": "bad", "issue": "sitting", "reason": "主播坐姿讲解"},
+            {"id": "A2", "quality": "bad", "issue": "closeup_talking", "reason": "近景大头唠嗑"},
+            {"id": "A3", "quality": "good", "issue": "static_long", "reason": "8秒静态站立口播"},
+            {"id": "A4", "quality": "bad", "issue": "looking_down", "reason": "低头整理衣角"},
+            {"id": "A5", "quality": "good", "issue": "static_long", "reason": "8秒静态站立口播"},
+        ],
+        "b_candidates": [
+            {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "color_desc": "黑色", "posture": "standing_upper", "mouth_visibility": "none", "visual_tag": "领口面料细节"},
+            {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "color_desc": "黑色", "posture": "standing_full", "mouth_visibility": "none", "visual_tag": "全身显瘦走动"},
+            {"id": "B3", "wearing_main_garment": True, "same_product_same_color": True, "color_desc": "黑色", "posture": "standing_upper", "mouth_visibility": "side", "visual_tag": "袖口工艺展示"},
+            {"id": "B4", "wearing_main_garment": True, "same_product_same_color": True, "color_desc": "黑色", "posture": "standing_full", "mouth_visibility": "side", "visual_tag": "转身下摆垂感"},
+            {"id": "B5", "wearing_main_garment": True, "same_product_same_color": True, "color_desc": "米白色", "posture": "standing_full", "mouth_visibility": "none", "visual_tag": "串色错误"},
+            {"id": "B6", "wearing_main_garment": True, "same_product_same_color": True, "color_desc": "黑色", "posture": "sitting", "mouth_visibility": "none", "visual_tag": "坐姿拒"},
+        ],
+        "assignments": [],
+    }
+    overlays, warns = validate_and_build_overlays(vr, spans, b_cands)
+    assert 2 <= len(overlays) <= MAX_OVERLAYS_PER_VIDEO
+    assert len(overlays) == 4  # B1..B4 全部合格用上，B5 因串色拒，B6 因坐姿拒
+    by_a = {ov.a_slot_id: ov.b_candidate_id for ov in overlays}
+    # 音画语义匹配：A1(大长腿全身廓形) 配 standing_full(B2)，A2(V领领口蕾丝细节) 配 standing_upper(B1)
+    assert by_a["A1"] == "B2"
+    assert by_a["A2"] == "B1"
+    assert by_a["A4"] == "B3"
+    assert by_a["A3"] == "B4"
+    assert all(ov.b_candidate_id not in ("B5", "B6") for ov in overlays)
+    assert any("防串色" in w for w in warns)
+
+    # 20c. plan_broll_overlays 多批自动拆分为多张高清网格图（每批 4 组）
+    mp4 = _make_test_mp4(tmp_path / "multi_batch.mp4", duration_s=14.0, size="240x360")
+    multi_clauses = [
+        LiteClause(id=i, start=i * 1.4, end=i * 1.4 + 1.3, text=f"片段{i}", source_path=str(mp4), source_start=i * 1.4, source_end=i * 1.4 + 1.3)
+        for i in range(10)
+    ]
+    multi_spans = [
+        VideoSpan(f"A{i+1}", str(mp4), i * 1.4, i * 1.4 + 1.3, target_start=i * 1.3, target_end=(i + 1) * 1.3, clauses=[multi_clauses[i]])
+        for i in range(5)
+    ]
+    batch_calls: list[tuple[Path, int, int]] = []
+
+    def mock_batched_vision(collage_p: Path, prompt: str, am: list, bm: list):
+        batch_calls.append((collage_p, len(am), len(bm)))
+        return {
+            "main_garment_color": "黑色",
+            "a_slots": [{"id": a["id"], "quality": "bad", "issue": "sitting", "reason": "坐姿"} for a in am],
+            "b_candidates": [
+                {"id": b["id"], "wearing_main_garment": True, "same_product_same_color": True, "color_desc": "黑色", "posture": "standing_full", "mouth_visibility": "none", "visual_tag": "全身"}
+                for b in bm
+            ],
+        }
+
+    _, vmeta = plan_broll_overlays(
+        multi_spans,
+        multi_clauses,
+        tmp_path / "ws_batch",
+        main_product="测试裙",
+        vision_fn=mock_batched_vision,
+        enable_hd_verify=False,
+        batch_size=4,
+    )
+    assert len(vmeta["a_batch_collages"]) == 2  # 5 个 A 槽按每批 4 组拆为 2 张网格图
+    assert all(Path(p).is_file() for p in vmeta["a_batch_collages"])
+    assert all(Path(p).is_file() for p in vmeta["b_batch_collages"])
+    assert len(batch_calls) >= 2
+
+
+# 21. Phase 3：小号斜体移动签名 + 四角露边贴纸可见度像素校验
+def test_phase3_italic_signature_and_four_corner_stickers_visibility(tmp_path: Path):
+    from agent_video.pipeline_lite.render import (
+        prepare_corner_sticker_overlays,
+        render_moving_signature_png,
+    )
+
+    # 21a. 小号斜体签名（font_size=20, angle_deg=-15, opacity=0.10）抗锯齿旋转
+    flat_png, fw, fh = render_moving_signature_png(
+        "袁艺灵穿搭精选",
+        tmp_path / "sig_flat.png",
+        font_size=20,
+        opacity=0.10,
+        angle_deg=0.0,
+        max_width=1080,
+    )
+    tilt_png, tw, th = render_moving_signature_png(
+        "袁艺灵穿搭精选",
+        tmp_path / "sig_tilt.png",
+        font_size=20,
+        opacity=0.10,
+        angle_deg=-15.0,
+        max_width=1080,
+    )
+    assert flat_png.is_file() and tilt_png.is_file()
+    assert th > fh + 10, f"倾斜 -15° 签名高度应明显大于水平签名: tilt={th} vs flat={fh}"
+    assert tw % 2 == 0 and th % 2 == 0
+    with Image.open(tilt_png) as tim:
+        arr = np.asarray(tim.convert("RGBA"))
+        alpha = arr[:, :, 3]
+        assert int((alpha > 0).sum()) > 120
+        assert int(alpha.max()) <= 36  # 克制 10% 透明度
+
+    # 21b. 四角露边贴纸：4 个角全部清晰可见、主体中心区域 100% 干净不遮挡
+    w, h = 1080, 1920
+    sticker_png, anim_gifs = prepare_corner_sticker_overlays(
+        w,
+        h,
+        tmp_path / "corners",
+        sticker_files=[],
+        peek_ratio=0.07,
+        opacity=0.55,
+        random_rotate=True,
+    )
+    assert sticker_png is not None and sticker_png.is_file() and anim_gifs == []
+    with Image.open(sticker_png) as sim:
+        assert sim.size == (w, h)
+        alpha = np.asarray(sim.convert("RGBA"))[:, :, 3]
+        roi = 96  # ~9% 角落区域
+        corners = {
+            "top_left": alpha[:roi, :roi],
+            "top_right": alpha[:roi, w - roi :],
+            "bottom_left": alpha[h - roi :, :roi],
+            "bottom_right": alpha[h - roi :, w - roi :],
+        }
+        for cname, patch in corners.items():
+            vis_px = int((patch >= 55).sum())
+            max_a = int(patch.max())
+            assert vis_px >= 600, f"角落 {cname} 露边贴纸可见像素不足（疑似被裁切）: {vis_px}"
+            assert max_a >= 110, f"角落 {cname} 贴纸最大不透明度过低（肉眼难见）: {max_a}"
+        # 主体中心区域（主播与衣服）必须 100% 全透明无遮挡
+        center_alpha = alpha[220 : h - 220, 220 : w - 220]
+        assert int(center_alpha.max()) == 0, "四角贴纸不应遮挡主播中心区域"
+
+
+# 22. Phase 3：真实 FFmpeg 渲染 + 剪映草稿直连已去重分段 MP4 与实测时长精准字幕同步端到端实测
+def test_phase3_e2e_ffmpeg_render_and_jianying_draft_dedup_segments(tmp_path: Path):
+    src_mp4 = _make_test_mp4(tmp_path / "e2e_src.mp4", duration_s=5.0, size="360x640")
+    pip_dir = tmp_path / "e2e_pip"
+    pip_dir.mkdir()
+    Image.fromarray(np.random.randint(70, 210, (240, 240, 3), dtype=np.uint8)).save(pip_dir / "tex.png")
+
+    def mock_asr(wav_path: str, workdir: str):
+        sents = [
+            {"start": 0.0, "end": 1.6, "text": "穿进专柜毫无压力的王炸开场。"},
+            {"start": 1.6, "end": 2.4, "text": "未选口水闲聊。"},
+            {"start": 2.4, "end": 4.2, "text": "精纺面料显瘦显高通勤约会都能穿。"},
+        ]
+        words = [{"s": s["start"], "e": s["end"], "w": s["text"]} for s in sents]
+        return sents, words
+
+    def mock_llm(prompt: str, schema: dict):
+        props = schema.get("properties", {})
+        if "ordered_ids" in props:
+            return {
+                "main_product": "专柜级连衣裙",
+                "sections": [
+                    {"role": "hook", "ids": [0]},
+                    {"role": "selling_point", "ids": [2]},
+                ],
+                "ordered_ids": [0, 2],
+            }
+        if "corrections" in props:
+            return {"corrections": []}
+        return {
+            "score": 95,
+            "hook_ok": True,
+            "structure_flow_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "",
+            "warnings": [],
+        }
+
+    custom_seg_dir = tmp_path / "final_dedup_segments"
+    res = run_lite_pipeline(
+        src_mp4,
+        tmp_path / "ws_e2e_p3",
+        mode=VERSION_DIRECT_PUBLISH,
+        draft_root=tmp_path / "jy_drafts",
+        shared_dir=tmp_path / "shared",
+        segments_dir=custom_seg_dir,
+        dedup_config={
+            "export_mode": "segments",
+            "draft_use_dedup_segments": True,
+            "pip": {"enabled": True, "folder": str(pip_dir)},
+            "moving_signature": {"enabled": True, "text": "袁艺灵穿搭精选", "font_size": 20, "angle_deg": -15.0, "opacity": 0.10},
+            "corner_stickers": {"enabled": True, "peek_ratio": 0.07, "opacity": 0.55},
+        },
+        asr_fn=mock_asr,
+        llm_fn=mock_llm,
+        skip_vision=True,
+        align_audio=False,
+    )
+    assert res.status == "succeeded"
+    assert res.output_segments_dir == str(custom_seg_dir.resolve())
+    assert len(res.output_segments) == 2
+    seg_paths = [Path(s["path"]).resolve() for s in res.output_segments]
+    assert all(p.is_file() and p.parent == custom_seg_dir.resolve() for p in seg_paths)
+
+    # 校验渲染应用了默认开启的四角露边贴纸与小号斜体移动签名
+    rmeta = res.metadata["render"]
+    assert "corner_stickers" in rmeta["applied_dedup_layers"]
+    assert "moving_signature" in rmeta["applied_dedup_layers"]
+    assert rmeta.get("corner_stickers_png") and Path(rmeta["corner_stickers_png"]).is_file()
+
+    # 校验剪映草稿直接引用已去重的分段 MP4（所见即所得，主轨引用真实最终分段路径，无重复 B-Roll 轨）
+    assert res.draft_info is not None
+    assert res.draft_info["source_mode"] == "dedup_segments"
+    assert res.draft_info["broll_segment_count"] == 0
+    assert res.draft_info["track_count"] == 2
+    draft_dir = Path(res.draft_info["draft_dir"])
+    dc = json.loads((draft_dir / "draft_content.json").read_text(encoding="utf-8"))
+    dm = json.loads((draft_dir / "draft_meta_info.json").read_text(encoding="utf-8"))
+
+    video_mats = dc["materials"]["videos"]
+    assert len(video_mats) == 2
+    draft_ref_paths = [Path(v["path"]).resolve() for v in video_mats]
+    assert draft_ref_paths == seg_paths
+
+    # 校验主轨两段时长与 ffprobe 实测一致，且字幕轨严格按累计实测时长偏移同步对齐
+    main_segs = dc["tracks"][0]["segments"]
+    text_segs = dc["tracks"][1]["segments"]
+    assert len(main_segs) == 2 and len(text_segs) == 2
+    seg0_start = main_segs[0]["target_timerange"]["start"]
+    seg0_dur = main_segs[0]["target_timerange"]["duration"]
+    seg1_start = main_segs[1]["target_timerange"]["start"]
+    seg1_dur = main_segs[1]["target_timerange"]["duration"]
+    assert seg0_start == 0
+    assert seg1_start == seg0_dur
+    assert dc["duration"] == seg0_dur + seg1_dur
+
+    sub0 = text_segs[0]["target_timerange"]
+    sub1 = text_segs[1]["target_timerange"]
+    assert 0 <= sub0["start"] and sub0["start"] + sub0["duration"] <= seg0_dur
+    assert seg1_start <= sub1["start"] and sub1["start"] + sub1["duration"] <= seg1_start + seg1_dur
+    assert sub0["start"] + sub0["duration"] <= sub1["start"]
+
+    # draft_meta_info.json 同步登记真实去重分段 MP4
+    meta_paths = [Path(e["file_Path"]).resolve() for e in dm["draft_materials"][0]["value"]]
+    assert meta_paths == seg_paths
+
+    # 同步校验 draft_use_dedup_segments=False 时优雅回退原始素材模式
+    res_raw_draft = run_lite_pipeline(
+        src_mp4,
+        tmp_path / "ws_e2e_raw_draft",
+        mode=VERSION_DIRECT_PUBLISH,
+        draft_root=tmp_path / "jy_drafts",
+        shared_dir=tmp_path / "shared",
+        dedup_config={"export_mode": "segments", "draft_use_dedup_segments": False},
+        asr_fn=mock_asr,
+        llm_fn=mock_llm,
+        skip_vision=True,
+        align_audio=False,
+    )
+    assert res_raw_draft.draft_info and res_raw_draft.draft_info["source_mode"] == "raw_source"
+
 

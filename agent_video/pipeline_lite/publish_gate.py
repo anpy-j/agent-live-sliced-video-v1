@@ -127,6 +127,7 @@ AI_GATE_SCHEMA: dict[str, Any] = {
     "properties": {
         "score": {"type": "integer", "minimum": 0, "maximum": 100},
         "hook_ok": {"type": "boolean"},
+        "structure_flow_ok": {"type": "boolean"},
         "single_product_ok": {"type": "boolean"},
         "fluency_ok": {"type": "boolean"},
         "compliance_ok": {"type": "boolean"},
@@ -135,16 +136,19 @@ AI_GATE_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {"type": "integer", "minimum": 0},
         },
+        "revision_advice": {"type": "string"},
         "warnings": {"type": "array", "items": {"type": "string"}},
     },
     "required": [
         "score",
         "hook_ok",
+        "structure_flow_ok",
         "single_product_ok",
         "fluency_ok",
         "compliance_ok",
         "blockers",
         "blocker_clause_ids",
+        "revision_advice",
         "warnings",
     ],
 }
@@ -376,18 +380,24 @@ def evaluate_publish_gate(
     score = 90 if det["passed"] else 40
     if not skip_ai_review:
         script_lines = "\n".join(
-            f"[{c.id}] ({(c.target_start or 0.0):.1f}s-{(c.target_end or c.duration):.1f}s) {to_simplified(c.display_text)}"
+            f"[{c.id}] ({(c.target_start or 0.0):.1f}s-{(c.target_end or c.duration):.1f}s)"
+            f"{f' [{c.role}]' if c.role else ''} {to_simplified(c.display_text)}"
             for c in clauses
         )
         prompt = (
             f"你是抖音高端女装短视频上线总审官（主品：{main_product or '主推女装'}）。\n"
-            "请对以下成片完整字幕做【4 项上线终检】：\n"
-            "1. hook_ok：前 3 秒开头是否有明确吸引力/痛点反差，不突兀不无聊；\n"
-            "2. single_product_ok：全程是否只讲同一主品，无串品干扰；\n"
-            "3. fluency_ok：无半截残句、无异常截断、无连续 3 遍车轱辘复读；\n"
-            "4. compliance_ok：0 明确大牌侵权/原版大货对比/价格报价/尺码库存/场控催单风险。\n\n"
+            "请以《塞纳回忆》等抖音女装爆款成片为标杆，对以下成片完整字幕做【5 项上线终检】：\n"
+            "1. hook_ok（一票否决硬项）：黄金前 3 秒（1-2 句、2-6s）是否有强氛围定调/痛点反差/显瘦视觉实证/专柜级工艺背书？"
+            "若出现连词起句（如而且/所以/但是/然后）、平淡唠嗑铺垫、无头悬空指代句或毫无刷屏抓手，必须判 hook_ok=false！\n"
+            "2. structure_flow_ok（一票否决硬项）：整体是否遵循抖音女装爆款五幕递进（强Hook → 痛点+面料版型王炸 → 工艺细节+上身实证 → 穿搭配色种草 → 干脆情绪收尾）？"
+            "若出现生硬跳题、逻辑断裂、单句/单段超 10s 冗长唠嗑或头重脚轻虎头蛇尾，必须判 structure_flow_ok=false！\n"
+            "3. single_product_ok（一票否决硬项）：全程是否只讲同一主品，无串品干扰；\n"
+            "4. fluency_ok（一票否决硬项）：无半截残句、无异常截断、无连续 3 遍车轱辘复读；\n"
+            "5. compliance_ok（一票否决硬项）：0 明确大牌侵权/原版大货对比/价格报价/尺码库存/场控催单风险。\n\n"
             "【Blocker vs Warning 严格校准边界（必须遵守）】\n"
-            "● 真正 Blocker（必须一票否决，写进 blockers 并把对应子句数字 ID 填入 blocker_clause_ids）：\n"
+            "● 真正 Blocker（必须一票否决，写进 blockers，并将对应子句 ID 填入 blocker_clause_ids，同时在 revision_advice 给出明确返修方向）：\n"
+            "  - hook_ok=false（平淡开头/连词起句/无头悬空句/前3秒无抓手）；\n"
+            "  - structure_flow_ok=false（结构混乱/明显跳题/冗长唠嗑铺垫/缺少五幕递进）；\n"
             "  - 明确大牌名侵权（如香奈儿/Chanel、迪奥/Dior、爱马仕/Hermes、普拉达/Prada、MiuMiu、古驰、LV、施华洛世奇等）；\n"
             "  - 原版/大货/打版/复刻/1比1/高仿/品牌定制对比；\n"
             "  - 价格/报价/金额数字/折扣/满减；\n"
@@ -398,8 +408,9 @@ def evaluate_publish_gate(
             "  - 抖音女装行业通用风格与质感词：小香风、莫兰迪、老钱风、高奢 / 高奢感、出口级别、奥地利钻 / 水钻、精纺羊毛、百分百羊毛；\n"
             "  - 常见带货口播表达与网感词：显瘦 / 巨显瘦、完全不扎、不扎、很高级、板正、万元级别、专柜无压力、姐妹们 / 宝贝们、给到夯、漂亮饭、白牛等；\n"
             "  - 客观身材参数（身高1米6、体重102斤、臀围92等）和面料客观参数（门幅1米08、用量2米9等）。\n"
-            "● 评分标准：只要不存在上述真正 Blocker，且开头有吸引力、单品聚焦、语句顺畅，请给 score >= 88、blockers=[]、blocker_clause_ids=[]（绿灯放行）；\n"
-            "  若存在真正 Blocker，必须在 blocker_clause_ids 中精准返回导致阻塞的具体子句 ID（来自每行方括号 [id]），以便系统自动剔除自愈！\n\n"
+            "● 评分标准：5 项全绿且不存在上述真正 Blocker 时，请给 score >= 88、blockers=[]、blocker_clause_ids=[]、revision_advice=\"\"（绿灯放行）；\n"
+            "  若 hook_ok=false 或 structure_flow_ok=false，必须在 revision_advice 中具体写出「开头为何不达标、应换成什么类型的强Hook、哪几段跳题需要如何重排」，"
+            "以便编导系统触发真重写自愈！若存在具体违规/复读/残缺子句，务必把其方括号数字 [id] 填入 blocker_clause_ids。\n\n"
             f"成片文案：\n{script_lines}"
         )
         try:
@@ -434,10 +445,26 @@ def evaluate_publish_gate(
             for cid in _extract_clause_ids_from_messages(ai_blockers, valid_ids):
                 if cid not in blocker_clause_ids:
                     blocker_clause_ids.append(cid)
+
+            hook_ok = ai_data.get("hook_ok")
+            structure_flow_ok = ai_data.get("structure_flow_ok", True)
+            revision_advice = str(ai_data.get("revision_advice") or "").strip()
+
+            if hook_ok is False and not any(("hook" in b.lower() or "开头" in b or "开场" in b) for b in blockers):
+                blockers.append("AI 总检阻塞：黄金前 3 秒 Hook 不达标（平淡/连词起句/无抓手），必须更换强开头")
+            if structure_flow_ok is False and not any(("结构" in b or "衔接" in b or "跳题" in b or "五幕" in b) for b in blockers):
+                blockers.append("AI 总检阻塞：爆款五幕结构衔接不达标（跳题/唠嗑过长/缺少递进），必须重排结构")
+            if ai_data.get("fluency_ok") is False and not any(("流畅" in b or "残句" in b or "复读" in b or "截断" in b) for b in blockers):
+                blockers.append("AI 总检阻塞：语句流畅度不达标（存在半截残句/截断或车轱辘复读）")
             if ai_data.get("compliance_ok") is False and not any("合规" in b for b in blockers):
                 blockers.append("AI 总检发现隐性合规风险")
             if ai_data.get("single_product_ok") is False and not any("串品" in b for b in blockers):
                 blockers.append("AI 总检发现疑似串品内容")
+
+            checks["hook_ok"] = hook_ok is not False
+            checks["structure_flow_ok"] = structure_flow_ok is not False
+            checks["needs_story_rewrite"] = bool(hook_ok is False or structure_flow_ok is False)
+            checks["revision_advice"] = revision_advice
         except Exception as exc:
             warnings.append(f"AI 总检调用失败，降级为黄灯复核：{exc}")
             score = min(score, 80)
