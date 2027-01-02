@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 DEDUP_CONFIG_FILENAME = "pipeline_lite_dedup.json"
+EXPORT_MODES = ("segments", "merged", "both")
 
 PIP_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 PIP_VIDEO_EXTS = frozenset({".mp4", ".mov"})
@@ -23,6 +24,7 @@ BUNDLED_FONT_LICENSE_PATH = BUNDLED_FONTS_DIR / "OFL-LICENSE.txt"
 
 DEFAULT_DEDUP_CONFIG: dict[str, Any] = {
     "version": 1,
+    "export_mode": "segments",
     "burn_subtitles": False,
     "pip": {
         "enabled": True,
@@ -117,6 +119,10 @@ def normalize_dedup_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return base
 
+    raw_export_mode = str(raw.get("export_mode") or base["export_mode"]).strip().lower()
+    if raw_export_mode == "merge":
+        raw_export_mode = "merged"
+    base["export_mode"] = raw_export_mode if raw_export_mode in EXPORT_MODES else "segments"
     base["burn_subtitles"] = _as_bool(raw.get("burn_subtitles"), base["burn_subtitles"])
 
     raw_pip = raw.get("pip") if isinstance(raw.get("pip"), dict) else {}

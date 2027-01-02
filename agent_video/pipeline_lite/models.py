@@ -226,6 +226,8 @@ class LiteRunResult:
     quality_gate: QualityGateReport | None = None
     draft_info: dict[str, Any] | None = None
     output_mp4: str | None = None
+    output_segments_dir: str | None = None
+    output_segments: list[dict[str, Any]] = field(default_factory=list)
     output_srt: str | None = None
     output_txt: str | None = None
     qc_report_path: str | None = None
@@ -247,6 +249,8 @@ class LiteRunResult:
             "quality_gate": self.quality_gate.to_dict() if self.quality_gate else None,
             "draft_info": dict(self.draft_info) if self.draft_info else None,
             "output_mp4": self.output_mp4,
+            "output_segments_dir": self.output_segments_dir,
+            "output_segments": list(self.output_segments),
             "output_srt": self.output_srt,
             "output_txt": self.output_txt,
             "qc_report_path": self.qc_report_path,

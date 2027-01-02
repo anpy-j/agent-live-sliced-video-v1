@@ -16,6 +16,7 @@ import hashlib
 import math
 import os
 import random
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -31,12 +32,15 @@ from .dedup_config import (
     BUNDLED_FONT_FAMILY,
     BUNDLED_FONT_PATH,
     BUNDLED_FONTS_DIR,
+    EXPORT_MODES,
     build_dedup_snapshot,
     load_dedup_config,
     normalize_dedup_config,
 )
 from .models import BRollOverlay, LiteClause, VideoSpan
 from .publish_gate import to_simplified
+
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\s，。！？、；：“”‘’（）【】《》,.!?;:\-\(\)\[\]]+')
 
 
 def _srt_time(seconds: float) -> str:
@@ -210,8 +214,12 @@ def build_four_way_signature_expr(
     *,
     cycle_seconds: float = 32.0,
     margin_ratio: float = 0.05,
+    time_offset: float = 0.0,
 ) -> tuple[str, str]:
-    """生成严格四向慢速匀速循环轨迹表达式：左上角 -> 右下角 -> 右上角 -> 左下角 -> 回到左上角。"""
+    """生成严格四向慢速匀速循环轨迹表达式：左上角 -> 右下角 -> 右上角 -> 左下角 -> 回到左上角。
+
+    ``time_offset`` 用于分段导出时传入该段在整条成片中的累计起始时间，保证跨分段连续移动不重置。
+    """
     period = max(4.0, float(cycle_seconds))
     q = period / 4.0
     mx = max(6, int(round(width * margin_ratio)))
@@ -222,7 +230,8 @@ def build_four_way_signature_expr(
     y1 = max(y0, height - sig_h - my)
     dx = x1 - x0
     dy = y1 - y0
-    mod_t = f"mod(t,{period:.4f})"
+    t_expr = f"(t+{time_offset:.4f})" if time_offset > 1e-4 else "t"
+    mod_t = f"mod({t_expr},{period:.4f})"
     x_expr = (
         f"if(lt({mod_t},{q:.4f}),{x0}+{dx}*({mod_t}/{q:.4f}),"
         f"if(lt({mod_t},{2 * q:.4f}),{x1},"
@@ -426,6 +435,352 @@ def find_library_bgm(postprocess_root: str | Path | None) -> Path | None:
     return None
 
 
+def _normalize_export_mode(raw: str | None, default: str = "segments") -> str:
+    val = str(raw if raw is not None else default).strip().lower()
+    if val == "merge":
+        val = "merged"
+    return val if val in EXPORT_MODES else "segments"
+
+
+def _segment_filename(index: int, span: VideoSpan) -> str:
+    raw_text = "".join(to_simplified(c.display_text) for c in span.clauses if c.display_text)
+    cleaned = _INVALID_FILENAME_RE.sub("", raw_text).strip("_")[:16]
+    if not cleaned:
+        cleaned = _INVALID_FILENAME_RE.sub("", str(span.span_id or "")).strip("_")[:16] or f"seg{index:02d}"
+    return f"{index:02d}_{cleaned}.mp4"
+
+
+def _clip_overlays_for_span(span: VideoSpan, overlays: list[BRollOverlay]) -> list[BRollOverlay]:
+    """将全片时间轴上的 B-Roll 覆画区间裁切并平移到单个分段的局部时间轴 [0, span.target_duration]。"""
+    sp_start = float(span.target_start)
+    sp_end = float(span.target_end) if span.target_end > span.target_start else (sp_start + span.target_duration)
+    clipped: list[BRollOverlay] = []
+    for ov in overlays:
+        ov_start = max(float(ov.target_start), sp_start)
+        ov_end = min(float(ov.target_end), sp_end)
+        if ov_end - ov_start < 0.1:
+            continue
+        local_start = max(0.0, ov_start - sp_start)
+        local_end = max(local_start + 0.05, ov_end - sp_start)
+        src_offset = max(0.0, (ov_start - float(ov.target_start)) * float(ov.speed or 1.0))
+        src_start = float(ov.source_start) + src_offset
+        src_end = max(src_start + 0.05, float(ov.source_end))
+        clipped.append(
+            BRollOverlay(
+                overlay_id=ov.overlay_id,
+                target_start=local_start,
+                target_end=local_end,
+                source_path=ov.source_path,
+                source_start=src_start,
+                source_end=src_end,
+                speed=ov.speed,
+                reason=ov.reason,
+                visual_tag=ov.visual_tag,
+                a_slot_id=ov.a_slot_id,
+                b_candidate_id=ov.b_candidate_id,
+            )
+        )
+    return clipped
+
+
+def _shift_span_for_local_ass(span: VideoSpan) -> VideoSpan:
+    """将单个分段内的子句目标时间平移到局部 [0, target_duration]，供可选烧录字幕使用。"""
+    seg_dur = max(0.05, span.target_duration)
+    base_t = float(span.target_start)
+    local_clauses: list[LiteClause] = []
+    for c in span.clauses:
+        if c.target_start is None or c.target_end is None:
+            continue
+        ls = max(0.0, min(seg_dur, float(c.target_start) - base_t))
+        le = max(ls, min(seg_dur, float(c.target_end) - base_t))
+        if le <= ls + 0.03:
+            continue
+        local_clauses.append(
+            LiteClause(
+                id=c.id,
+                start=c.start,
+                end=c.end,
+                text=c.text,
+                corrected_text=c.corrected_text,
+                source_path=c.source_path,
+                source_start=c.source_start,
+                source_end=c.source_end,
+                speed=c.speed,
+                target_start=ls,
+                target_end=le,
+            )
+        )
+    return VideoSpan(
+        span_id=span.span_id,
+        source_path=span.source_path,
+        source_start=span.source_start,
+        source_end=span.source_end,
+        speed=span.speed,
+        target_start=0.0,
+        target_end=seg_dur,
+        clauses=local_clauses,
+        segment_id=span.segment_id,
+    )
+
+
+def _render_ffmpeg_pass(
+    pass_spans: list[VideoSpan],
+    pass_overlays: list[BRollOverlay],
+    target_mp4: Path,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    pass_duration: float,
+    time_offset: float,
+    basic_vf: str | None,
+    basic_cfg: dict[str, Any],
+    pip_cfg: dict[str, Any],
+    selected_assets: dict[str, Any],
+    static_sticker_png: Path | None,
+    anim_gifs: list[dict[str, Any]],
+    sig_cfg: dict[str, Any],
+    sig_asset: tuple[Path, int, int] | None,
+    effective_burn: bool,
+    ass_path: Path | None,
+    resolved_bgm: Path | None,
+    crf: int,
+    preset: str,
+) -> list[str]:
+    """执行单次一步式 FFmpeg 渲染（复用于完整合并版与各独立分段 MP4）。"""
+    ffmpeg_bin = subtitle_ffmpeg() if (effective_burn and ass_path is not None) else "ffmpeg"
+    cmd: list[str] = [ffmpeg_bin, "-hide_banner", "-y", "-v", "error"]
+    filters: list[str] = []
+    applied_layers: list[str] = []
+
+    input_idx = 0
+    # 1. 主轨输入与音画切片
+    single_span = len(pass_spans) == 1
+    for idx, sp in enumerate(pass_spans):
+        raw_dur = max(0.05, sp.source_end - sp.source_start)
+        t_dur = max(0.05, sp.target_duration)
+        cmd += ["-ss", f"{sp.source_start:.6f}", "-t", f"{raw_dur:.6f}", "-i", sp.source_path]
+        v_out = "vmain" if single_span else f"v{idx}"
+        a_out = "amain" if single_span else f"a{idx}"
+        vf = (
+            f"[{input_idx}:v]setpts=(PTS-STARTPTS)/{sp.speed:.6f},"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"fps={fps:.6f},setsar=1,trim=duration={t_dur:.6f},setpts=PTS-STARTPTS[{v_out}]"
+        )
+        af = (
+            f"[{input_idx}:a]asetpts=PTS-STARTPTS,{_atempo_chain(sp.speed)},"
+            f"aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"apad,atrim=duration={t_dur:.6f},asetpts=PTS-STARTPTS[{a_out}]"
+        )
+        filters.extend([vf, af])
+        input_idx += 1
+
+    if not single_span:
+        concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(len(pass_spans)))
+        filters.append(f"{concat_inputs}concat=n={len(pass_spans)}:v=1:a=1[vmain][amain]")
+    cur_v = "vmain"
+
+    # 2. 静音 B-Roll 覆画（仅替换目标区间画面，保留主口播音频）
+    for ov_idx, ov in enumerate(pass_overlays):
+        raw_dur = max(0.05, ov.source_end - ov.source_start)
+        t_dur = ov.target_duration
+        cmd += ["-ss", f"{ov.source_start:.6f}", "-t", f"{raw_dur:.6f}", "-i", ov.source_path]
+        ov_v = (
+            f"[{input_idx}:v]setpts=(PTS-STARTPTS)/{ov.speed:.6f},"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},fps={fps:.6f},setsar=1,"
+            f"trim=duration={t_dur:.6f},setpts=PTS-STARTPTS+{ov.target_start:.6f}/TB[br{ov_idx}]"
+        )
+        next_v = f"vov{ov_idx}"
+        ov_blend = (
+            f"[{cur_v}][br{ov_idx}]overlay=x=0:y=0:"
+            f"enable='between(t,{ov.target_start:.6f},{ov.target_end:.6f})':"
+            f"eof_action=pass:repeatlast=0[{next_v}]"
+        )
+        filters.extend([ov_v, ov_blend])
+        cur_v = next_v
+        input_idx += 1
+
+    # 3. 基础去重（微缩放裁切 + 微调色）
+    if basic_vf:
+        filters.append(f"[{cur_v}]{basic_vf}[vdedup]")
+        cur_v = "vdedup"
+        if basic_cfg.get("micro_zoom", True):
+            applied_layers.append("micro_zoom")
+        if basic_cfg.get("micro_color", True):
+            applied_layers.append("micro_color")
+
+    # 4. 画中画随机叠加（1 张旋转图片 1% 滤色 + 1 个静音循环等长视频 1% 滤色）
+    blend_mode = str(pip_cfg.get("blend_mode") or "screen")
+    if pip_cfg.get("enabled", True):
+        pip_img = selected_assets.get("pip_image")
+        if pip_img and Path(pip_img).is_file():
+            diag = int(math.ceil(math.hypot(width, height))) + 4
+            if diag % 2:
+                diag += 1
+            rad_per_sec = math.radians(float(pip_cfg.get("image_rotate_deg_per_sec", 8.0)))
+            img_opacity = float(pip_cfg.get("image_opacity", 0.01))
+            rot_t = f"(t+{time_offset:.4f})" if time_offset > 1e-4 else "t"
+            cmd += ["-loop", "1", "-framerate", f"{fps:.6f}", "-t", f"{pass_duration + 1.0:.6f}", "-i", str(pip_img)]
+            filters.append(f"[{cur_v}]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[base_pimg]")
+            filters.append(
+                f"[{input_idx}:v]scale={diag}:{diag}:force_original_aspect_ratio=increase,"
+                f"crop={diag}:{diag},"
+                f"rotate=a='{rot_t}*{rad_per_sec:.6f}':ow={width}:oh={height}:c=black,"
+                f"fps={fps:.6f},format=yuv420p,setsar=1,"
+                f"trim=duration={pass_duration + 0.5:.6f},setpts=PTS-STARTPTS[pip_img]"
+            )
+            filters.append(
+                f"[base_pimg][pip_img]blend=all_mode={blend_mode}:all_opacity={img_opacity:.4f}:shortest=1[vpip_img]"
+            )
+            cur_v = "vpip_img"
+            input_idx += 1
+            applied_layers.append("pip_image")
+
+        pip_vid = selected_assets.get("pip_video")
+        if pip_vid and Path(pip_vid).is_file():
+            vid_opacity = float(pip_cfg.get("video_opacity", 0.01))
+            cmd += ["-stream_loop", "-1", "-i", str(pip_vid)]
+            filters.append(f"[{cur_v}]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[base_pvid]")
+            filters.append(
+                f"[{input_idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},fps={fps:.6f},format=yuv420p,setsar=1,"
+                f"trim=duration={pass_duration + 0.5:.6f},setpts=PTS-STARTPTS[pip_vid]"
+            )
+            filters.append(
+                f"[base_pvid][pip_vid]blend=all_mode={blend_mode}:all_opacity={vid_opacity:.4f}:shortest=1[vpip_vid]"
+            )
+            cur_v = "vpip_vid"
+            input_idx += 1
+            applied_layers.append("pip_video")
+
+    # 5. 四角露边贴纸（默认关；开启时支持文件夹或程序化零版权柔光星光兜底）
+    if static_sticker_png is not None or anim_gifs:
+        if static_sticker_png is not None and static_sticker_png.is_file():
+            cmd += ["-i", str(static_sticker_png)]
+            filters.append(
+                f"[{cur_v}][{input_idx}:v]overlay=x=0:y=0:eof_action=repeat:shortest=0[vstickers]"
+            )
+            cur_v = "vstickers"
+            input_idx += 1
+        for g_idx, g_item in enumerate(anim_gifs):
+            cmd += ["-ignore_loop", "0", "-i", g_item["path"]]
+            sz = int(g_item["size"])
+            op = float(g_item["opacity"])
+            gx = int(g_item["x"])
+            gy = int(g_item["y"])
+            filters.append(
+                f"[{input_idx}:v]scale={sz}:{sz}:force_original_aspect_ratio=decrease,"
+                f"format=rgba,colorchannelmixer=aa={op:.4f}[cgif{g_idx}]"
+            )
+            next_v = f"vcgif{g_idx}"
+            filters.append(
+                f"[{cur_v}][cgif{g_idx}]overlay=x={gx}:y={gy}:eof_action=repeat:shortest=1[{next_v}]"
+            )
+            cur_v = next_v
+            input_idx += 1
+        applied_layers.append("corner_stickers")
+
+    # 6. 四向慢速循环移动签名（按 time_offset 保持跨分段连续轨迹）
+    if sig_asset is not None:
+        sig_png_path, sig_w, sig_h = sig_asset
+        x_expr, y_expr = build_four_way_signature_expr(
+            width,
+            height,
+            sig_w,
+            sig_h,
+            cycle_seconds=float(sig_cfg.get("cycle_seconds", 32.0)),
+            margin_ratio=float(sig_cfg.get("margin_ratio", 0.05)),
+            time_offset=time_offset,
+        )
+        cmd += ["-i", str(sig_png_path)]
+        filters.append(
+            f"[{cur_v}][{input_idx}:v]overlay=x='{x_expr}':y='{y_expr}':eof_action=repeat:shortest=0[vsig]"
+        )
+        cur_v = "vsig"
+        input_idx += 1
+        applied_layers.append("moving_signature")
+
+    # 7. 可选烧录纠错 ASS 字幕（默认关闭；开启时通过 fontsdir 强制使用仓库内置思源黑体）
+    if effective_burn and ass_path is not None:
+        filters.append(
+            f"[{cur_v}]subtitles=filename='{escape_filter_path(ass_path)}':"
+            f"fontsdir='{escape_filter_path(BUNDLED_FONTS_DIR)}'[vsub]"
+        )
+        cur_v = "vsub"
+        applied_layers.append("burn_subtitles")
+
+    # 8. 音频层：loudnorm + 可选循环 BGM 与 sidechaincompress 人声避让（ducking）
+    filters.append("[amain]loudnorm=I=-14:TP=-1.0:LRA=9,alimiter=limit=0.95:level=disabled[anorm]")
+    if resolved_bgm is not None:
+        bgm_vol = float(basic_cfg.get("bgm_volume", 0.14))
+        cmd += ["-stream_loop", "-1", "-i", str(resolved_bgm)]
+        fade_in = min(0.4, pass_duration * 0.2)
+        fade_out = min(0.8, pass_duration * 0.25)
+        fade_out_st = max(0.0, pass_duration - fade_out)
+        filters.append(
+            f"[{input_idx}:a]atrim=duration={pass_duration:.6f},asetpts=PTS-STARTPTS,"
+            f"aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"volume={bgm_vol:.4f},afade=t=in:st=0:d={fade_in:.3f},"
+            f"afade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}[bgm_raw]"
+        )
+        filters.append("[anorm]asplit=2[v_mix][v_sc]")
+        filters.append("[bgm_raw][v_sc]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=250[bgm_duck]")
+        filters.append("[v_mix][bgm_duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[aout]")
+        input_idx += 1
+        applied_layers.append("bgm_ducking")
+    else:
+        filters.append("[anorm]anull[aout]")
+
+    filter_args, filter_script = filter_complex_args(filters)
+    cmd += [
+        *filter_args,
+        "-map",
+        f"[{cur_v}]",
+        "-map",
+        "[aout]",
+    ]
+    if basic_cfg.get("strip_metadata", True):
+        cmd += ["-map_metadata", "-1", "-map_chapters", "-1"]
+        applied_layers.append("strip_metadata")
+
+    target_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cmd += [
+        "-c:v",
+        "libx264",
+        "-crf",
+        str(crf),
+        "-preset",
+        preset,
+        "-pix_fmt",
+        "yuv420p",
+        "-r",
+        f"{fps:.6f}",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(target_mp4),
+    ]
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        if res.returncode != 0:
+            raise RuntimeError(f"FFmpeg 渲染失败（{target_mp4.name}）：{res.stderr[-2000:]}")
+    finally:
+        if os.path.exists(filter_script):
+            os.unlink(filter_script)
+
+    return applied_layers
+
+
 def render_direct_publish(
     spans: list[VideoSpan],
     output_mp4: str | Path,
@@ -434,6 +789,8 @@ def render_direct_publish(
     bgm_path: str | Path | None = None,
     postprocess_root: str | Path | None = None,
     burn_subtitles: bool | None = None,
+    export_mode: str | None = None,
+    segments_dir: str | Path | None = None,
     dedup_config: dict[str, Any] | None = None,
     dedup_config_path: str | Path | None = None,
     dedup_snapshot: dict[str, Any] | None = None,
@@ -441,7 +798,7 @@ def render_direct_publish(
     crf: int = 18,
     preset: str = "fast",
 ) -> dict[str, Any]:
-    """一步式 FFmpeg 渲染直发成片 MP4（零二次重编码），同步导出 .srt 与 .txt。"""
+    """一步式 FFmpeg 渲染直发成片（支持仅分段 segments / 仅完整 merged / 两者 both），同步导出 .srt 与 .txt。"""
     if not spans:
         raise ValueError("没有可渲染的主轨片段")
 
@@ -469,8 +826,11 @@ def render_direct_publish(
         snapshot = build_dedup_snapshot(raw_cfg, rng=rng)
         effective_cfg = snapshot["effective_config"]
 
+    effective_export_mode = _normalize_export_mode(export_mode, default=str(effective_cfg.get("export_mode") or "segments"))
+    effective_cfg["export_mode"] = effective_export_mode
     effective_burn = bool(effective_cfg["burn_subtitles"]) if burn_subtitles is None else bool(burn_subtitles)
     effective_cfg["burn_subtitles"] = effective_burn
+
     selected_assets = snapshot["selected_assets"]
     pip_cfg = effective_cfg["pip"]
     sig_cfg = effective_cfg["moving_signature"]
@@ -484,7 +844,6 @@ def render_direct_publish(
     total_duration = max(sp.target_end for sp in spans)
 
     srt_path, txt_path = export_srt_and_txt(spans, out_path.parent, out_path.stem)
-    ass_path = write_ass_subtitles(spans, work_dir / "subtitles.ass", width=width, height=height) if effective_burn else None
 
     resolved_bgm: Path | None = None
     if basic_cfg.get("bgm_ducking", True):
@@ -493,111 +852,11 @@ def render_direct_publish(
         elif postprocess_root:
             resolved_bgm = find_library_bgm(postprocess_root)
 
-    ffmpeg_bin = subtitle_ffmpeg() if (effective_burn and ass_path is not None) else "ffmpeg"
-    cmd: list[str] = [ffmpeg_bin, "-hide_banner", "-y", "-v", "error"]
-    filters: list[str] = []
-    applied_layers: list[str] = []
-
-    input_idx = 0
-    # 1. 主轨输入与音画切片
-    for idx, sp in enumerate(spans):
-        raw_dur = max(0.05, sp.source_end - sp.source_start)
-        t_dur = max(0.05, sp.target_duration)
-        cmd += ["-ss", f"{sp.source_start:.6f}", "-t", f"{raw_dur:.6f}", "-i", sp.source_path]
-        vf = (
-            f"[{input_idx}:v]setpts=(PTS-STARTPTS)/{sp.speed:.6f},"
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
-            f"fps={fps:.6f},setsar=1,trim=duration={t_dur:.6f},setpts=PTS-STARTPTS[v{idx}]"
-        )
-        af = (
-            f"[{input_idx}:a]asetpts=PTS-STARTPTS,{_atempo_chain(sp.speed)},"
-            f"aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
-            f"apad,atrim=duration={t_dur:.6f},asetpts=PTS-STARTPTS[a{idx}]"
-        )
-        filters.extend([vf, af])
-        input_idx += 1
-
-    concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(len(spans)))
-    filters.append(f"{concat_inputs}concat=n={len(spans)}:v=1:a=1[vmain][amain]")
-    cur_v = "vmain"
-
-    # 2. 静音 B-Roll 覆画（仅替换目标区间画面，保留主口播音频）
     active_overlays = [ov for ov in sorted(overlays or [], key=lambda x: x.target_start) if ov.target_duration >= 0.1]
-    for ov_idx, ov in enumerate(active_overlays):
-        raw_dur = max(0.05, ov.source_end - ov.source_start)
-        t_dur = ov.target_duration
-        cmd += ["-ss", f"{ov.source_start:.6f}", "-t", f"{raw_dur:.6f}", "-i", ov.source_path]
-        ov_v = (
-            f"[{input_idx}:v]setpts=(PTS-STARTPTS)/{ov.speed:.6f},"
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},fps={fps:.6f},setsar=1,"
-            f"trim=duration={t_dur:.6f},setpts=PTS-STARTPTS+{ov.target_start:.6f}/TB[br{ov_idx}]"
-        )
-        next_v = f"vov{ov_idx}"
-        ov_blend = (
-            f"[{cur_v}][br{ov_idx}]overlay=x=0:y=0:"
-            f"enable='between(t,{ov.target_start:.6f},{ov.target_end:.6f})':"
-            f"eof_action=pass:repeatlast=0[{next_v}]"
-        )
-        filters.extend([ov_v, ov_blend])
-        cur_v = next_v
-        input_idx += 1
-
-    # 3. 基础去重（微缩放裁切 + 微调色）
     basic_vf = build_basic_dedup_filter(width, height, seed, basic_cfg)
-    if basic_vf:
-        filters.append(f"[{cur_v}]{basic_vf}[vdedup]")
-        cur_v = "vdedup"
-        if basic_cfg.get("micro_zoom", True):
-            applied_layers.append("micro_zoom")
-        if basic_cfg.get("micro_color", True):
-            applied_layers.append("micro_color")
 
-    # 4. 画中画随机叠加（1 张旋转图片 1% 滤色 + 1 个静音循环等长视频 1% 滤色）
-    blend_mode = str(pip_cfg.get("blend_mode") or "screen")
-    if pip_cfg.get("enabled", True):
-        pip_img = selected_assets.get("pip_image")
-        if pip_img and Path(pip_img).is_file():
-            diag = int(math.ceil(math.hypot(width, height))) + 4
-            if diag % 2:
-                diag += 1
-            rad_per_sec = math.radians(float(pip_cfg.get("image_rotate_deg_per_sec", 8.0)))
-            img_opacity = float(pip_cfg.get("image_opacity", 0.01))
-            cmd += ["-loop", "1", "-framerate", f"{fps:.6f}", "-t", f"{total_duration + 1.0:.6f}", "-i", str(pip_img)]
-            filters.append(f"[{cur_v}]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[base_pimg]")
-            filters.append(
-                f"[{input_idx}:v]scale={diag}:{diag}:force_original_aspect_ratio=increase,"
-                f"crop={diag}:{diag},"
-                f"rotate=a='t*{rad_per_sec:.6f}':ow={width}:oh={height}:c=black,"
-                f"fps={fps:.6f},format=yuv420p,setsar=1,"
-                f"trim=duration={total_duration + 0.5:.6f},setpts=PTS-STARTPTS[pip_img]"
-            )
-            filters.append(
-                f"[base_pimg][pip_img]blend=all_mode={blend_mode}:all_opacity={img_opacity:.4f}:shortest=1[vpip_img]"
-            )
-            cur_v = "vpip_img"
-            input_idx += 1
-            applied_layers.append("pip_image")
-
-        pip_vid = selected_assets.get("pip_video")
-        if pip_vid and Path(pip_vid).is_file():
-            vid_opacity = float(pip_cfg.get("video_opacity", 0.01))
-            cmd += ["-stream_loop", "-1", "-i", str(pip_vid)]
-            filters.append(f"[{cur_v}]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[base_pvid]")
-            filters.append(
-                f"[{input_idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},fps={fps:.6f},format=yuv420p,setsar=1,"
-                f"trim=duration={total_duration + 0.5:.6f},setpts=PTS-STARTPTS[pip_vid]"
-            )
-            filters.append(
-                f"[base_pvid][pip_vid]blend=all_mode={blend_mode}:all_opacity={vid_opacity:.4f}:shortest=1[vpip_vid]"
-            )
-            cur_v = "vpip_vid"
-            input_idx += 1
-            applied_layers.append("pip_video")
-
-    # 5. 四角露边贴纸（默认关；开启时支持文件夹或程序化零版权柔光星光兜底）
+    static_sticker_png: Path | None = None
+    anim_gifs: list[dict[str, Any]] = []
     if cs_cfg.get("enabled", False):
         static_sticker_png, anim_gifs = prepare_corner_sticker_overlays(
             width,
@@ -609,143 +868,134 @@ def render_direct_publish(
             random_rotate=bool(cs_cfg.get("random_rotate", True)),
             rng=rng,
         )
-        if static_sticker_png is not None and static_sticker_png.is_file():
-            cmd += ["-i", str(static_sticker_png)]
-            filters.append(
-                f"[{cur_v}][{input_idx}:v]overlay=x=0:y=0:eof_action=repeat:shortest=0[vstickers]"
-            )
-            cur_v = "vstickers"
-            input_idx += 1
-        for g_idx, g_item in enumerate(anim_gifs):
-            cmd += ["-ignore_loop", "0", "-i", g_item["path"]]
-            sz = int(g_item["size"])
-            op = float(g_item["opacity"])
-            gx = int(g_item["x"])
-            gy = int(g_item["y"])
-            filters.append(
-                f"[{input_idx}:v]scale={sz}:{sz}:force_original_aspect_ratio=decrease,"
-                f"format=rgba,colorchannelmixer=aa={op:.4f}[cgif{g_idx}]"
-            )
-            next_v = f"vcgif{g_idx}"
-            filters.append(
-                f"[{cur_v}][cgif{g_idx}]overlay=x={gx}:y={gy}:eof_action=repeat:shortest=1[{next_v}]"
-            )
-            cur_v = next_v
-            input_idx += 1
-        if static_sticker_png is not None or anim_gifs:
-            applied_layers.append("corner_stickers")
 
-    # 6. 四向慢速循环移动签名（强制使用仓库内置开源思源黑体预渲染透明 PNG）
-    sig_png_path: Path | None = None
+    sig_asset: tuple[Path, int, int] | None = None
     if sig_cfg.get("enabled", True):
-        sig_png_path, sig_w, sig_h = render_moving_signature_png(
+        sig_asset = render_moving_signature_png(
             str(sig_cfg.get("text") or "袁艺灵穿搭精选"),
             work_dir / "moving_signature.png",
             font_size=int(sig_cfg.get("font_size", 34)),
             opacity=float(sig_cfg.get("opacity", 0.10)),
             max_width=width,
         )
-        x_expr, y_expr = build_four_way_signature_expr(
-            width,
-            height,
-            sig_w,
-            sig_h,
-            cycle_seconds=float(sig_cfg.get("cycle_seconds", 32.0)),
-            margin_ratio=float(sig_cfg.get("margin_ratio", 0.05)),
+
+    want_merged = effective_export_mode in ("merged", "both")
+    want_segments = effective_export_mode in ("segments", "both")
+    applied_layers: list[str] = []
+    merged_ass_path: Path | None = None
+    rendered_mp4: str | None = None
+    rendered_seg_dir: str | None = None
+    rendered_segments: list[dict[str, Any]] = []
+
+    if want_merged:
+        if effective_burn:
+            merged_ass_path = write_ass_subtitles(spans, work_dir / "subtitles.ass", width=width, height=height)
+        applied_layers = _render_ffmpeg_pass(
+            spans,
+            active_overlays,
+            out_path,
+            width=width,
+            height=height,
+            fps=fps,
+            pass_duration=total_duration,
+            time_offset=0.0,
+            basic_vf=basic_vf,
+            basic_cfg=basic_cfg,
+            pip_cfg=pip_cfg,
+            selected_assets=selected_assets,
+            static_sticker_png=static_sticker_png,
+            anim_gifs=anim_gifs,
+            sig_cfg=sig_cfg,
+            sig_asset=sig_asset,
+            effective_burn=effective_burn,
+            ass_path=merged_ass_path,
+            resolved_bgm=resolved_bgm,
+            crf=crf,
+            preset=preset,
         )
-        cmd += ["-i", str(sig_png_path)]
-        filters.append(
-            f"[{cur_v}][{input_idx}:v]overlay=x='{x_expr}':y='{y_expr}':eof_action=repeat:shortest=0[vsig]"
+        rendered_mp4 = str(out_path)
+
+    if want_segments:
+        seg_dir = (
+            Path(segments_dir).expanduser().resolve()
+            if segments_dir is not None
+            else (out_path.parent / f"{out_path.stem}-分段")
         )
-        cur_v = "vsig"
-        input_idx += 1
-        applied_layers.append("moving_signature")
-
-    # 7. 可选烧录纠错 ASS 字幕（默认关闭；开启时通过 fontsdir 强制使用仓库内置思源黑体）
-    if effective_burn and ass_path is not None:
-        filters.append(
-            f"[{cur_v}]subtitles=filename='{escape_filter_path(ass_path)}':"
-            f"fontsdir='{escape_filter_path(BUNDLED_FONTS_DIR)}'[vsub]"
-        )
-        cur_v = "vsub"
-        applied_layers.append("burn_subtitles")
-
-    # 8. 音频层：loudnorm + 可选循环 BGM 与 sidechaincompress 人声避让（ducking）
-    filters.append("[amain]loudnorm=I=-14:TP=-1.0:LRA=9,alimiter=limit=0.95:level=disabled[anorm]")
-    if resolved_bgm is not None:
-        bgm_vol = float(basic_cfg.get("bgm_volume", 0.14))
-        cmd += ["-stream_loop", "-1", "-i", str(resolved_bgm)]
-        fade_in = min(0.4, total_duration * 0.2)
-        fade_out = min(0.8, total_duration * 0.25)
-        fade_out_st = max(0.0, total_duration - fade_out)
-        filters.append(
-            f"[{input_idx}:a]atrim=duration={total_duration:.6f},asetpts=PTS-STARTPTS,"
-            f"aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
-            f"volume={bgm_vol:.4f},afade=t=in:st=0:d={fade_in:.3f},"
-            f"afade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}[bgm_raw]"
-        )
-        filters.append("[anorm]asplit=2[v_mix][v_sc]")
-        filters.append("[bgm_raw][v_sc]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=250[bgm_duck]")
-        filters.append("[v_mix][bgm_duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[aout]")
-        input_idx += 1
-        applied_layers.append("bgm_ducking")
-    else:
-        filters.append("[anorm]anull[aout]")
-
-    filter_args, filter_script = filter_complex_args(filters)
-    cmd += [
-        *filter_args,
-        "-map",
-        f"[{cur_v}]",
-        "-map",
-        "[aout]",
-    ]
-    if basic_cfg.get("strip_metadata", True):
-        cmd += ["-map_metadata", "-1", "-map_chapters", "-1"]
-        applied_layers.append("strip_metadata")
-
-    cmd += [
-        "-c:v",
-        "libx264",
-        "-crf",
-        str(crf),
-        "-preset",
-        preset,
-        "-pix_fmt",
-        "yuv420p",
-        "-r",
-        f"{fps:.6f}",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        "-movflags",
-        "+faststart",
-        str(out_path),
-    ]
-
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
-        if res.returncode != 0:
-            raise RuntimeError(f"FFmpeg 渲染失败：{res.stderr[-2000:]}")
-    finally:
-        if os.path.exists(filter_script):
-            os.unlink(filter_script)
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        rendered_seg_dir = str(seg_dir)
+        cursor = 0.0
+        for idx, sp in enumerate(spans, start=1):
+            seg_dur = max(0.05, sp.target_duration)
+            time_offset = float(sp.target_start) if sp.target_end > sp.target_start else cursor
+            seg_overlays = _clip_overlays_for_span(sp, active_overlays)
+            seg_ass_path: Path | None = None
+            if effective_burn:
+                seg_ass_path = write_ass_subtitles(
+                    [_shift_span_for_local_ass(sp)],
+                    work_dir / f"subtitles_seg_{idx:02d}.ass",
+                    width=width,
+                    height=height,
+                )
+            seg_path = seg_dir / _segment_filename(idx, sp)
+            seg_layers = _render_ffmpeg_pass(
+                [sp],
+                seg_overlays,
+                seg_path,
+                width=width,
+                height=height,
+                fps=fps,
+                pass_duration=seg_dur,
+                time_offset=time_offset,
+                basic_vf=basic_vf,
+                basic_cfg=basic_cfg,
+                pip_cfg=pip_cfg,
+                selected_assets=selected_assets,
+                static_sticker_png=static_sticker_png,
+                anim_gifs=anim_gifs,
+                sig_cfg=sig_cfg,
+                sig_asset=sig_asset,
+                effective_burn=effective_burn,
+                ass_path=seg_ass_path,
+                resolved_bgm=resolved_bgm,
+                crf=crf,
+                preset=preset,
+            )
+            if not applied_layers:
+                applied_layers = seg_layers
+            seg_text = " ".join(to_simplified(c.display_text).strip() for c in sp.clauses if c.display_text).strip()
+            rendered_segments.append(
+                {
+                    "index": idx,
+                    "span_id": sp.span_id,
+                    "filename": seg_path.name,
+                    "path": str(seg_path),
+                    "source_path": sp.source_path,
+                    "source_start": round(sp.source_start, 3),
+                    "source_end": round(sp.source_end, 3),
+                    "target_start": round(time_offset, 3),
+                    "target_end": round(time_offset + seg_dur, 3),
+                    "duration_seconds": round(seg_dur, 3),
+                    "time_offset": round(time_offset, 3),
+                    "overlay_count": len(seg_overlays),
+                    "has_broll": bool(seg_overlays),
+                    "text": seg_text,
+                }
+            )
+            cursor = time_offset + seg_dur
 
     snapshot["applied_layers"] = list(applied_layers)
     return {
-        "output_mp4": str(out_path),
+        "export_mode": effective_export_mode,
+        "output_mp4": rendered_mp4,
+        "output_segments_dir": rendered_seg_dir,
+        "output_segments": rendered_segments,
         "output_srt": str(srt_path),
         "output_txt": str(txt_path),
-        "ass_path": str(ass_path) if ass_path else None,
+        "ass_path": str(merged_ass_path) if merged_ass_path else None,
         "burn_subtitles": effective_burn,
         "bgm_used": str(resolved_bgm) if resolved_bgm else None,
         "overlay_count": len(active_overlays),
-        "signature_png": str(sig_png_path) if sig_png_path else None,
+        "signature_png": str(sig_asset[0]) if sig_asset else None,
         "applied_dedup_layers": applied_layers,
         "dedup_snapshot": snapshot,
         "width": width,

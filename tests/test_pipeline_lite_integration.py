@@ -279,6 +279,54 @@ def test_runner_dispatch_and_succeed_for_draft_clean_and_direct_publish(tmp_path
     deliver_stage = [s for s in yellow_done["stages"] if s["stage_id"] == "deliver"][0]
     assert "黄灯拦截" in deliver_stage["message"]
 
+    # 5. direct_publish green light in segments-only mode (no merged MP4) exports segments folder cleanly
+    ws_seg = tmp_path / "ws_seg"
+    seg_dir = ws_seg / "分段测试-AI直发-分段"
+    seg_dir.mkdir(parents=True)
+    seg1 = seg_dir / "01_开场钩子.mp4"
+    seg2 = seg_dir / "02_面料细节.mp4"
+    seg1.write_bytes(b"\x00\x00\x00\x18ftypmp42seg1")
+    seg2.write_bytes(b"\x00\x00\x00\x18ftypmp42seg2")
+    seg_srt = ws_seg / "分段测试-AI直发.srt"
+    seg_txt = ws_seg / "分段测试-AI直发.txt"
+    seg_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n开场钩子\n", encoding="utf-8")
+    seg_txt.write_text("开场钩子\n", encoding="utf-8")
+    (ws_seg / "lite_result.json").write_text("{}", encoding="utf-8")
+    (ws_seg / "qc_gate.json").write_text(json.dumps({"status": "green", "score": 95}), encoding="utf-8")
+    j_seg_id = store.create_job(
+        title="分段测试", source_path=str(tmp_path / "s.mp4"),
+        workspace=str(ws_seg), pipeline_version="direct_publish", export_dir=str(export_dir),
+    )
+    runner._succeed(
+        j_seg_id, ws_seg,
+        {
+            "pipeline_version": "direct_publish",
+            "status": "succeeded",
+            "output_mp4": None,
+            "output_segments_dir": str(seg_dir),
+            "output_segments": [
+                {"index": 1, "filename": seg1.name, "path": str(seg1)},
+                {"index": 2, "filename": seg2.name, "path": str(seg2)},
+            ],
+            "output_srt": str(seg_srt),
+            "output_txt": str(seg_txt),
+            "quality_gate": {"status": "green", "score": 95},
+            "draft_info": {"draft_dir": str(tmp_path / "d_seg"), "draft_name": "分段测试-AI直发"},
+            "metadata": {"render": {"export_mode": "segments"}},
+        },
+        export_dir=str(export_dir), export_mode="segments", output_stem="分段测试",
+    )
+    seg_done = store.get_job(j_seg_id)
+    assert seg_done["status"] == "completed"
+    seg_stage = [s for s in seg_done["stages"] if s["stage_id"] == "deliver"][0]
+    assert "分段" in seg_stage["message"]
+    assert seg_stage["result"]["output_segments_count"] == 2
+    exported_seg_dir = export_dir / "分段测试-AI直发-分段"
+    assert (exported_seg_dir / "01_开场钩子.mp4").is_file()
+    assert (exported_seg_dir / "02_面料细节.mp4").is_file()
+    assert (exported_seg_dir / "分段测试-AI直发.srt").is_file()
+    assert (exported_seg_dir / "分段测试-AI直发.txt").is_file()
+
 
 def test_server_pipeline_lite_dedup_config_http_routes(tmp_path: Path) -> None:
     import threading
@@ -308,6 +356,7 @@ def test_server_pipeline_lite_dedup_config_http_routes(tmp_path: Path) -> None:
     try:
         # 1. GET 默认配置与开源字体信息
         got = call("GET", "/api/pipeline-lite/dedup-config")
+        assert got["config"]["export_mode"] == "segments"
         assert got["config"]["burn_subtitles"] is False
         assert got["config"]["moving_signature"]["text"] == "袁艺灵穿搭精选"
         assert got["font"]["family"] == "Noto Sans SC"
@@ -333,6 +382,7 @@ def test_server_pipeline_lite_dedup_config_http_routes(tmp_path: Path) -> None:
             "PUT",
             "/api/pipeline-lite/dedup-config",
             {
+                "export_mode": "both",
                 "burn_subtitles": False,
                 "pip": {"enabled": True, "folder": str(media_dir), "image_opacity": 0.015, "video_opacity": 0.01},
                 "moving_signature": {"enabled": True, "text": "专属品牌签名", "opacity": 0.12, "font_size": 36, "cycle_seconds": 28},
@@ -340,6 +390,7 @@ def test_server_pipeline_lite_dedup_config_http_routes(tmp_path: Path) -> None:
             },
         )
         assert saved["saved"] is True
+        assert saved["config"]["export_mode"] == "both"
         assert saved["config"]["moving_signature"]["text"] == "专属品牌签名"
         assert saved["config"]["corner_stickers"]["enabled"] is True
         assert (app.data_dir / "pipeline_lite_dedup.json").is_file()
@@ -347,6 +398,7 @@ def test_server_pipeline_lite_dedup_config_http_routes(tmp_path: Path) -> None:
         # 4. POST reset 恢复默认
         reset_res = call("POST", "/api/pipeline-lite/dedup-config/reset", {})
         assert reset_res["reset"] is True
+        assert reset_res["config"]["export_mode"] == "segments"
         assert reset_res["config"]["moving_signature"]["text"] == "袁艺灵穿搭精选"
         assert reset_res["config"]["corner_stickers"]["enabled"] is False
     finally:

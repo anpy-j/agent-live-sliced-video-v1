@@ -66,6 +66,7 @@ def run_lite_pipeline(
     align_audio: bool = True,
     bgm_path: str | Path | None = None,
     postprocess_root: str | Path | None = None,
+    export_mode: str | None = None,
     dedup_config: dict[str, Any] | None = None,
     dedup_config_path: str | Path | None = None,
     on_stage: StageCallback | None = None,
@@ -164,6 +165,8 @@ def run_lite_pipeline(
             else resolve_dedup_config_path(project_root=postprocess_root)
         )
         effective_dedup = load_dedup_config(cfg_path)
+    if export_mode is not None:
+        effective_dedup = normalize_dedup_config({**effective_dedup, "export_mode": export_mode})
     dedup_snapshot = build_dedup_snapshot(effective_dedup)
     dedup_snapshot_path = write_dedup_snapshot(ws, dedup_snapshot)
 
@@ -302,6 +305,8 @@ def run_lite_pipeline(
     )
     srt_path, txt_path = export_srt_and_txt(spans, ws, stem)
     output_mp4: str | None = None
+    output_segments_dir: str | None = None
+    output_segments: list[dict[str, Any]] = []
     render_meta: dict[str, Any] | None = None
 
     if gate.status == "green" or force_render:
@@ -311,13 +316,21 @@ def run_lite_pipeline(
             overlays=overlays,
             bgm_path=bgm_path,
             postprocess_root=postprocess_root,
+            export_mode=effective_dedup["export_mode"],
             dedup_snapshot=dedup_snapshot,
         )
         dedup_snapshot = render_meta.get("dedup_snapshot") or dedup_snapshot
         write_dedup_snapshot(ws, dedup_snapshot)
-        output_mp4 = render_meta["output_mp4"]
+        output_mp4 = render_meta.get("output_mp4")
+        output_segments_dir = render_meta.get("output_segments_dir")
+        output_segments = list(render_meta.get("output_segments") or [])
         final_status = "succeeded"
-        _emit(on_stage, "deliver", "done", f"绿灯直发完成：{output_mp4}")
+        if output_mp4 and output_segments:
+            _emit(on_stage, "deliver", "done", f"绿灯直发完成：{output_mp4} + {len(output_segments)} 个分段")
+        elif output_segments_dir:
+            _emit(on_stage, "deliver", "done", f"绿灯分段直发完成：{len(output_segments)} 个分段 → {output_segments_dir}")
+        else:
+            _emit(on_stage, "deliver", "done", f"绿灯直发完成：{output_mp4}")
     else:
         final_status = "yellow_blocked"
         warnings.append(f"质检门黄灯拦截（{gate.score} 分），已生成剪映草稿待人工复核，未放行直发 MP4")
@@ -338,6 +351,8 @@ def run_lite_pipeline(
         quality_gate=gate,
         draft_info=draft_info,
         output_mp4=output_mp4,
+        output_segments_dir=output_segments_dir,
+        output_segments=output_segments,
         output_srt=str(srt_path),
         output_txt=str(txt_path),
         qc_report_path=str(qc_path),

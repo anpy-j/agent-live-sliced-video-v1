@@ -359,7 +359,9 @@ def test_render_and_run_lite_pipeline_modes(tmp_path: Path):
     spans = [VideoSpan("A1", str(mp4), 0.0, 2.4, speed=1.0, target_start=0.0, target_end=2.4, clauses=[c0, c1])]
     overlays = [BRollOverlay("BR1", target_start=0.8, target_end=1.8, source_path=str(mp4), source_start=1.5, source_end=2.5, speed=1.0)]
 
-    rmeta = render_direct_publish(spans, tmp_path / "direct.mp4", overlays=overlays, bgm_path=bgm, preset="ultrafast")
+    rmeta = render_direct_publish(
+        spans, tmp_path / "direct.mp4", overlays=overlays, bgm_path=bgm, export_mode="merged", preset="ultrafast"
+    )
     out_mp4 = Path(rmeta["output_mp4"])
     assert out_mp4.is_file() and out_mp4.stat().st_size > 5000
     assert Path(rmeta["output_srt"]).is_file() and Path(rmeta["output_txt"]).is_file()
@@ -415,7 +417,9 @@ def test_render_and_run_lite_pipeline_modes(tmp_path: Path):
         bgm_path=bgm, align_audio=False,
     )
     assert res_green.status == "succeeded" and res_green.quality_gate and res_green.quality_gate.passed
-    assert res_green.output_mp4 and Path(res_green.output_mp4).is_file()
+    assert res_green.output_mp4 is None
+    assert res_green.output_segments_dir and Path(res_green.output_segments_dir).is_dir()
+    assert len(res_green.output_segments) == 1 and Path(res_green.output_segments[0]["path"]).is_file()
     assert res_green.cache_source == "s1_lite"
     assert len(res_green.overlays) == 1
 
@@ -709,7 +713,9 @@ def test_direct_publish_self_healing_loop_recovers_to_green(tmp_path: Path):
     assert res.metadata["self_heal"]["triggered"] is True
     assert res.metadata["self_heal"]["removed_clause_ids"] == [1]
     assert res.metadata["self_heal"]["healed_to_green"] is True
-    assert res.output_mp4 and Path(res.output_mp4).is_file()
+    assert res.output_mp4 is None
+    assert res.output_segments_dir and Path(res.output_segments_dir).is_dir()
+    assert res.output_segments and all(Path(s["path"]).is_file() for s in res.output_segments)
     final_ids = [c.id for sp in res.spans for c in sp.clauses]
     assert final_ids == [0, 2]
     assert (tmp_path / "ws_heal" / "dedup_snapshot.json").is_file()
@@ -921,6 +927,7 @@ def test_render_direct_publish_phase2_ffmpeg_e2e_and_no_yahei(tmp_path: Path):
         spans,
         tmp_path / "phase2_direct.mp4",
         bgm_path=bgm_wav,
+        export_mode="merged",
         dedup_config=dedup_cfg,
         preset="ultrafast",
     )
@@ -951,6 +958,7 @@ def test_render_direct_publish_phase2_ffmpeg_e2e_and_no_yahei(tmp_path: Path):
     rmeta_sub = render_direct_publish(
         spans,
         tmp_path / "phase2_with_sub.mp4",
+        export_mode="merged",
         dedup_config={**dedup_cfg, "burn_subtitles": True},
         preset="ultrafast",
     )
@@ -958,4 +966,86 @@ def test_render_direct_publish_phase2_ffmpeg_e2e_and_no_yahei(tmp_path: Path):
     assert rmeta_sub["burn_subtitles"] is True and rmeta_sub["ass_path"] is not None
     ass_content = Path(rmeta_sub["ass_path"]).read_text(encoding="utf-8-sig")
     assert "Noto Sans SC" in ass_content and "Microsoft YaHei" not in ass_content
+
+
+# 16. 真实 FFmpeg 分段渲染单测（默认仅分段 segments + B-Roll + 连续签名偏移 + both 模式）
+def test_render_direct_publish_segments_mode_ffmpeg_e2e(tmp_path: Path):
+    import numpy as np
+    from PIL import Image
+    from agent_video.pipeline_lite.render import build_four_way_signature_expr
+
+    src_mp4 = _make_test_mp4(tmp_path / "seg_src.mp4", duration_s=4.5, size="360x640")
+    bgm_wav = _make_wav(tmp_path / "seg_bgm.wav", duration_s=2.0)
+    pip_dir = tmp_path / "seg_pip"
+    pip_dir.mkdir()
+    Image.fromarray(np.random.randint(80, 200, (240, 240, 3), dtype=np.uint8)).save(pip_dir / "bg.png")
+
+    c0 = LiteClause(id=0, start=0.0, end=1.4, text="开场显瘦版型太绝了", source_path=str(src_mp4), source_start=0.0, source_end=1.4, target_start=0.0, target_end=1.4)
+    c1 = LiteClause(id=1, start=2.0, end=3.6, text="真丝面料上身超舒适", source_path=str(src_mp4), source_start=2.0, source_end=3.6, target_start=1.4, target_end=3.0)
+    spans = [
+        VideoSpan("A1", str(src_mp4), 0.0, 1.4, speed=1.0, target_start=0.0, target_end=1.4, clauses=[c0]),
+        VideoSpan("A2", str(src_mp4), 2.0, 3.6, speed=1.0, target_start=1.4, target_end=3.0, clauses=[c1]),
+    ]
+    overlays = [
+        BRollOverlay("BR1", target_start=1.6, target_end=2.7, source_path=str(src_mp4), source_start=0.5, source_end=1.6, speed=1.0)
+    ]
+
+    # 16a. 验证四向移动签名时间偏移表达式连续性
+    x0, y0 = build_four_way_signature_expr(360, 640, 120, 40, cycle_seconds=32.0, time_offset=0.0)
+    x1, y1 = build_four_way_signature_expr(360, 640, 120, 40, cycle_seconds=32.0, time_offset=1.4)
+    assert "(t+1.4000)" in x1 and "(t+1.4000)" in y1 and "(t+" not in x0
+
+    # 16b. 默认 export_mode="segments"：仅输出编号分段 MP4 到 <片名>-AI直发-分段/，不生成完整合并版
+    merged_placeholder = tmp_path / "样片-AI直发.mp4"
+    rmeta = render_direct_publish(
+        spans,
+        merged_placeholder,
+        overlays=overlays,
+        bgm_path=bgm_wav,
+        dedup_config={"pip": {"enabled": True, "folder": str(pip_dir)}},
+        preset="ultrafast",
+    )
+    assert rmeta["export_mode"] == "segments"
+    assert rmeta["output_mp4"] is None
+    assert not merged_placeholder.exists()
+    assert rmeta["burn_subtitles"] is False and rmeta["ass_path"] is None
+    seg_dir = Path(rmeta["output_segments_dir"])
+    assert seg_dir.is_dir() and seg_dir.name == "样片-AI直发-分段"
+    segs = rmeta["output_segments"]
+    assert len(segs) == 2
+    assert segs[0]["filename"].startswith("01_") and segs[1]["filename"].startswith("02_")
+    assert segs[0]["time_offset"] == 0.0 and abs(segs[1]["time_offset"] - 1.4) < 1e-3
+    assert segs[0]["has_broll"] is False and segs[1]["has_broll"] is True and segs[1]["overlay_count"] == 1
+    assert "moving_signature" in rmeta["applied_dedup_layers"]
+    assert "pip_image" in rmeta["applied_dedup_layers"]
+
+    # ffprobe 逐段验证可播放性、音视频流与准确时长
+    for seg, expected_dur in zip(segs, (1.4, 1.6)):
+        p = Path(seg["path"])
+        assert p.is_file() and p.stat().st_size > 4000
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=duration",
+                "-of", "json", str(p),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        pdata = json.loads(probe.stdout)
+        codecs = {s.get("codec_type") for s in pdata.get("streams") or []}
+        assert {"video", "audio"}.issubset(codecs)
+        dur = float(pdata["format"]["duration"])
+        assert abs(dur - expected_dur) < 0.25, f"{p.name} 时长异常: {dur} vs {expected_dur}"
+
+    # 16c. export_mode="both"：同时输出完整合并版与分段目录
+    both_out = tmp_path / "双出样片-AI直发.mp4"
+    rmeta_both = render_direct_publish(
+        spans,
+        both_out,
+        overlays=overlays,
+        export_mode="both",
+        preset="ultrafast",
+    )
+    assert rmeta_both["export_mode"] == "both"
+    assert rmeta_both["output_mp4"] == str(both_out.resolve()) and both_out.is_file()
+    assert Path(rmeta_both["output_segments_dir"]).is_dir() and len(rmeta_both["output_segments"]) == 2
 

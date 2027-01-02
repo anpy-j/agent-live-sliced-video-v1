@@ -259,7 +259,7 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
             )
             manifest = lite_result.to_dict()
             manifest["pipeline_version"] = pipeline_version
-            manifest["output"] = lite_result.output_mp4 or ""
+            manifest["output"] = lite_result.output_mp4 or lite_result.output_segments_dir or ""
         elif pipeline_version == "pro_cut":
             from .pipeline_pro_cut.run import run_pipeline as run_pro_cut, run_pipeline_stage as stage_pro_cut
             kwargs = dict(target_seconds=target_seconds, product_name=product_name,
@@ -842,10 +842,13 @@ class JobRunner:
             if only_stage and job.get("pipeline_version") not in LITE_VERSIONS:
                 self._succeed_stage(job_id, workspace, only_stage, manifest, job)
             else:
-                effective_export_mode = (
-                    "merge" if job.get("pipeline_version") in {"clean_cut", *LITE_VERSIONS}
-                    else str(job.get("export_mode") or "merge")
-                )
+                if job.get("pipeline_version") in LITE_VERSIONS:
+                    render_info = (manifest.get("metadata") or {}).get("render") or {}
+                    effective_export_mode = str(render_info.get("export_mode") or "segments")
+                elif job.get("pipeline_version") == "clean_cut":
+                    effective_export_mode = "merge"
+                else:
+                    effective_export_mode = str(job.get("export_mode") or "merge")
                 self._succeed(job_id, workspace, manifest, export_dir=job.get("export_dir"),
                               export_mode=effective_export_mode,
                               output_stem=output_stem, media=str(source))
@@ -1048,27 +1051,79 @@ class JobRunner:
         folder.mkdir(parents=True, exist_ok=True)
         pipeline_version = manifest.get("pipeline_version")
         if pipeline_version in LITE_VERSIONS:
-            raw_mp4 = manifest.get("output_mp4") or manifest.get("output") or ""
+            exported_files: list[Path] = []
+            raw_mp4 = manifest.get("output_mp4") or ""
+            if not raw_mp4:
+                legacy_out = str(manifest.get("output") or "")
+                if legacy_out.lower().endswith(".mp4"):
+                    raw_mp4 = legacy_out
             mp4_path = Path(str(raw_mp4)) if raw_mp4 else None
             if mp4_path and not mp4_path.is_absolute():
                 mp4_path = workspace / mp4_path
-            if not mp4_path or not mp4_path.is_file():
-                # draft_clean 或黄灯拦截无 MP4 时，优雅跳过导出，绝不报错
-                return []
-            target_video = self._export_video(mp4_path, export_dir, stem=output_stem or mp4_path.stem)
-            exported_files = [target_video]
-            for key, suffix in (("output_srt", ".srt"), ("output_txt", ".txt")):
-                raw_sidecar = manifest.get(key)
-                if not raw_sidecar:
+            has_merged = bool(mp4_path and mp4_path.is_file())
+
+            if has_merged and mp4_path is not None:
+                target_video = self._export_video(mp4_path, export_dir, stem=output_stem or mp4_path.stem)
+                exported_files.append(target_video)
+                for key, suffix in (("output_srt", ".srt"), ("output_txt", ".txt")):
+                    raw_sidecar = manifest.get(key)
+                    if not raw_sidecar:
+                        continue
+                    src_file = Path(str(raw_sidecar))
+                    if not src_file.is_absolute():
+                        src_file = workspace / src_file
+                    if src_file.is_file():
+                        dest_file = target_video.with_suffix(suffix)
+                        if not dest_file.exists():
+                            shutil.copy2(src_file, dest_file)
+                            exported_files.append(dest_file)
+
+            seg_files: list[Path] = []
+            for seg_item in manifest.get("output_segments") or []:
+                raw_seg = seg_item.get("path") if isinstance(seg_item, dict) else seg_item
+                if not raw_seg:
                     continue
-                src_file = Path(str(raw_sidecar))
-                if not src_file.is_absolute():
-                    src_file = workspace / src_file
-                if src_file.is_file():
-                    dest_file = target_video.with_suffix(suffix)
-                    if not dest_file.exists():
-                        shutil.copy2(src_file, dest_file)
-                        exported_files.append(dest_file)
+                seg_p = Path(str(raw_seg))
+                if not seg_p.is_absolute():
+                    seg_p = workspace / seg_p
+                if seg_p.is_file():
+                    seg_files.append(seg_p)
+            raw_seg_dir = manifest.get("output_segments_dir") or ""
+            seg_dir_path = Path(str(raw_seg_dir)) if raw_seg_dir else None
+            if seg_dir_path and not seg_dir_path.is_absolute():
+                seg_dir_path = workspace / seg_dir_path
+            if not seg_files and seg_dir_path and seg_dir_path.is_dir():
+                seg_files = sorted(seg_dir_path.glob("*.mp4"))
+
+            if seg_files:
+                seg_folder_name = (
+                    seg_dir_path.name
+                    if seg_dir_path is not None and seg_dir_path.name
+                    else f"{output_stem or 'AI直发'}-分段"
+                )
+                dest_seg_dir = Path(next_available_dir(str(folder), seg_folder_name))
+                dest_seg_dir.mkdir(parents=True, exist_ok=True)
+                for seg_src in seg_files:
+                    if job_id and job_id in self._cancelled:
+                        raise JobCancelled()
+                    dest_seg = dest_seg_dir / seg_src.name
+                    shutil.copy2(seg_src, dest_seg)
+                    exported_files.append(dest_seg)
+                if not has_merged:
+                    for key in ("output_srt", "output_txt"):
+                        raw_sidecar = manifest.get(key)
+                        if not raw_sidecar:
+                            continue
+                        src_file = Path(str(raw_sidecar))
+                        if not src_file.is_absolute():
+                            src_file = workspace / src_file
+                        if src_file.is_file():
+                            dest_file = dest_seg_dir / src_file.name
+                            if not dest_file.exists():
+                                shutil.copy2(src_file, dest_file)
+                                exported_files.append(dest_file)
+
+            # draft_clean 或黄灯拦截无成片/分段时，优雅跳过导出，绝不报错
             return exported_files
         is_clean_cut = pipeline_version == "clean_cut"
         if export_mode == "segments" and not is_clean_cut:
@@ -1155,17 +1210,32 @@ class JobRunner:
                     job_id, final_stage, "text", f"口播文案 · {txt_path.name}",
                     txt_path, "text/plain; charset=utf-8",
                 )
-            mp4_raw = manifest.get("output_mp4") or manifest.get("output")
+            mp4_raw = manifest.get("output_mp4") or ""
+            if not mp4_raw:
+                legacy_out = str(manifest.get("output") or "")
+                if legacy_out.lower().endswith(".mp4"):
+                    mp4_raw = legacy_out
             if mp4_raw and Path(str(mp4_raw)).is_file():
                 mp4_path = Path(str(mp4_raw))
                 self.store.add_artifact(
                     job_id, final_stage, "video", f"直发成片 · {mp4_path.name}",
                     mp4_path, "video/mp4",
                 )
+            seg_items = list(manifest.get("output_segments") or [])
+            for seg_item in seg_items:
+                raw_seg = seg_item.get("path") if isinstance(seg_item, dict) else seg_item
+                if raw_seg and Path(str(raw_seg)).is_file():
+                    seg_path = Path(str(raw_seg))
+                    self.store.add_artifact(
+                        job_id, final_stage, "video", f"直发分段 · {seg_path.name}",
+                        seg_path, "video/mp4",
+                    )
             if export_dir:
+                render_meta = (manifest.get("metadata") or {}).get("render") or {}
+                lite_export_mode = str(render_meta.get("export_mode") or export_mode or "segments")
                 try:
                     exported = self._export_outputs(
-                        workspace, manifest, export_dir, "merge", output_stem, media, job_id=job_id
+                        workspace, manifest, export_dir, lite_export_mode, output_stem, media, job_id=job_id
                     )
                 except JobCancelled:
                     self._finish(job_id, "cancelled", "任务已取消")
@@ -1201,10 +1271,17 @@ class JobRunner:
                 return
             draft_info = manifest.get("draft_info") or {}
             gate = manifest.get("quality_gate") or {}
+            render_meta = (manifest.get("metadata") or {}).get("render") or {}
+            seg_dir_raw = manifest.get("output_segments_dir")
             if pipeline_version == "draft_clean":
                 done_msg = f"剪映去杂底稿已生成：{draft_info.get('draft_name') or output_stem or ''}"
+            elif manifest.get("output_mp4") and seg_items:
+                done_msg = f"绿灯直发完成：{Path(str(manifest['output_mp4'])).name} + {len(seg_items)} 个分段"
             elif manifest.get("output_mp4"):
                 done_msg = f"绿灯直发完成：{Path(str(manifest['output_mp4'])).name}"
+            elif seg_items or (seg_dir_raw and Path(str(seg_dir_raw)).is_dir()):
+                seg_name = Path(str(seg_dir_raw)).name if seg_dir_raw else "分段目录"
+                done_msg = f"绿灯分段直发完成：{len(seg_items)} 个分段（{seg_name}）"
             else:
                 done_msg = f"黄灯拦截（{gate.get('score', '-')} 分）：已落剪映草稿待人工复核"
             self.store.stage_done(
@@ -1213,9 +1290,12 @@ class JobRunner:
                 done_msg,
                 result={
                     "status": manifest.get("status"),
+                    "export_mode": render_meta.get("export_mode"),
                     "draft_dir": draft_info.get("draft_dir"),
                     "draft_name": draft_info.get("draft_name"),
                     "output_mp4": manifest.get("output_mp4"),
+                    "output_segments_dir": seg_dir_raw,
+                    "output_segments_count": len(seg_items),
                     "qc_status": gate.get("status") if isinstance(gate, dict) else None,
                     "qc_score": gate.get("score") if isinstance(gate, dict) else None,
                 },
@@ -1336,10 +1416,11 @@ class JobRunner:
             self._finish(job_id, "cancelled", "任务已取消")
             return
         if job.get("pipeline_version") in LITE_VERSIONS:
+            render_info = (result.get("metadata") or {}).get("render") or {}
             self._succeed(
                 job_id, workspace, result,
                 export_dir=job.get("export_dir"),
-                export_mode="merge",
+                export_mode=str(render_info.get("export_mode") or "segments"),
                 output_stem=str(job.get("title") or "").strip() or None,
                 media=str(job.get("source_path") or ""),
             )

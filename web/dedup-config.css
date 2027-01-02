@@ -462,3 +462,69 @@
   color: var(--text-2);
   word-break: break-all;
 }
+
+.dedup-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .dedup-mode-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.dedup-mode-option {
+  position: relative;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--edge-soft);
+  background: var(--glass-sunk);
+  cursor: pointer;
+  transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+}
+
+.dedup-mode-option:hover {
+  border-color: var(--edge-strong);
+}
+
+.dedup-mode-option.is-active,
+.dedup-mode-option:has(input:checked) {
+  border-color: rgba(95, 240, 214, 0.62);
+  background: rgba(95, 240, 214, 0.08);
+  box-shadow: 0 0 0 1px rgba(95, 240, 214, 0.2);
+}
+
+.dedup-mode-option input[type="radio"] {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.dedup-mode-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dedup-mode-head b {
+  font-size: 14px;
+  color: var(--text-1);
+}
+
+.dedup-mode-option small {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.dedup-mode-option code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--jade);
+}

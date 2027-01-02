@@ -96,7 +96,9 @@
 
   function buildFormPayload(root) {
     const q = (sel) => root.querySelector(sel);
+    const checkedMode = q('input[name="dcExportMode"]:checked')?.value || 'segments';
     return {
+      export_mode: checkedMode,
       burn_subtitles: Boolean(q('#dcBurnSubtitles')?.checked),
       pip: {
         enabled: Boolean(q('#dcPipEnabled')?.checked),
@@ -133,12 +135,26 @@
     };
   }
 
+  function syncExportModeCards(root) {
+    root.querySelectorAll('.dedup-mode-option').forEach((card) => {
+      const radio = card.querySelector('input[type="radio"]');
+      card.classList.toggle('is-active', Boolean(radio?.checked));
+    });
+  }
+
   function applyConfigToForm(root, cfg) {
     const q = (sel) => root.querySelector(sel);
     const pip = cfg.pip || {};
     const sig = cfg.moving_signature || {};
     const cs = cfg.corner_stickers || {};
     const basic = cfg.basic_dedup || {};
+
+    let mode = String(cfg.export_mode || 'segments').toLowerCase();
+    if (mode === 'merge') mode = 'merged';
+    if (!['segments', 'merged', 'both'].includes(mode)) mode = 'segments';
+    const modeRadio = q(`input[name="dcExportMode"][value="${mode}"]`);
+    if (modeRadio) modeRadio.checked = true;
+    syncExportModeCards(root);
 
     q('#dcPipEnabled').checked = pip.enabled !== false;
     q('#dcPipFolder').value = pip.folder || '';
@@ -192,6 +208,47 @@
         </header>
 
         <div class="dedup-grid">
+          <!-- 顶部卡片：输出模式 -->
+          <section class="dedup-card is-full" data-accent="jade">
+            <div class="dedup-card-head">
+              <div class="dedup-card-title">
+                <span class="dedup-card-index">出片</span>
+                <div>
+                  <h2>输出模式</h2>
+                  <small>控制 AI 直发成片绿灯放行后的 MP4 输出形态（剪映 3 轨草稿、SRT 字幕与 TXT 文案始终同步生成）</small>
+                </div>
+              </div>
+              <span class="dedup-chip jade">默认仅分段</span>
+            </div>
+
+            <div class="dedup-mode-grid" role="radiogroup" aria-label="AI 直发成片输出模式">
+              <label class="dedup-mode-option" data-mode="segments">
+                <input type="radio" name="dcExportMode" value="segments">
+                <div class="dedup-mode-head">
+                  <b>仅分段（默认）</b>
+                  <span class="dedup-chip jade">推荐</span>
+                </div>
+                <small>仅渲染按顺序编号的独立分段 MP4 到 <code>&lt;片名&gt;-AI直发-分段/</code>（如 <code>01_xxx.mp4</code>），不生成完整合并版；保留原声/B-Roll/去重效果，移动签名跨分段连续移动。</small>
+              </label>
+
+              <label class="dedup-mode-option" data-mode="merged">
+                <input type="radio" name="dcExportMode" value="merged">
+                <div class="dedup-mode-head">
+                  <b>完整合并</b>
+                </div>
+                <small>只输出一条完整合并的直发成片 <code>&lt;片名&gt;-AI直发.mp4</code>，不拆分独立分段视频。</small>
+              </label>
+
+              <label class="dedup-mode-option" data-mode="both">
+                <input type="radio" name="dcExportMode" value="both">
+                <div class="dedup-mode-head">
+                  <b>两者都出</b>
+                </div>
+                <small>同时渲染完整合并 MP4 与按顺序编号的独立分段文件夹，方便直发与剪映二创兼得。</small>
+              </label>
+            </div>
+          </section>
+
           <!-- 卡片 1：画中画（文件夹随机组合） -->
           <section class="dedup-card" data-accent="jade">
             <div class="dedup-card-head">
@@ -506,7 +563,12 @@
     }
 
     root.addEventListener('input', () => setDirty(true));
-    root.addEventListener('change', () => setDirty(true));
+    root.addEventListener('change', (ev) => {
+      if (ev.target && ev.target.name === 'dcExportMode') {
+        syncExportModeCards(root);
+      }
+      setDirty(true);
+    });
 
     root.querySelector('#dcPipScanBtn').addEventListener('click', () => runScan('pip'));
     root.querySelector('#dcStickersScanBtn').addEventListener('click', () => runScan('stickers'));
