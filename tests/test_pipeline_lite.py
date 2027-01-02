@@ -1819,5 +1819,49 @@ def test_phase31_phone_gate_remap_hd_guard_and_per_slot_color_matching(tmp_path:
     )
     assert len(remapped_ok) == 1 and remapped_ok[0].b_candidate_id == "B3"
 
+    # 23d. 精准场景直击问句 Hook 与繁转简兼容（如繁体「要參加公司年會嗎姐妹們」）
+    trad_scene_clauses = [
+        LiteClause(id=165, start=10.0, end=12.2, text="要參加公司年會嗎姐妹們", target_start=0.0, target_end=2.2),
+        LiteClause(id=166, start=12.2, end=14.3, text="要參加一些大型的商務場合嗎", target_start=2.2, target_end=4.3),
+    ]
+    seen_story_prompts: list[str] = []
+
+    def mock_scene_story(prompt: str, schema: dict):
+        seen_story_prompts.append(prompt)
+        return {
+            "main_product": "里约艺术连衣裙",
+            "sections": [{"role": "hook", "ids": [165, 166]}],
+            "ordered_ids": [165, 166],
+        }
+
+    sres = run_semantic_story(trad_scene_clauses, llm_fn=mock_scene_story)
+    assert seen_story_prompts and "精准场景直击问句" in seen_story_prompts[0]
+    assert "要参加公司年会吗姐妹们" in seen_story_prompts[0]
+    assert "要参加一些大型的商务场合吗" in seen_story_prompts[0]
+    assert [(c.start, c.end) for c in sres["selected_clauses"]] == [(10.0, 12.2), (12.2, 14.3)]
+
+    seen_gate_prompts: list[str] = []
+
+    def mock_scene_gate(prompt: str, schema: dict):
+        seen_gate_prompts.append(prompt)
+        return {
+            "score": 92,
+            "hook_ok": True,
+            "structure_flow_ok": True,
+            "single_product_ok": True,
+            "fluency_ok": True,
+            "compliance_ok": True,
+            "blockers": [],
+            "blocker_clause_ids": [],
+            "revision_advice": "",
+            "warnings": [],
+        }
+
+    gres = evaluate_publish_gate(sres["selected_clauses"], main_product="里约艺术连衣裙", llm_fn=mock_scene_gate)
+    assert gres.passed and gres.status == "green"
+    assert seen_gate_prompts and "精准场景直击问句" in seen_gate_prompts[0]
+    assert "要参加公司年会吗姐妹们" in seen_gate_prompts[0]
+
+
 
 
