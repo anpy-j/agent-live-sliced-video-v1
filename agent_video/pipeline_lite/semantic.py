@@ -38,10 +38,38 @@ _HARD_DROP_KEYWORDS = (
 )
 DEFAULT_CLEAN_BATCH_SIZE = 240
 DEFAULT_CLEAN_WORKERS = 3
-STORY_TWO_STAGE_MIN_CLAUSES = 260
-STORY_TWO_STAGE_MIN_CHARS = 9000
+STORY_TWO_STAGE_MIN_CLAUSES = 450
+STORY_TWO_STAGE_MIN_CHARS = 16000
 STORY_DISTILL_BATCH_SIZE = 200
 STORY_DISTILL_WORKERS = 3
+
+# 女装高频明确 ASR 同音错词表（仅做语义理解提示与字幕纠错，绝不修改任何时间戳）
+_FASHION_ASR_HOMOPHONE_MAP: tuple[tuple[str, str], ...] = (
+    ("穿进装备", "穿进专柜"),
+    ("进装备", "进专柜"),
+    ("装备毫无压力", "专柜毫无压力"),
+    ("装备无压力", "专柜无压力"),
+    ("30公米", "30姆米"),
+    ("三十公米", "三十姆米"),
+    ("22公米", "22姆米"),
+    ("19公米", "19姆米"),
+    ("秤衫", "衬衫"),
+    ("无绣", "无袖"),
+    ("雷丝", "蕾丝"),
+    ("鱼皮半裙", "鱼尾半裙"),
+    ("鱼皮裙", "鱼尾裙"),
+    ("末兰底", "莫兰迪"),
+    ("金房羊毛", "精纺羊毛"),
+)
+
+
+def normalize_fashion_asr_homophones(text: str) -> str:
+    """修正女装领域高置信度 ASR 同音错词（不改语序与时间戳，用于编导语义理解与字幕校对兜底）。"""
+    out = _to_simplified(str(text or ""))
+    for wrong, right in _FASHION_ASR_HOMOPHONE_MAP:
+        if wrong in out:
+            out = out.replace(wrong, right)
+    return out
 
 CLEAN_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -260,8 +288,11 @@ def _format_clause_lines(
         grp = f" [句组S{c.split_from}]" if c.split_from is not None else ""
         hk = " [王炸Hook候选]" if c.id in hooks else ""
         dur = max(0.0, c.end - c.start)
+        simp_txt = _to_simplified(c.display_text)
+        norm_txt = normalize_fashion_asr_homophones(simp_txt)
+        asr_hint = f" [ASR同音参考:{norm_txt}]" if norm_txt != simp_txt else ""
         lines.append(
-            f"[{c.id}] ({c.start:.1f}s-{c.end:.1f}s, {dur:.1f}s){grp}{hk} {_to_simplified(c.display_text)}"
+            f"[{c.id}] ({c.start:.1f}s-{c.end:.1f}s, {dur:.1f}s){grp}{hk} {simp_txt}{asr_hint}"
         )
     return "\n".join(lines)
 
@@ -505,11 +536,11 @@ def _build_distill_prompt(batch: list[LiteClause], *, product_hint: str, batch_i
         f"{hint_line}"
         "本阶段目标：从长直播口播片段中快速提纯高价值带货句，彻底解决长上下文淹没问题，为下一阶段【抖音女装爆款五幕结构重排】准备高密度精华候选池。\n"
         "【请严格完成两件事】\n"
-        "1. hook_ids（必须专门捞出并全部保留本块内所有王炸 Hook 候选句，宁可多留几句给总编导挑，绝不能漏掉金句）：\n"
-        "   - 情绪氛围定调句（一秒种草高级感、显贵、法式/老钱/千金氛围）；\n"
+        "1. hook_ids（必须专门捞出并全部保留本块内所有王炸 Hook 候选句，宁可多留几句给总编导挑，绝不能漏掉任何金句）：\n"
+        "   - 高情绪氛围定调与强场景切入句（一秒种草高级感、显贵、法式/老钱/千金氛围，或「要参加公司年会/商务场合/聚会吗」这类高共鸣场景提问开场）；\n"
         "   - 痛点反差击穿句（直击女生担心的显胖/扎/透/显老/鼓包/显壮并瞬间反转）；\n"
         "   - 显瘦显腿长/视觉实证句（如「1米8大长腿」「穿完薄一圈」「腰细一截」等具象画面冲击）；\n"
-        "   - 高端工艺/专柜级背书句（如「穿进专柜毫无压力」「如果蕾丝有等级给到夯」等硬核信任钩子）。\n"
+        "   - 高端工艺/专柜级背书句（如「穿进专柜毫无压力」「如果蕾丝有等级给到夯」「这不是普通的蕾丝衬衫它是丝绒蕾丝」等硬核信任钩子；注意结合 [ASR同音参考:...] 识别被语音错识的专柜/面料金句，绝不漏捞！）。\n"
         "2. keep_ids（本块内所有高价值主品带货句，按原顺序返回 id）：\n"
         "   - 痛点解决、面料材质与版型核心卖点、工艺细节实证、上身效果佐证、多场景穿搭（单穿/叠穿/季节）与配色区分、干脆温暖的情绪收尾。\n"
         "【坚决踢除】\n"
@@ -846,7 +877,7 @@ def proofread_subtitles(
     lines = "\n".join(f"[{c.id}] {simplified_inputs[c.id]}" for c in selected_clauses)
     prompt = (
         f"你是女装短视频字幕校对员（当前主品：{product_name or '女装'}）。\n"
-        "请只修正下列字幕中明显的语音识别同音错别字（例如：销保→削薄、壁龙→壁笼、裸口→罗纹、雷丝→蕾丝、插件→插肩、金房→精纺、末兰底→莫兰迪）。\n"
+        "请只修正下列字幕中明显的语音识别同音错别字（例如：穿进装备→穿进专柜、30公米→30姆米、秤衫→衬衫、无绣→无袖、雷丝→蕾丝、鱼皮半裙→鱼尾半裙、销保→削薄、壁龙→壁笼、裸口→罗纹、插件→插肩、金房→精纺、末兰底→莫兰迪）。\n"
         "所有输出必须为规范简体中文。\n"
         "【严禁】改写口语原意、润色句式、改变词序或增删句子！没有错字的条目不要输出。\n\n"
         f"字幕列表：\n{lines}"
@@ -873,9 +904,10 @@ def proofread_subtitles(
         clause.corrected_text = corrected
         applied[cid] = corrected
 
-    # 校对后统一兜底：确保每条最终 display_text 为 100% 简体中文
+    # 校对后统一兜底：确保 100% 简体中文 + 修正高置信度女装高频 ASR 同音错词（绝不修改时间戳）
     for c in selected_clauses:
-        final_simp = _to_simplified(c.display_text).strip()
+        final_simp = normalize_fashion_asr_homophones(c.display_text).strip()
         if final_simp and final_simp != c.display_text:
             c.corrected_text = final_simp
+            applied[c.id] = final_simp
     return applied

@@ -26,7 +26,12 @@ from .models import (
 from .publish_gate import evaluate_publish_gate, run_deterministic_gate
 from .render import export_srt_and_txt, render_direct_publish
 from .semantic import LlmJsonFn, proofread_subtitles, run_semantic_clean, run_semantic_story
-from .vision_broll import VisionFn, plan_broll_overlays, remap_overlays_for_healed_spans
+from .vision_broll import (
+    VisionFn,
+    plan_broll_overlays,
+    remap_overlays_for_healed_spans,
+    replan_broll_after_story_rewrite,
+)
 
 StageCallback = Callable[[str, str, str], None]
 MIN_SELF_HEAL_DURATION = 30.0
@@ -431,6 +436,32 @@ def run_lite_pipeline(
         if applied_rounds:
             last_round = applied_rounds[-1]
             strategies = list(dict.fromkeys(str(r.get("strategy") or "") for r in applied_rounds))
+            # 若重写自愈更换了定稿 span 且准备交付（绿灯或 force_render），对最终 span 重跑 A 轨体检与高清二审垫镜，确保不漏检、不跳二审、不串色
+            if (
+                "rewrite_story" in strategies
+                and not skip_vision
+                and (gate.status == "green" or force_render)
+                and vision_meta.get("b_candidates")
+            ):
+                _emit(
+                    on_stage,
+                    "vision",
+                    "running",
+                    "重写自愈定稿后，对最终片段重跑 A 轨体检与高清二审垫镜",
+                )
+                overlays, vision_meta = replan_broll_after_story_rewrite(
+                    spans,
+                    vision_meta,
+                    ws,
+                    main_product=main_product,
+                    vision_fn=vision_fn,
+                )
+                _emit(
+                    on_stage,
+                    "vision",
+                    "done",
+                    f"定稿复核垫镜完成：最终采纳 {len(overlays)} 段静音垫镜",
+                )
             self_heal_meta = {
                 "triggered": True,
                 "strategy": "+".join(strategies),

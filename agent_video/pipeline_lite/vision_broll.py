@@ -983,16 +983,52 @@ def _is_color_mismatch(main_color_desc: str, cand_color_desc: str) -> bool:
     return True
 
 
+def _extract_spoken_single_color(sp: VideoSpan) -> set[str]:
+    """若当前 A 槽口播明确聚焦讲解某单一颜色（如「白色蕾丝更像礼服」），返回该唯一色系集合；若未提及或列举多色则返回空集。"""
+    text = "".join(c.display_text for c in sp.clauses)
+    fams = _extract_color_families(text)
+    if len(fams) == 1:
+        return fams
+    return set()
+
+
+def _slot_color_compatible(
+    sp: VideoSpan,
+    slot_garment_color: str,
+    cand_garment_color: str,
+) -> tuple[bool, str]:
+    """校验 B 候选与当前 A 槽的服装颜色及口播聚焦颜色是否一致，严防红衣配粉衣或讲白衣配黑衣。"""
+    cand_color = str(cand_garment_color or "").strip()
+    if not cand_color:
+        return True, ""
+    if slot_garment_color and _is_color_mismatch(slot_garment_color, cand_color):
+        return False, f"A槽穿「{slot_garment_color}」与B候选「{cand_color}」串色"
+    spoken_single = _extract_spoken_single_color(sp)
+    if spoken_single:
+        cand_fams = _extract_color_families(cand_color)
+        if cand_fams and not (spoken_single & cand_fams):
+            near_white = {"white", "cream"}
+            if not (spoken_single <= near_white and cand_fams <= near_white):
+                return False, f"A槽口播聚焦「{','.join(sorted(spoken_single))}」与B候选「{cand_color}」音画色差"
+    return True, ""
+
+
 def _rank_b_candidates_for_span(
     cand_ids: list[str],
     approved_b: dict[str, dict[str, Any]],
     sp: VideoSpan,
+    *,
+    slot_garment_color: str = "",
 ) -> list[str]:
-    """按音画语义贴合度（讲全身配 standing_full、讲领口面料配 standing_upper）与嘴型安全度排序。"""
+    """按音画颜色一致、语义景别贴合度（讲全身配 standing_full、讲领口面料配 standing_upper）与嘴型安全度筛选排序。"""
     preferred_posture = _preferred_posture_for_span(sp)
     mouth_rank = {"none": 0, "side": 1, "partial": 2}
+    compatible = [
+        bid for bid in cand_ids
+        if _slot_color_compatible(sp, slot_garment_color, str(approved_b[bid].get("garment_color") or ""))[0]
+    ]
     return sorted(
-        cand_ids,
+        compatible,
         key=lambda bid: (
             0 if approved_b[bid]["posture"] == preferred_posture else 1,
             _POSTURE_RANK.get(approved_b[bid]["posture"], 9),
@@ -1055,7 +1091,7 @@ def _collect_approved_b_candidates(
     vision_result: dict[str, Any],
     b_candidates: list[dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """解析一审视觉结果并执行四重硬门禁 + 颜色一致性防串色检查，返回 (approved_b_by_id, warnings)。"""
+    """解析一审视觉结果并执行五重硬门禁（穿着主品 + 同款同色 + 站立姿态 + 非清晰开口 + 严禁手持/低头看手机）+ 颜色防串色检查。"""
     warnings: list[str] = []
     b_by_id = {b["id"]: b for b in b_candidates}
     main_color_desc = str(vision_result.get("main_garment_color") or "").strip()
@@ -1068,18 +1104,22 @@ def _collect_approved_b_candidates(
             continue
         wearing_main = item.get("wearing_main_garment") is True
         same_prod = item.get("same_product_same_color") is True
+        holding_phone = item.get("holding_or_looking_at_phone") is True
         posture = str(item.get("posture") or "other").strip().lower()
         mouth = str(item.get("mouth_visibility") or "clear").strip().lower()
-        color_desc = str(item.get("color_desc") or "").strip()
+        garment_color = str(item.get("garment_color") or item.get("color_desc") or "").strip()
         if not wearing_main:
             warnings.append(f"拒绝垫镜 {bid}：主播未上身穿着主品衣服")
             continue
         if not same_prod:
             warnings.append(f"拒绝垫镜 {bid}：非同款同色（防串品）")
             continue
-        if main_color_desc and color_desc and _is_color_mismatch(main_color_desc, color_desc):
+        if holding_phone:
+            warnings.append(f"拒绝垫镜 {bid}：主播手持手机或低头看屏（一票否决）")
+            continue
+        if main_color_desc and garment_color and _is_color_mismatch(main_color_desc, garment_color):
             warnings.append(
-                f"拒绝垫镜 {bid}：颜色不一致防串色（主品：{main_color_desc} vs 候选：{color_desc}）"
+                f"拒绝垫镜 {bid}：颜色不一致防串色（主品：{main_color_desc} vs 候选：{garment_color}）"
             )
             continue
         if posture not in ALLOWED_BROLL_POSTURES:
@@ -1092,9 +1132,11 @@ def _collect_approved_b_candidates(
         approved_b[bid] = {
             **b_by_id[bid],
             "wearing_main_garment": True,
+            "holding_or_looking_at_phone": False,
             "posture": posture,
             "mouth_visibility": mouth,
-            "color_desc": color_desc,
+            "garment_color": garment_color,
+            "color_desc": garment_color,
             "visual_tag": str(item.get("visual_tag") or ("站立全身展示" if posture == "standing_full" else "站立上身展示")),
         }
     return approved_b, warnings
@@ -1210,22 +1252,26 @@ def verify_broll_candidate_hd(
 
     prompt = (
         f"你是女装短视频静音空镜（B-Roll）高清复审质检员（当前主品：{main_product or '主推女装'}）。\n"
-        f"请仔细查看候选 {bid} 的高清 3 联大图（从左到右依次为该片段 15% 开头 / 50% 中段 / 85% 结尾，单帧 360x640，清晰可见脸部嘴型与人物姿态），"
+        f"请仔细查看候选 {bid} 的高清 3 联大图（从左到右依次为该片段 15% 开头 / 50% 中段 / 85% 结尾，单帧 360x640，清晰可见脸部嘴型、双手动作与人物姿态），"
         "严格逐项核验并仅返回严格 JSON：\n"
         '{"passed":true|false,"wearing_main_garment":true|false,"same_product_same_color":true|false,'
+        '"garment_color":"主播所穿衣服实际颜色（如黑色/红色/粉色/米白）",'
+        '"holding_or_looking_at_phone":true|false,'
         '"posture":"standing_full"|"standing_upper"|"closeup_face"|"leaning_or_crouching"|"sitting"|"chatting_or_phone"|"holding_only"|"occluded"|"other",'
         '"mouth_visibility":"none"|"side"|"partial"|"clear",'
         '"mouth_open_talking":true|false,"extra_garment_or_hanger":true|false,"reason":"简短具体视觉依据"}\n'
-        "【三条一票否决硬标准（只要任意 1 帧违反，passed 必须为 false）】\n"
+        "【四条一票否决硬标准（只要任意 1 帧违反，passed 必须为 false）】\n"
         "1. 姿态必须为站立全身（standing_full）或清晰站立上身展示（standing_upper）：\n"
         "   - 若出现近景大头特写（头部占画面明显比例、仅见肩膀以上，请标 closeup_face）、俯身/弯腰/抬腿搭凳凑近镜头（请标 leaning_or_crouching）、坐姿（sitting）、看手机闲聊（chatting_or_phone）、仅手持衣架（holding_only）或遮挡，一律不通过！\n"
-        "2. 3 帧全程必须穿着同一件主品（wearing_main_garment=true 且 same_product_same_color=true），且画面中不得举起衣架或其他衣服干扰主体（若有，extra_garment_or_hanger 必须为 true）。\n"
-        "3. 静音空镜严禁中近景正面清晰开口讲话：请区分景别严格判断——\n"
+        "2. 严禁手持手机或低头看屏（一票否决硬红线）：\n"
+        "   - 请逐帧仔细检查主播左右手、胸前及画面左右边缘！哪怕主播站立全身且穿着主品、闭嘴未说话，只要任意 1 帧手里拿着手机（含各种颜色手机壳）、提词器或低头盯着手机屏幕，holding_or_looking_at_phone 必须为 true，posture 标 chatting_or_phone，passed 必须为 false！\n"
+        "3. 3 帧全程必须穿着同一件主品（wearing_main_garment=true 且 same_product_same_color=true），如实填写 garment_color，且画面中不得举起衣架或其他衣服干扰主体（若有，extra_garment_or_hanger 必须为 true）。\n"
+        "4. 静音空镜严禁中近景正面清晰开口讲话：请区分景别严格判断——\n"
         "   - 若为中近景/上半身（脸部较大、清晰可见五官与唇齿），任意 1 帧嘴巴张开/露齿说话，必须标 mouth_visibility=\"clear\"、mouth_open_talking=true、passed=false！\n"
-        "   - 若为远景站立全身展示（standing_full，主播从头到脚或大腿以下完整入镜、脸部在整幅画面中占比极小，主要展示整体穿搭廓形与走动转身），且无俯身/坐姿/衣架串品干扰，轻微远景嘴部微动不会造成明显假口型违和，可标 mouth_visibility=\"partial\"（或 \"side\"/\"none\"）、mouth_open_talking=false、passed=true。"
+        "   - 若为远景站立全身展示（standing_full，主播从头到脚或大腿以下完整入镜、脸部在整幅画面中占比极小，主要展示整体穿搭廓形与走动转身），且无俯身/坐姿/拿手机/衣架串品干扰，轻微远景嘴部微动不会造成明显假口型违和，可标 mouth_visibility=\"partial\"（或 \"side\"/\"none\"）、mouth_open_talking=false、passed=true。"
     )
 
-    hd_keys = ("passed", "posture", "mouth_visibility", "mouth_open_talking")
+    hd_keys = ("passed", "posture", "mouth_visibility", "mouth_open_talking", "holding_or_looking_at_phone")
     raw: dict[str, Any] | None = None
     engine = "none"
     if verify_fn is not None:
@@ -1264,10 +1310,12 @@ def verify_broll_candidate_hd(
     reasons: list[str] = []
     wearing_ok = raw.get("wearing_main_garment") is True
     same_ok = raw.get("same_product_same_color") is True
+    holding_phone = raw.get("holding_or_looking_at_phone") is True
     posture = str(raw.get("posture") or "other").strip().lower()
     mouth = str(raw.get("mouth_visibility") or "clear").strip().lower()
     mouth_talking = raw.get("mouth_open_talking") is True
     extra_hanger = raw.get("extra_garment_or_hanger") is True
+    garment_color = str(raw.get("garment_color") or cand.get("garment_color") or "").strip()
     model_passed = raw.get("passed") is True
     model_reason = str(raw.get("reason") or "").strip()
 
@@ -1275,6 +1323,8 @@ def verify_broll_candidate_hd(
         reasons.append("未全程穿着主品")
     if not same_ok:
         reasons.append("非同款同色")
+    if holding_phone:
+        reasons.append("主播手持手机或低头看屏（一票否决）")
     if posture not in ALLOWED_BROLL_POSTURES:
         reasons.append(f"姿态不合格({posture})")
     if mouth not in _VALID_SAFE_MOUTH:
@@ -1299,6 +1349,8 @@ def verify_broll_candidate_hd(
         "engine": engine,
         "strip_path": str(strip_path),
         "face_guard": face_guard,
+        "garment_color": garment_color,
+        "holding_or_looking_at_phone": holding_phone,
         "posture": posture,
         "mouth_visibility": mouth,
         "mouth_open_talking": mouth_talking,
@@ -1328,15 +1380,22 @@ def verify_and_refine_overlays(
 
     span_by_id = {sp.span_id: sp for sp in a_spans}
     approved_b, _ = _collect_approved_b_candidates(vision_result, b_candidates)
-    bad_a_ids = {
-        str(item.get("id") or "")
-        for item in (vision_result.get("a_slots") or [])
-        if isinstance(item, dict)
-        and (
+    a_garment_color: dict[str, str] = {}
+    bad_a_ids: set[str] = set()
+    for item in (vision_result.get("a_slots") or []):
+        if not isinstance(item, dict):
+            continue
+        aid_i = str(item.get("id") or "")
+        if not aid_i:
+            continue
+        gc = str(item.get("garment_color") or "").strip()
+        if gc:
+            a_garment_color[aid_i] = gc
+        if (
             str(item.get("quality") or "good").strip().lower() == "bad"
             or str(item.get("issue") or "none").strip().lower() in BAD_A_ISSUES
-        )
-    }
+        ):
+            bad_a_ids.add(aid_i)
 
     accepted_b: set[str] = set()
     rejected_b: set[str] = set()
@@ -1359,10 +1418,16 @@ def verify_and_refine_overlays(
         if sp is None:
             continue
         is_static_cutaway = aid not in bad_a_ids
+        slot_color = a_garment_color.get(aid, "")
 
-        # 构建本槽位的候选尝试队列：首选一审拟采纳项，随后按音画语义景别贴合度 + none > side 顺延替补
+        # 构建本槽位的候选尝试队列：首选一审拟采纳项，随后按同色一致 + 音画语义景别贴合度 + none > side 顺延替补
         # 注意：本地零成本 face_guard 拦截不消耗视觉模型复检配额，最多调用 max_attempts_per_slot 次视觉模型
-        ordered_pool = _rank_b_candidates_for_span(list(approved_b.keys()), approved_b, sp)
+        ordered_pool = _rank_b_candidates_for_span(
+            list(approved_b.keys()),
+            approved_b,
+            sp,
+            slot_garment_color=slot_color,
+        )
         fallback_bids = [
             bid for bid in ordered_pool
             if bid != orig_bid
@@ -1371,7 +1436,12 @@ def verify_and_refine_overlays(
             and (not is_static_cutaway or approved_b[bid]["mouth_visibility"] in ("none", "side"))
         ]
         try_queue: list[str] = []
-        if orig_bid in approved_b and orig_bid not in accepted_b and orig_bid not in rejected_b:
+        if (
+            orig_bid in approved_b
+            and orig_bid not in accepted_b
+            and orig_bid not in rejected_b
+            and _slot_color_compatible(sp, slot_color, str(approved_b[orig_bid].get("garment_color") or ""))[0]
+        ):
             try_queue.append(orig_bid)
         try_queue.extend(fallback_bids)
 
@@ -1451,6 +1521,14 @@ def verify_and_refine_overlays(
                 }
             )
             if vres["passed"]:
+                hd_color = str(vres.get("garment_color") or cand.get("garment_color") or "").strip()
+                color_ok, color_msg = _slot_color_compatible(sp, slot_color, hd_color)
+                if not color_ok:
+                    vres["passed"] = False
+                    vres["rejected_reason"] = f"高清二审颜色不匹配（{color_msg}）"
+                    slot_diag["attempts"][-1]["passed"] = False
+                    slot_diag["attempts"][-1]["rejected_reason"] = vres["rejected_reason"]
+            if vres["passed"]:
                 final_overlays.append(candidate_ov)
                 accepted_b.add(cand_bid)
                 used_ranges.append((candidate_ov.source_path, candidate_ov.source_start, candidate_ov.source_end))
@@ -1463,7 +1541,9 @@ def verify_and_refine_overlays(
                     )
                 break
             else:
-                rejected_b.add(cand_bid)
+                # 仅画面自身不合格时加入全局 rejected_b；若是单槽位颜色不匹配则不全局拉黑该 B 候选
+                if "高清二审颜色不匹配" not in str(vres.get("rejected_reason") or ""):
+                    rejected_b.add(cand_bid)
                 reason_txt = vres.get("rejected_reason") or "未通过高清二审"
                 if slot_diag["rejected_reason"] is None:
                     slot_diag["rejected_reason"] = reason_txt
@@ -1493,14 +1573,18 @@ def validate_and_build_overlays(
     # 1. 解析并硬校验 B-Roll 候选（四重铁律硬拒 + 颜色一致防串色）
     approved_b, warnings = _collect_approved_b_candidates(vision_result, b_candidates)
 
-    # 2. 筛选 A 轨问题槽位（坐姿、近景大头唠嗑、低头整理、遮挡/背身/糊镜）+ >6-8s 静态纯口播槽位
+    # 2. 筛选 A 轨问题槽位（坐姿、近景大头唠嗑、低头整理、遮挡/背身/糊镜）+ >6-8s 静态纯口播槽位 + 记录每槽颜色
     bad_a: dict[str, str] = {}
+    a_garment_color: dict[str, str] = {}
     for item in vision_result.get("a_slots") or []:
         if not isinstance(item, dict):
             continue
         aid = str(item.get("id") or "")
         if aid not in span_by_id:
             continue
+        gc = str(item.get("garment_color") or "").strip()
+        if gc:
+            a_garment_color[aid] = gc
         quality = str(item.get("quality") or "good").strip().lower()
         issue = str(item.get("issue") or "none").strip().lower()
         if quality == "bad" or issue in BAD_A_ISSUES:
@@ -1561,6 +1645,14 @@ def validate_and_build_overlays(
             return False
         sp = span_by_id[aid]
         cand = approved_b[bid]
+        color_ok, color_msg = _slot_color_compatible(
+            sp,
+            a_garment_color.get(aid, ""),
+            str(cand.get("garment_color") or ""),
+        )
+        if not color_ok:
+            warnings.append(f"跳过配对 {aid}<-{bid}：{color_msg}")
+            return False
         b_src = cand["source_path"]
         b_start = float(cand["source_start"])
         b_end = float(cand["source_end"])
@@ -1587,12 +1679,17 @@ def validate_and_build_overlays(
     for aid, reason in bad_a.items():
         if aid in used_a or len(overlays) >= overlay_cap:
             continue
-        ranked_bids = _rank_b_candidates_for_span(all_approved_ids, approved_b, span_by_id[aid])
+        ranked_bids = _rank_b_candidates_for_span(
+            all_approved_ids,
+            approved_b,
+            span_by_id[aid],
+            slot_garment_color=a_garment_color.get(aid, ""),
+        )
         for bid in ranked_bids:
             if _try_assign(aid, bid, reason, is_static_cutaway=False):
                 break
 
-    # 其次为 >6-8s 静态纯口播槽位按音画语义贴合度安排无口型风险展示空镜（最高 2-5 个，宁缺毋滥）
+    # 其次为 >6-8s 静态纯口播槽位按音画语义贴合度与同色一致安排无口型风险展示空镜（最高 2-5 个，宁缺毋滥）
     for aid, bid, reason in preferred_static_pairs:
         _try_assign(aid, bid, reason, is_static_cutaway=True)
     safe_static_ids = [
@@ -1610,7 +1707,12 @@ def validate_and_build_overlays(
     for aid, reason in static_order:
         if aid in used_a or len(overlays) >= overlay_cap:
             continue
-        ranked_static = _rank_b_candidates_for_span(safe_static_ids, approved_b, span_by_id[aid])
+        ranked_static = _rank_b_candidates_for_span(
+            safe_static_ids,
+            approved_b,
+            span_by_id[aid],
+            slot_garment_color=a_garment_color.get(aid, ""),
+        )
         for bid in ranked_static:
             if _try_assign(aid, bid, reason, is_static_cutaway=True):
                 break
@@ -1646,7 +1748,7 @@ def remap_overlays_for_healed_spans(
             return best_sp
         return None
 
-    # 优先利用已缓存的 vision_result + b_candidates 在新 span 上重跑严格校验（零额外模型耗时）
+    # 优先利用已缓存的 vision_result + b_candidates 在新 span 上重跑严格校验（严禁绕过高清二审放进未复审候选！）
     if vision_meta and isinstance(vision_meta.get("vision_result"), dict) and vision_meta.get("b_candidates"):
         old_to_new: dict[str, str] = {}
         for osp in old_spans:
@@ -1655,7 +1757,21 @@ def remap_overlays_for_healed_spans(
                 old_to_new[osp.span_id] = nsp.span_id
         orig_vr = vision_meta["vision_result"]
         hd_rejected = set(vision_meta.get("hd_rejected_b_ids") or [])
+        enforce_hd_passed = bool(vision_meta.get("hd_verify_enabled")) or ("hd_passed_b_ids" in vision_meta)
+        hd_passed = set(vision_meta.get("hd_passed_b_ids") or [])
+        if enforce_hd_passed and not hd_passed:
+            # 开启了高清二审但首轮没有任何通过二审的候选 -> 宁缺毋滥，绝不绕过二审从一审池拉回未检候选
+            return []
+
+        def _b_allowed(bid: str) -> bool:
+            if bid in hd_rejected:
+                return False
+            if enforce_hd_passed and bid not in hd_passed:
+                return False
+            return True
+
         remapped_vr = {
+            "main_garment_color": orig_vr.get("main_garment_color", ""),
             "a_slots": [
                 {**slot, "id": old_to_new[str(slot.get("id") or "")]}
                 for slot in (orig_vr.get("a_slots") or [])
@@ -1663,14 +1779,14 @@ def remap_overlays_for_healed_spans(
             ],
             "b_candidates": [
                 cand for cand in (orig_vr.get("b_candidates") or [])
-                if not (isinstance(cand, dict) and str(cand.get("id") or "") in hd_rejected)
+                if isinstance(cand, dict) and _b_allowed(str(cand.get("id") or ""))
             ],
             "assignments": [
                 {**asgn, "a_id": old_to_new[str(asgn.get("a_id") or "")]}
                 for asgn in (orig_vr.get("assignments") or [])
                 if isinstance(asgn, dict)
                 and str(asgn.get("a_id") or "") in old_to_new
-                and str(asgn.get("b_id") or "") not in hd_rejected
+                and _b_allowed(str(asgn.get("b_id") or ""))
             ],
         }
         rebuilt, _ = validate_and_build_overlays(remapped_vr, new_spans, list(vision_meta["b_candidates"]))
@@ -1722,11 +1838,13 @@ def _build_a_batch_prompt(a_batch_meta: list[dict[str, Any]], *, main_product: s
         f"你是抖音高端女装短视频 A 轨画面体检导演（当前主品：{main_product or '主推女装'}，第 {batch_idx}/{total_batches} 批）。\n"
         "请仔细查看该高清网格图（每格顶部有超大号黄色编号 A1/A2...，格内从左到右为该段首/中/尾 3 帧），逐段体检并仅返回严格 JSON：\n"
         '{"main_garment_color":"主播所穿主品衣服颜色与核心款式特征（如黑色蕾丝长袖/米白羊毛开衫）",'
-        '"a_slots":[{"id":"A1","quality":"good"|"bad",'
+        '"a_slots":[{"id":"A1","garment_color":"本段主播身上实际穿着的主品颜色（如黑色/红色/粉色/米白）",'
+        '"quality":"good"|"bad",'
         '"issue":"none"|"sitting"|"closeup_talking"|"looking_down"|"occluded"|"static_long",'
         '"reason":"简短具体视觉依据"}]}\n'
         f"本批口播段参考时长与台词：\n{brief}\n"
-        "【A 轨逐段体检标准（精准识别需垫镜槽位）】\n"
+        "【A 轨逐段体检标准（精准识别需垫镜槽位与每段穿着颜色）】\n"
+        "- garment_color（必填）：如实标注该段画面里主播身上实际穿着的主品颜色（单场直播可能换穿黑/粉/红/白不同色，必须逐段准确标注以防串色！）；\n"
         "- sitting：主播坐姿讲解（强烈建议用站立全身/上身展示空镜替换）；标 quality=\"bad\", issue=\"sitting\"；\n"
         "- closeup_talking：近景大头唠嗑、画面中仅见头肩看不清衣服版型；标 quality=\"bad\", issue=\"closeup_talking\"；\n"
         "- looking_down：低头整理衣服、看手机/看提词器/侧头跟助理交流；标 quality=\"bad\", issue=\"looking_down\"；\n"
@@ -1751,16 +1869,18 @@ def _build_b_batch_prompt(
         "请仔细查看该高清网格图：顶部金色参考条（MAIN GARMENT REF）为 A 轨主品原貌，下方每格顶部有超大号黄色编号 "
         f"{ids_str}（每格首/中/尾 3 帧），逐个核验并仅返回严格 JSON：\n"
         '{"b_candidates":[{"id":"B1","wearing_main_garment":true|false,"same_product_same_color":true|false,'
-        '"color_desc":"画面中衣服实际颜色（如黑色/米白/焦糖棕）",'
+        '"garment_color":"画面中主播所穿衣服实际颜色（如黑色/红色/粉色/米白/焦糖棕）",'
+        '"holding_or_looking_at_phone":true|false,'
         '"posture":"standing_full"|"standing_upper"|"sitting"|"chatting_or_phone"|"holding_only"|"occluded"|"other",'
         '"mouth_visibility":"none"|"side"|"partial"|"clear",'
         '"visual_tag":"站立全身显瘦/转身走动/站立上身版型/领口面料细节"}]}\n'
-        "【四重铁律硬门禁（严禁放水、严防串品串色、严防假口型）】\n"
+        "【五重铁律硬门禁（严禁放水、严防串品串色、严防拿手机、严防假口型）】\n"
         "1. wearing_main_garment：主播必须真正把主品穿在身上（手拎/挂衣架/叠桌上/未穿必填 false）。\n"
-        "2. same_product_same_color：必须与顶部 MAIN GARMENT REF 同款同色，换款或换色必填 false，并如实写 color_desc。\n"
-        "3. posture：仅 standing_full（站立全身/大半身走动转身廓形）或 standing_upper（站立上身/领口/袖口/面料展示）为合格；"
+        "2. same_product_same_color & garment_color：必须与顶部 MAIN GARMENT REF 同款（且如实填写 garment_color，换款必须填 false）。\n"
+        "3. holding_or_looking_at_phone（一票否决硬红线）：哪怕主播站立全身穿着主品，只要任意 1 帧手里拿着手机/提词器或低头看手机屏幕，必须填 true 且 posture 标 chatting_or_phone！\n"
+        "4. posture：仅 standing_full（站立全身/大半身走动转身廓形）或 standing_upper（站立上身/领口/袖口/面料展示）为合格；"
         "坐姿(sitting)、聊天看手机(chatting_or_phone)、仅手持衣架(holding_only)、遮挡(occluded)必须如实标注。\n"
-        "4. mouth_visibility：正脸清晰开口说话必须标 clear；背身/转身/局部展示标 none；侧脸/低头/远景全身微动标 side 或 partial。"
+        "5. mouth_visibility：正脸清晰开口说话必须标 clear；背身/转身/局部展示标 none；侧脸/低头/远景全身微动标 side 或 partial。"
     )
 
 
@@ -1976,6 +2096,7 @@ def plan_broll_overlays(
         if enable_hd_verify is not None
         else (verify_fn is not None or vision_fn is None)
     )
+    meta["hd_verify_enabled"] = bool(should_hd_verify)
     if overlays and should_hd_verify:
         frames_by_bid = {c.bid: c.frames for c in b_cands}
         overlays, hd_diags, hd_warnings, hd_rejected = verify_and_refine_overlays(
@@ -1991,8 +2112,148 @@ def plan_broll_overlays(
         )
         meta["hd_verify"] = hd_diags
         meta["hd_rejected_b_ids"] = hd_rejected
+        meta["hd_passed_b_ids"] = sorted({ov.b_candidate_id for ov in overlays if ov.b_candidate_id})
         meta["warnings"].extend(hd_warnings)
     else:
         meta["hd_verify"] = []
         meta["hd_rejected_b_ids"] = []
+        if not should_hd_verify:
+            meta["hd_passed_b_ids"] = sorted({ov.b_candidate_id for ov in overlays if ov.b_candidate_id})
+        else:
+            meta["hd_passed_b_ids"] = []
     return overlays, meta
+
+
+def replan_broll_after_story_rewrite(
+    final_spans: list[VideoSpan],
+    vision_meta: dict[str, Any],
+    workspace: Path,
+    *,
+    main_product: str = "",
+    vision_fn: VisionFn | None = None,
+    verify_fn: VerifyFn | None = None,
+    enable_hd_verify: bool | None = None,
+    batch_size: int = BATCH_GRID_SIZE,
+    max_overlays: int = MAX_OVERLAYS_PER_VIDEO,
+    models: tuple[str, ...] = DEFAULT_VISION_MODELS,
+) -> tuple[list[BRollOverlay], dict[str, Any]]:
+    """重写自愈更换 span 后，复用已筛选的 B 候选池，对最终定稿 span 重跑 A 轨体检与 1080x640 高清二审（绝不跳过二审）。"""
+    b_meta = list(vision_meta.get("b_candidates") or [])
+    orig_vr = vision_meta.get("vision_result") if isinstance(vision_meta.get("vision_result"), dict) else {}
+    orig_b_vr = list(orig_vr.get("b_candidates") or [])
+    if not final_spans or not b_meta or not orig_b_vr:
+        return [], vision_meta
+
+    work = Path(workspace).expanduser().resolve() / "vision"
+    work.mkdir(parents=True, exist_ok=True)
+    effective_batch = max(MIN_BATCH_GRID_SIZE, min(MAX_BATCH_GRID_SIZE, int(batch_size)))
+
+    a_rows: list[tuple[str, list[Image.Image]]] = []
+    a_meta: list[dict[str, Any]] = []
+    for sp in final_spans[:MAX_A_SLOTS]:
+        frames = extract_three_frames(sp.source_path, sp.source_start, sp.source_end, work)
+        if frames:
+            snippet = "".join(c.display_text for c in sp.clauses)[:48]
+            a_rows.append((sp.span_id, frames))
+            a_meta.append(
+                {
+                    "id": sp.span_id,
+                    "target_start": sp.target_start,
+                    "target_end": sp.target_end,
+                    "duration": round(sp.target_duration, 2),
+                    "text": snippet,
+                    "preferred_posture": _preferred_posture_for_span(sp),
+                }
+            )
+    if not a_rows:
+        return [], vision_meta
+
+    a_row_batches = _chunk_list(a_rows, effective_batch)
+    a_meta_batches = _chunk_list(a_meta, effective_batch)
+    a_collage_paths: list[Path] = []
+    for idx, batch_rows in enumerate(a_row_batches, start=1):
+        p = build_batch_grid_collage(
+            batch_rows,
+            work / f"a_grid_final_batch_{idx:02d}.jpg",
+            title=f"A-ROLL FINAL RECHECK {idx}/{len(a_row_batches)} ({batch_rows[0][0]}..{batch_rows[-1][0]})",
+            accent=(42, 76, 138),
+        )
+        a_collage_paths.append(p)
+
+    refreshed_a_slots: list[dict[str, Any]] = []
+    main_garment_color = str(vision_meta.get("main_garment_color") or orig_vr.get("main_garment_color") or "")
+
+    if vision_fn is not None:
+        for idx, (ap, am) in enumerate(zip(a_collage_paths, a_meta_batches), start=1):
+            aprompt = _build_a_batch_prompt(am, main_product=main_product, batch_idx=idx, total_batches=len(a_collage_paths))
+            ares = vision_fn(ap, aprompt, am, []) or {}
+            if ares.get("main_garment_color"):
+                main_garment_color = str(ares["main_garment_color"]).strip()
+            refreshed_a_slots.extend(ares.get("a_slots") or [])
+    else:
+        for idx, (ap, am) in enumerate(zip(a_collage_paths, a_meta_batches), start=1):
+            aprompt = _build_a_batch_prompt(am, main_product=main_product, batch_idx=idx, total_batches=len(a_collage_paths))
+            ares, info = _call_workbuddy_vision(ap, aprompt, models=models, required_any_keys=("a_slots",))
+            if ares is None:
+                ares, _ = _call_codex_vision(ap, aprompt, required_any_keys=("a_slots",))
+            if ares:
+                if ares.get("main_garment_color"):
+                    main_garment_color = str(ares["main_garment_color"]).strip()
+                refreshed_a_slots.extend(ares.get("a_slots") or [])
+
+    if not refreshed_a_slots:
+        return [], vision_meta
+
+    prev_rejected = set(vision_meta.get("hd_rejected_b_ids") or [])
+    filtered_b_vr = [
+        cand for cand in orig_b_vr
+        if isinstance(cand, dict) and str(cand.get("id") or "") not in prev_rejected
+    ]
+    new_vision_data: dict[str, Any] = {
+        "main_garment_color": main_garment_color,
+        "a_slots": refreshed_a_slots,
+        "b_candidates": filtered_b_vr,
+        "assignments": [],
+    }
+    proposed, val_warnings = validate_and_build_overlays(
+        new_vision_data,
+        final_spans,
+        b_meta,
+        max_overlays=max_overlays,
+    )
+    should_hd_verify = (
+        bool(enable_hd_verify)
+        if enable_hd_verify is not None
+        else (verify_fn is not None or vision_fn is None)
+    )
+    final_overlays = proposed
+    hd_diags: list[dict[str, Any]] = []
+    hd_warnings: list[str] = []
+    new_rejected = set(prev_rejected)
+    if proposed and should_hd_verify:
+        final_overlays, hd_diags, hd_warnings, rej = verify_and_refine_overlays(
+            proposed,
+            new_vision_data,
+            final_spans,
+            b_meta,
+            work,
+            main_product=main_product,
+            verify_fn=verify_fn,
+            models=models,
+        )
+        new_rejected.update(rej)
+
+    updated_meta = {
+        **vision_meta,
+        "a_count": len(a_rows),
+        "a_batch_collages": [str(p) for p in a_collage_paths],
+        "main_garment_color": main_garment_color,
+        "vision_result": new_vision_data,
+        "hd_verify_enabled": bool(should_hd_verify),
+        "hd_verify": hd_diags,
+        "hd_rejected_b_ids": sorted(new_rejected),
+        "hd_passed_b_ids": sorted({ov.b_candidate_id for ov in final_overlays if ov.b_candidate_id}),
+        "replanned_after_rewrite": True,
+        "warnings": list(vision_meta.get("warnings") or []) + val_warnings + hd_warnings,
+    }
+    return final_overlays, updated_meta

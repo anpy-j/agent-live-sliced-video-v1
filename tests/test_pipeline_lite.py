@@ -1197,17 +1197,43 @@ def test_vision_broll_phase21_hd_verify_swap_drop_and_low_speech_weighting(tmp_p
     assert any("宁缺毋滥" in w for w in drop_warns)
 
 
-# 18. Phase 3：长直播两阶段语义提纯（防 lost-in-the-middle + 专门捞出王炸 Hook + 《塞纳回忆》五幕范式）
+# 18. Phase 3/3.1：长直播两阶段语义提纯阈值（>450句触发，中等长度<=450直进全上下文）+ 女装 ASR 同音词提示与纠错
 def test_phase3_two_stage_semantic_distill_and_viral_five_act_prompt():
+    # 18a. 中等长度素材（380句 <= 450）直进完整五幕编导，不经阶段 A 压缩防漏场景 Hook
+    mid_clauses = [
+        LiteClause(
+            id=i,
+            start=i * 2.0,
+            end=i * 2.0 + 1.8,
+            text=("要参加公司年会吗姐妹们" if i == 10 else f"日常版型面料口播第{i}句"),
+        )
+        for i in range(380)
+    ]
+    mid_calls = 0
+
+    def mock_mid_llm(prompt: str, schema: dict):
+        nonlocal mid_calls
+        mid_calls += 1
+        assert "ordered_ids" in schema.get("properties", {})
+        return {
+            "main_product": "里约艺术连衣裙",
+            "sections": [{"role": "hook", "ids": [10]}],
+            "ordered_ids": [10],
+        }
+
+    mid_res = run_semantic_story(mid_clauses, llm_fn=mock_mid_llm)
+    assert mid_res["two_stage"] is False and mid_res["distill_batch_count"] == 0 and mid_calls == 1
+
+    # 18b. 超长直播（500句 > 450）触发两阶段提纯 + ASR 同音词提示（不改时间戳）
     clauses: list[LiteClause] = []
-    for i in range(320):
+    for i in range(500):
         if i == 150:
-            txt = "这件穿进专柜毫无压力，如果蕾丝有等级直接给到夯"
+            txt = "这件穿进装备毫无压力，如果雷丝有等级直接给到夯"
         elif i == 240:
-            txt = "上身直接穿出1米8大长腿，完全不扎皮肤也不显胖"
-        elif i == 260:
-            txt = "领口和插肩走线全部做包边工艺，通勤约会单穿叠穿都绝美"
-        elif i == 290:
+            txt = "上身直接穿出1米8大长腿，30公米真丝质感完全不扎"
+        elif i == 360:
+            txt = "配一条鱼皮半裙和无绣内搭通勤约会都绝美"
+        elif i == 460:
             txt = "喜欢精致高级感的姐妹这件一定不要错过"
         else:
             txt = f"日常面料版型口播测试第{i}句"
@@ -1226,7 +1252,7 @@ def test_phase3_two_stage_semantic_distill_and_viral_five_act_prompt():
                 if tok.startswith("[") and tok.endswith("]") and tok[1:-1].isdigit()
             ]
             hooks = [cid for cid in ids if cid in (150, 240)]
-            keeps = [cid for cid in ids if cid in (150, 240, 260, 290, 10, 210)]
+            keeps = [cid for cid in ids if cid in (150, 240, 360, 460, 10, 210)]
             return {"main_product": "法式蕾丝连衣裙", "hook_ids": hooks, "keep_ids": keeps}
         story_prompts.append(prompt)
         return {
@@ -1234,23 +1260,32 @@ def test_phase3_two_stage_semantic_distill_and_viral_five_act_prompt():
             "sections": [
                 {"role": "hook", "ids": [150]},
                 {"role": "selling_point", "ids": [240]},
-                {"role": "proof", "ids": [260]},
-                {"role": "closing", "ids": [290]},
+                {"role": "proof", "ids": [360]},
+                {"role": "closing", "ids": [460]},
             ],
-            "ordered_ids": [150, 240, 260, 290],
+            "ordered_ids": [150, 240, 360, 460],
         }
 
     res = run_semantic_story(clauses, llm_fn=mock_two_stage_llm)
     assert res["two_stage"] is True
-    assert res["distill_batch_count"] == 2  # 320 句按 200/块分 2 块
-    assert len(distill_calls) == 2
+    assert res["distill_batch_count"] == 3  # 500 句按 200/块分 3 块
+    assert len(distill_calls) == 3
     assert len(story_prompts) == 1
     assert set(res["hook_candidate_ids"]) == {150, 240}
-    assert res["ordered_ids"] == [150, 240, 260, 290]
+    assert res["ordered_ids"] == [150, 240, 360, 460]
     assert "《塞纳回忆》" in story_prompts[0]
     assert "[王炸Hook候选]" in story_prompts[0]
-    assert "穿进专柜毫无压力" in story_prompts[0]
-    assert "1米8大长腿" in story_prompts[0]
+    assert "穿进专柜毫无压力" in story_prompts[0]  # ASR 同音参考提示生效
+    assert "30姆米真丝" in story_prompts[0]
+
+    # 18c. proofread_subtitles 兜底修正女装高频同音错词且绝不修改时间戳
+    sel = res["selected_clauses"]
+    orig_times = [(c.start, c.end) for c in sel]
+    proofread_subtitles(sel, product_name="法式蕾丝连衣裙", llm_fn=lambda p, s: {"corrections": []})
+    assert "穿进专柜毫无压力" in sel[0].display_text and "蕾丝" in sel[0].display_text
+    assert "30姆米真丝" in sel[1].display_text
+    assert "鱼尾半裙" in sel[2].display_text and "无袖" in sel[2].display_text
+    assert [(c.start, c.end) for c in sel] == orig_times
 
 
 # 19. Phase 3：hook_ok=false 与 structure_flow_ok=false 正式纳入 blocker + 携带质检意见真重写自愈
@@ -1686,5 +1721,103 @@ def test_phase3_e2e_ffmpeg_render_and_jianying_draft_dedup_segments(tmp_path: Pa
         align_audio=False,
     )
     assert res_raw_draft.draft_info and res_raw_draft.draft_info["source_mode"] == "raw_source"
+
+
+# 23. Phase 3.1：holding_or_looking_at_phone 硬否决 + remap 绝不跳过高清二审 + A/B 槽级颜色与口播颜色防串色
+def test_phase31_phone_gate_remap_hd_guard_and_per_slot_color_matching(tmp_path: Path):
+    from agent_video.pipeline_lite.vision_broll import verify_broll_candidate_hd
+
+    # 23a. 一审 + 1080x640 高清二审对 holding_or_looking_at_phone=True 一票否决
+    spans = [
+        VideoSpan("A1", "live.mp4", 0.0, 5.0, target_start=0.0, target_end=5.0, clauses=[LiteClause(0, 0.0, 5.0, "这件国风小领子真精致")]),
+        VideoSpan("A2", "live.mp4", 10.0, 15.0, target_start=5.0, target_end=10.0, clauses=[LiteClause(1, 10.0, 15.0, "白色蕾丝其实更像礼服一点")]),
+        VideoSpan("A3", "live.mp4", 20.0, 25.0, target_start=10.0, target_end=15.0, clauses=[LiteClause(2, 20.0, 25.0, "黑色穿起来显瘦又高级")]),
+    ]
+    b_cands = [
+        {"id": "B1", "source_path": "live.mp4", "source_start": 100.0, "source_end": 105.0},
+        {"id": "B2", "source_path": "live.mp4", "source_start": 110.0, "source_end": 115.0},
+        {"id": "B3", "source_path": "live.mp4", "source_start": 120.0, "source_end": 125.0},
+    ]
+    vr = {
+        "main_garment_color": "黑色/红色/粉色",
+        "a_slots": [
+            {"id": "A1", "garment_color": "红色", "quality": "bad", "issue": "closeup_talking", "reason": "近景大头"},
+            {"id": "A2", "garment_color": "黑色", "quality": "bad", "issue": "looking_down", "reason": "低头"},
+            {"id": "A3", "garment_color": "黑色", "quality": "bad", "issue": "sitting", "reason": "坐姿"},
+        ],
+        "b_candidates": [
+            # B1 站立全身但拿着手机看屏 -> 必须一审硬拒
+            {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "garment_color": "红色", "holding_or_looking_at_phone": True, "posture": "standing_full", "mouth_visibility": "none"},
+            # B2 粉色 -> 绝不能配给穿红衣的 A1，也不能配给讲白衣的 A2 或穿黑衣的 A3
+            {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "garment_color": "粉色", "holding_or_looking_at_phone": False, "posture": "standing_full", "mouth_visibility": "none"},
+            # B3 黑色 -> 绝不能配给口播讲「白色蕾丝更像礼服」的 A2，但可完美配给穿黑衣且讲黑色的 A3
+            {"id": "B3", "wearing_main_garment": True, "same_product_same_color": True, "garment_color": "黑色", "holding_or_looking_at_phone": False, "posture": "standing_full", "mouth_visibility": "none"},
+        ],
+        "assignments": [
+            {"a_id": "A1", "b_id": "B2", "reason": "试图红衣配粉衣"},
+            {"a_id": "A2", "b_id": "B3", "reason": "试图讲白衣配黑衣"},
+        ],
+    }
+    overlays, warns = validate_and_build_overlays(vr, spans, b_cands)
+    assert len(overlays) == 1
+    assert overlays[0].a_slot_id == "A3" and overlays[0].b_candidate_id == "B3"
+    assert any("手持手机或低头看屏" in w for w in warns)
+    assert any("串色" in w for w in warns)
+    assert any("音画色差" in w for w in warns)
+
+    # 23b. 高清二审对 holding_or_looking_at_phone=True 一票否决（即使模型误标 passed=True + standing_full）
+    dummy_frames = [Image.new("RGB", (360, 640), color=(90, 90, 120)) for _ in range(3)]
+    vres = verify_broll_candidate_hd(
+        {"id": "B19", "source_path": "live.mp4", "source_start": 10.0, "source_end": 14.0},
+        tmp_path / "ws_phone",
+        main_product="奥莉千金衬衫",
+        frames=dummy_frames,
+        use_face_guard=False,
+        verify_fn=lambda sp, p, c: {
+            "passed": True,
+            "wearing_main_garment": True,
+            "same_product_same_color": True,
+            "garment_color": "黑色",
+            "holding_or_looking_at_phone": True,
+            "posture": "standing_full",
+            "mouth_visibility": "none",
+            "mouth_open_talking": False,
+            "extra_garment_or_hanger": False,
+            "reason": "站立全身但双手拿红色手机低头看屏",
+        },
+    )
+    assert vres["passed"] is False
+    assert "手持手机或低头看屏" in vres["rejected_reason"]
+
+    # 23c. remap_overlays_for_healed_spans 开启高清二审后绝不放回未经二审的候选（如国色天香 B11 漏网场景）
+    remapped_empty = remap_overlays_for_healed_spans(
+        spans,
+        spans,
+        [],
+        {
+            "vision_result": vr,
+            "b_candidates": b_cands,
+            "hd_verify_enabled": True,
+            "hd_passed_b_ids": [],
+            "hd_rejected_b_ids": ["B1"],
+        },
+    )
+    assert remapped_empty == []
+
+    # 仅允许复用已明确通过高清二审的 B3
+    remapped_ok = remap_overlays_for_healed_spans(
+        spans,
+        spans,
+        overlays,
+        {
+            "vision_result": vr,
+            "b_candidates": b_cands,
+            "hd_verify_enabled": True,
+            "hd_passed_b_ids": ["B3"],
+            "hd_rejected_b_ids": ["B1"],
+        },
+    )
+    assert len(remapped_ok) == 1 and remapped_ok[0].b_candidate_id == "B3"
+
 
 
