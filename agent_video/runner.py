@@ -235,6 +235,11 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
             )
             project_root_env = os.environ.get("LIVECUT_PROJECT_ROOT", "").strip()
             postprocess_root = Path(project_root_env) if project_root_env else None
+            dedup_config_path = (
+                postprocess_root / "data" / "pipeline_lite_dedup.json"
+                if postprocess_root is not None
+                else None
+            )
             provider_env = os.environ.get("PIPELINE_AI_PROVIDER", "").strip() or None
             model_env = os.environ.get("PIPELINE_AI_MODEL", "").strip() or None
             lite_source = vt if vt is not None else source
@@ -247,6 +252,7 @@ def _run_pipeline_child(result_queue: Any, source: str, workspace: str,
                 shared_dir=shared_dir,
                 product_hint=product_name or "",
                 postprocess_root=postprocess_root,
+                dedup_config_path=dedup_config_path,
                 on_stage=lite_on_stage,
                 provider=provider_env,
                 model=model_env,

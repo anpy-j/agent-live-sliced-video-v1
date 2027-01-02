@@ -38,6 +38,27 @@ MIN_BROLL_SPEED = 0.90
 MAX_BROLL_SPEED = 1.15
 MIN_OVERLAY_COVER = 0.50
 LONG_STATIC_TALK_SECONDS = 15.0
+ALLOWED_BROLL_POSTURES = ("standing_full", "standing_upper")
+VALID_BROLL_POSTURES = (
+    "standing_full",
+    "standing_upper",
+    "sitting",
+    "chatting_or_phone",
+    "holding_only",
+    "occluded",
+    "other",
+)
+_POSTURE_RANK = {"standing_full": 0, "standing_upper": 1}
+_POSTURE_LABELS = {
+    "standing_full": "站立全身展示",
+    "standing_upper": "站立上身展示",
+    "sitting": "坐姿画面",
+    "chatting_or_phone": "聊天/看手机",
+    "holding_only": "仅手持/衣架展示",
+    "occluded": "画面遮挡",
+    "other": "其他非站立展示",
+}
+_VALID_SAFE_MOUTH = ("none", "side", "partial")
 _SHOWCASE_TOPIC_RE = re.compile(
     r"(?:版型|面料|材质|质感|显瘦|上身|垂感|工艺|细节|蕾丝|羊毛|插肩|肩|领|袖|腰|背|侧面|走动|搭配|穿|内搭|外套|颜色|克重|密度|门幅|纱线|钻|显白|显贵|修身|宽松|线条|廓形)"
 )
@@ -396,43 +417,44 @@ def build_ab_collage(
     b_rows: list[tuple[str, list[Image.Image]]],
     output_path: Path,
     *,
-    thumb_size: tuple[int, int] = (144, 216),
+    thumb_size: tuple[int, int] = (180, 320),
 ) -> Path:
-    """将 A 区（上半区）与 B 区（下半区）拼成 1 张上下合并带编号缩略图。"""
+    """将 A 区（上半区）与 B 区（下半区）拼成 1 张高清晰度上下合并带编号缩略图。"""
     tw, th = thumb_size
-    pad = 8
-    label_w = 54
-    banner_h = 30
+    pad = 10
+    label_w = 62
+    banner_h = 34
     row_h = th + pad
     cols = 3
     canvas_w = label_w + cols * (tw + pad) + pad
     a_height = banner_h + max(1, len(a_rows)) * row_h
     b_height = banner_h + max(1, len(b_rows)) * row_h
-    divider_h = 12
+    divider_h = 14
     canvas_h = a_height + divider_h + b_height + pad
 
     canvas = Image.new("RGB", (canvas_w, canvas_h), (24, 24, 28))
     draw = ImageDraw.Draw(canvas)
+    resample = getattr(Image, "Resampling", Image).LANCZOS
 
     def _draw_section(title: str, rows: list[tuple[str, list[Image.Image]]], y_offset: int, accent: tuple[int, int, int]) -> None:
         draw.rectangle([0, y_offset, canvas_w, y_offset + banner_h], fill=accent)
-        draw.text((10, y_offset + 8), title, fill=(255, 255, 255))
+        draw.text((12, y_offset + 10), title, fill=(255, 255, 255))
         cur_y = y_offset + banner_h + 4
         for slot_id, frames in rows:
             draw.rectangle([4, cur_y, label_w - 4, cur_y + th], fill=(42, 42, 48))
-            draw.text((12, cur_y + th // 2 - 6), slot_id, fill=(255, 230, 120))
+            draw.text((14, cur_y + th // 2 - 6), slot_id, fill=(255, 230, 120))
             for idx, frame in enumerate(frames[:3]):
-                resized = frame.resize((tw, th))
+                resized = frame.resize((tw, th), resample)
                 x = label_w + idx * (tw + pad)
                 canvas.paste(resized, (x, cur_y))
             cur_y += row_h
 
     _draw_section("TOP: A-ROLL (SPEAKING SEGMENTS A1..An)", a_rows, 0, (48, 86, 148))
     draw.rectangle([0, a_height, canvas_w, a_height + divider_h], fill=(220, 180, 50))
-    _draw_section("BOTTOM: B-ROLL CANDIDATES (MUTED CUTAWAYS B1..Bm)", b_rows, a_height + divider_h, (46, 125, 92))
+    _draw_section("BOTTOM: B-ROLL CANDIDATES (CHECK WEARING MAIN GARMENT + STANDING POSTURE)", b_rows, a_height + divider_h, (46, 125, 92))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output_path, format="JPEG", quality=85)
+    canvas.save(output_path, format="JPEG", quality=88)
     return output_path
 
 
@@ -641,7 +663,7 @@ def validate_and_build_overlays(
     span_by_id = {sp.span_id: sp for sp in a_spans}
     b_by_id = {b["id"]: b for b in b_candidates}
 
-    # 1. 解析并硬校验 B-Roll 候选（双铁律硬拒：clear 必拒、非同款同色必拒）
+    # 1. 解析并硬校验 B-Roll 候选（四重铁律硬拒：未上身穿着主品必拒、非同款同色必拒、非站立姿态必拒、嘴部清晰可见必拒）
     approved_b: dict[str, dict[str, Any]] = {}
     for item in vision_result.get("b_candidates") or []:
         if not isinstance(item, dict):
@@ -649,18 +671,29 @@ def validate_and_build_overlays(
         bid = str(item.get("id") or "")
         if bid not in b_by_id:
             continue
+        wearing_main = item.get("wearing_main_garment") is True
         same_prod = item.get("same_product_same_color") is True
+        posture = str(item.get("posture") or "other").strip().lower()
         mouth = str(item.get("mouth_visibility") or "clear").strip().lower()
+        if not wearing_main:
+            warnings.append(f"拒绝垫镜 {bid}：主播未上身穿着主品衣服")
+            continue
         if not same_prod:
             warnings.append(f"拒绝垫镜 {bid}：非同款同色（防串品）")
             continue
-        if mouth == "clear":
+        if posture not in ALLOWED_BROLL_POSTURES:
+            label = _POSTURE_LABELS.get(posture, posture or "unknown")
+            warnings.append(f"拒绝垫镜 {bid}：姿态不合格（{posture}/{label}，仅允许站立全身或站立上身展示）")
+            continue
+        if mouth not in _VALID_SAFE_MOUTH:
             warnings.append(f"拒绝垫镜 {bid}：嘴部清晰可见（防假口型）")
             continue
         approved_b[bid] = {
             **b_by_id[bid],
+            "wearing_main_garment": True,
+            "posture": posture,
             "mouth_visibility": mouth,
-            "visual_tag": str(item.get("visual_tag") or "服装展示"),
+            "visual_tag": str(item.get("visual_tag") or "站立上身展示"),
         }
 
     # 2. 筛选画面评为 bad 的 A 槽位 + 单调静态纯口播 >15s 且讲版型/面料/上身效果的槽位
@@ -678,10 +711,13 @@ def validate_and_build_overlays(
     long_static_a = _find_long_static_showcase_slots(a_spans, bad_a)
     eligible_a = {**long_static_a, **bad_a}
 
+    # 宁缺毋滥：若无严格合格候选，直接保留原 A 镜头，绝不强塞不合格画面
     if not eligible_a or not approved_b:
+        if eligible_a and not approved_b:
+            warnings.append("无严格合格的站立主品上身 B-Roll 候选，宁缺毋滥保留原 A 镜头")
         return [], warnings
 
-    # 3. 优先尊重模型明确指定的 assignments（仅限 bad_a 或 long_static_a），否则按 mouth 优先级自动匹配
+    # 3. 优先尊重模型明确指定的 assignments（仅限已通过全部硬门禁的 approved_b），兜底仅从严格合格候选中按 standing_full > standing_upper 及 mouth_visibility 排序补配
     preferred_bad_pairs: list[tuple[str, str, str]] = []
     preferred_static_pairs: list[tuple[str, str, str]] = []
     for item in vision_result.get("assignments") or []:
@@ -699,7 +735,11 @@ def validate_and_build_overlays(
     mouth_rank = {"none": 0, "side": 1, "partial": 2}
     remaining_b = sorted(
         approved_b.keys(),
-        key=lambda bid: (mouth_rank.get(approved_b[bid]["mouth_visibility"], 9), bid),
+        key=lambda bid: (
+            _POSTURE_RANK.get(approved_b[bid]["posture"], 9),
+            mouth_rank.get(approved_b[bid]["mouth_visibility"], 9),
+            bid,
+        ),
     )
 
     used_a: set[str] = set()
@@ -953,17 +993,30 @@ def plan_broll_overlays(
     )
     prompt = (
         f"你是女装短视频画面质检与空镜导演（当前主品：{main_product or '主推女装'}）。\n"
-        "请查看上下合并缩略图（上半区 A1..An 为口播原画面，下半区 B1..Bm 为全时间线均匀采样的未选候选静音空镜），"
+        "请仔细查看高清晰度上下合并缩略图（上半区 A1..An 为口播原画面，下半区 B1..Bm 为全时间线均匀采样的未选候选静音空镜；每行 3 帧为该片段首/中/尾），"
         "一次性返回严格 JSON：\n"
         '{"a_slots":[{"id":"A1","quality":"good"|"bad","reason":"简短原因"}],'
-        '"b_candidates":[{"id":"B1","same_product_same_color":true,"mouth_visibility":"none"|"side"|"partial"|"clear","visual_tag":"全身显瘦/转身走动/版型细节/面料特写"}],'
+        '"b_candidates":[{"id":"B1","wearing_main_garment":true,"same_product_same_color":true,'
+        '"posture":"standing_full"|"standing_upper"|"sitting"|"chatting_or_phone"|"holding_only"|"occluded"|"other",'
+        '"mouth_visibility":"none"|"side"|"partial"|"clear","visual_tag":"站立全身显瘦/转身走动/站立上身版型/面料细节"}],'
         '"assignments":[{"a_id":"A2","b_id":"B1","reason":"替换原因"}]}\n'
         f"各口播段参考时长与主题：\n{a_brief_lines}\n"
-        "【硬标准】\n"
+        "【选镜硬标准（严格执行，宁缺毋滥）】\n"
         "1. 仅当 A 画面出现严重遮挡/背身离镜/糊掉/乱入干扰时才标 bad，正常自然口播标 good。\n"
-        "2. B 候选必须如实标注 same_product_same_color 与 mouth_visibility（正脸清晰说话必须标 clear；低头/侧身/背身/纯服装细节特写才可标 none/side/partial）。\n"
-        "3. 双铁律硬拒：严禁给 mouth_visibility==clear 或 same_product_same_color!=true 的 B 候选分配垫镜，且每个 B 候选最多使用 1 次。\n"
-        "4. assignments 可优先覆盖画面评为 bad 的槽位；若仍有同款同色且无口型风险（none/side）的优质空镜，也可为单调静态纯口播超过 15 秒且正在讲版型/面料/上身效果的 A 槽位自然安排 1 段静音展示空镜。"
+        "2. 每个 B 候选必须如实填写全部必填字段：\n"
+        "   - wearing_main_garment（bool）：主播是否已经把主品衣服真正穿在自己身上（若只是手拎、挂衣架、叠在桌上或穿了别件衣服，必须填 false）。\n"
+        "   - same_product_same_color（bool）：与上半区 A-Roll 主推款式及颜色完全一致才填 true，串品/换色必须填 false。\n"
+        "   - posture（7 选 1 枚举，看清首中尾 3 帧人物姿态与背景高度）：\n"
+        "     * standing_full：主播站立展示全身或大半身（含走动/转身/整体穿搭廓形）——最高优先级；\n"
+        "     * standing_upper：主播站立展示上半身/腰身/领口/袖口上身效果——次高优先级；\n"
+        "     * sitting：主播坐在椅子/凳子/桌前；\n"
+        "     * chatting_or_phone：闲聊互动、低头看手机/看屏幕/看提词器/和助理对话；\n"
+        "     * holding_only：仅手持衣服/挂衣架展示/未上身；\n"
+        "     * occluded：镜头严重遮挡、失焦糊屏、人员穿帮；\n"
+        "     * other：其他不符合站立上身展示的画面。\n"
+        "   - mouth_visibility：正脸清晰说话必须标 clear；背身/转身/纯身形或服装特写标 none；侧脸/低头标 side 或 partial。\n"
+        "3. 四重铁律硬拒：仅允许同时满足 wearing_main_garment==true、same_product_same_color==true、posture 为 standing_full 或 standing_upper、且 mouth_visibility!=clear 的 B 候选参与分配；严禁选用坐着、聊天、看手机、仅手持/衣架、未穿主品、遮挡或正脸清晰说话的画面；每个 B 候选最多使用 1 次。\n"
+        "4. 优先用 standing_full 其次 standing_upper 的合格候选替换 bad 槽位或 >15s 单调静态纯口播的版型/面料卖点段；若无严格合格候选，assignments 必须返回空数组 []，绝不强塞不合格画面。"
     )
 
     vision_data: dict[str, Any] | None = None

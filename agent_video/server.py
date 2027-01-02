@@ -261,6 +261,49 @@ class Application:
             self._viral = ViralPipelineService(self.root)
         return self._viral
 
+    def pipeline_lite_dedup_config_path(self) -> Path:
+        from .pipeline_lite.dedup_config import DEDUP_CONFIG_FILENAME
+        return self.data_dir / DEDUP_CONFIG_FILENAME
+
+    def get_pipeline_lite_dedup_config(self) -> dict[str, Any]:
+        from .pipeline_lite.dedup_config import bundled_font_info, load_dedup_config
+        cfg_path = self.pipeline_lite_dedup_config_path()
+        return {
+            "config": load_dedup_config(cfg_path),
+            "font": bundled_font_info(),
+            "path": str(cfg_path),
+        }
+
+    def save_pipeline_lite_dedup_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .pipeline_lite.dedup_config import bundled_font_info, save_dedup_config
+        cfg_path = self.pipeline_lite_dedup_config_path()
+        body = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+        saved = save_dedup_config(cfg_path, body if isinstance(body, dict) else {})
+        return {
+            "config": saved,
+            "font": bundled_font_info(),
+            "path": str(cfg_path),
+            "saved": True,
+        }
+
+    def reset_pipeline_lite_dedup_config(self) -> dict[str, Any]:
+        from .pipeline_lite.dedup_config import bundled_font_info, reset_dedup_config
+        cfg_path = self.pipeline_lite_dedup_config_path()
+        return {
+            "config": reset_dedup_config(cfg_path),
+            "font": bundled_font_info(),
+            "path": str(cfg_path),
+            "reset": True,
+        }
+
+    def scan_pipeline_lite_dedup_folder(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .pipeline_lite.dedup_config import scan_dedup_folder
+        folder = str(payload.get("folder") or "").strip()
+        kind = str(payload.get("kind") or "pip").strip().lower()
+        if kind not in {"pip", "stickers"}:
+            kind = "pip"
+        return scan_dedup_folder(folder, kind=kind)
+
     def _defaults(self) -> None:
         is_windows = sys.platform == "win32"
         venv_python = self.root / ".venv" / ("Scripts/python.exe" if is_windows else "bin/python")
@@ -1770,6 +1813,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/rules/vocab":
                 from . import vocab_rules
                 return self.json_response(vocab_rules.vocab_payload(self.app.data_dir / "vocab_rules.json"))
+            if path == "/api/pipeline-lite/dedup-config":
+                return self.json_response(self.app.get_pipeline_lite_dedup_config())
             if path == "/api/rules/pipeline":
                 from .rule_pipeline import load_settings
                 return self.json_response(load_settings(self.app.data_dir / "rule_pipeline.json"))
@@ -1892,6 +1937,10 @@ class Handler(BaseHTTPRequestHandler):
                 from . import vocab_rules
                 terms = payload.get("terms") if "terms" in payload else (payload.get("term") or payload.get("text"))
                 return self.json_response(vocab_rules.add_blocked_terms(terms, self.app.data_dir / "vocab_rules.json"))
+            if path == "/api/pipeline-lite/dedup-config/reset":
+                return self.json_response(self.app.reset_pipeline_lite_dedup_config())
+            if path == "/api/pipeline-lite/dedup-config/scan-folder":
+                return self.json_response(self.app.scan_pipeline_lite_dedup_folder(payload))
             if path == "/api/rules/vocab/allow":
                 from . import vocab_rules
                 terms = payload.get("terms") if "terms" in payload else (payload.get("term") or payload.get("text"))
@@ -2037,6 +2086,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response({"error": "桌面会话验证失败"}, 403)
             path = self.path.partition("?")[0]
             payload = self.read_json()
+            if path == "/api/pipeline-lite/dedup-config":
+                return self.json_response(self.app.save_pipeline_lite_dedup_config(payload))
             if path.startswith("/api/rules/pipeline/"):
                 from .rule_pipeline import save_setting
                 return self.json_response(save_setting(self.app.data_dir / "rule_pipeline.json", path.rsplit("/", 1)[1], payload))

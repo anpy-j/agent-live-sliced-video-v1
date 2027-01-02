@@ -1,18 +1,40 @@
 # -*- coding: utf-8 -*-
-"""一步式 FFmpeg 直发成片渲染器（双轨静音 B-Roll 覆画 + 防搬运去重 + ASS 烧录 + 响度统一 + BGM 人声避让）。"""
+"""一步式 FFmpeg 直发成片渲染器。
+
+单次 FFmpeg filter_complex 一步完成（零二次重编码）：
+1. 主轨切片拼接 + 静音 B-Roll 覆画
+2. 基础去重（微缩放裁切 + 微调色）
+3. 画中画随机叠加（旋转图片 1% 滤色 + 静音等长视频 1% 滤色）
+4. 四角露边贴纸（可选，支持自定义文件夹或零版权程序化柔光星光兜底）
+5. 四向慢速循环移动签名（内置 SIL OFL 开源思源黑体 Pillow 预渲染 PNG，左上->右下->右上->左下）
+6. 可选 ASS 烧录字幕（默认关闭，留给剪映人工添加；开启时同样使用内置思源黑体）
+7. 响度统一 + BGM 人声避让 + 元数据抹除
+"""
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import random
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
 from agent_video.editor.render import ass_text, ass_time, escape_filter_path, subtitle_ffmpeg
 from agent_video.engine.scripts.ffmpeg_graph import filter_complex_args
-from agent_video.engine.scripts.render_multi import dedup_visual_filter, output_size, source_fps
+from agent_video.engine.scripts.render_multi import output_size, source_fps
 from agent_video.postprocess.service import PostprocessService
 
+from .dedup_config import (
+    BUNDLED_FONT_FAMILY,
+    BUNDLED_FONT_PATH,
+    BUNDLED_FONTS_DIR,
+    build_dedup_snapshot,
+    load_dedup_config,
+    normalize_dedup_config,
+)
 from .models import BRollOverlay, LiteClause, VideoSpan
 from .publish_gate import to_simplified
 
@@ -38,6 +60,21 @@ def _atempo_chain(speed: float) -> str:
     if abs(spd - 1.0) > 1e-4 or not parts:
         parts.append(f"atempo={spd:.6f}")
     return ",".join(parts)
+
+
+def _load_bundled_pil_font(size: int) -> ImageFont.FreeTypeFont:
+    if not BUNDLED_FONT_PATH.is_file():
+        raise FileNotFoundError(f"缺少仓库内置开源字体文件：{BUNDLED_FONT_PATH}")
+    font = ImageFont.truetype(str(BUNDLED_FONT_PATH), max(10, int(size)))
+    # NotoSansSC-VF.ttf 默认字重为 Thin(100)，切换到 Medium(500) 保证中文笔画清晰均匀
+    try:
+        font.set_variation_by_name("Medium")
+    except Exception:
+        try:
+            font.set_variation_by_axes([500])
+        except Exception:
+            pass
+    return font
 
 
 def export_srt_and_txt(
@@ -74,8 +111,8 @@ def write_ass_subtitles(
     width: int,
     height: int,
 ) -> Path:
-    """生成高级女装风格 ASS 烧录字幕（白字细描边 + 轻阴影，底部安全留白）。"""
-    font = "Microsoft YaHei" if os.name == "nt" else "PingFang SC"
+    """生成高级女装风格 ASS 烧录字幕（强制使用仓库内置免费开源思源黑体 Noto Sans SC）。"""
+    font = BUNDLED_FONT_FAMILY
     font_size = max(28, min(64, int(round(width * 0.048))))
     margin_v = max(48, int(round(height * 0.14)))
     margin_lr = max(24, int(round(width * 0.06)))
@@ -113,6 +150,255 @@ def write_ass_subtitles(
     return ass_path
 
 
+def render_moving_signature_png(
+    text: str,
+    output_path: Path,
+    *,
+    font_size: int = 34,
+    opacity: float = 0.10,
+    max_width: int = 1080,
+) -> tuple[Path, int, int]:
+    """用 Pillow + 仓库内置开源思源黑体预渲染精确透明度 PNG，彻底规避 Windows drawtext/Fontconfig 问题。"""
+    clean_text = to_simplified(str(text or "袁艺灵穿搭精选")).strip() or "袁艺灵穿搭精选"
+    target_size = max(14, int(font_size))
+    font = _load_bundled_pil_font(target_size)
+
+    probe = ImageDraw.Draw(Image.new("RGBA", (16, 16), (0, 0, 0, 0)))
+    bbox = probe.textbbox((0, 0), clean_text, font=font)
+    tw = max(1, bbox[2] - bbox[0])
+    # 小分辨率测试视频等场景下自动等比缩小，确保签名有完整四向移动行程
+    limit_w = max(80, int(max_width * 0.78))
+    if tw > limit_w:
+        scaled = max(14, int(target_size * (limit_w / tw)))
+        font = _load_bundled_pil_font(scaled)
+        bbox = probe.textbbox((0, 0), clean_text, font=font)
+        tw = max(1, bbox[2] - bbox[0])
+
+    th = max(1, bbox[3] - bbox[1])
+    pad_x = 12
+    pad_y = 8
+    img_w = tw + pad_x * 2
+    img_h = th + pad_y * 2
+    # 保证偶数宽高，提升 FFmpeg overlay 兼容性
+    if img_w % 2:
+        img_w += 1
+    if img_h % 2:
+        img_h += 1
+
+    canvas = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    alpha = max(1, min(255, int(round(255.0 * float(opacity)))))
+    shadow_alpha = max(1, int(round(alpha * 0.45)))
+    origin_x = pad_x - bbox[0]
+    origin_y = pad_y - bbox[1]
+
+    # 极轻阴影保证浅色衣物上同样可辨识，主字严格按配置透明度渲染
+    draw.text((origin_x + 1, origin_y + 1), clean_text, font=font, fill=(12, 16, 24, shadow_alpha))
+    draw.text((origin_x, origin_y), clean_text, font=font, fill=(255, 255, 255, alpha))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(output_path, format="PNG")
+    return output_path, img_w, img_h
+
+
+def build_four_way_signature_expr(
+    width: int,
+    height: int,
+    sig_w: int,
+    sig_h: int,
+    *,
+    cycle_seconds: float = 32.0,
+    margin_ratio: float = 0.05,
+) -> tuple[str, str]:
+    """生成严格四向慢速匀速循环轨迹表达式：左上角 -> 右下角 -> 右上角 -> 左下角 -> 回到左上角。"""
+    period = max(4.0, float(cycle_seconds))
+    q = period / 4.0
+    mx = max(6, int(round(width * margin_ratio)))
+    my = max(6, int(round(height * margin_ratio)))
+    x0 = mx
+    x1 = max(x0, width - sig_w - mx)
+    y0 = my
+    y1 = max(y0, height - sig_h - my)
+    dx = x1 - x0
+    dy = y1 - y0
+    mod_t = f"mod(t,{period:.4f})"
+    x_expr = (
+        f"if(lt({mod_t},{q:.4f}),{x0}+{dx}*({mod_t}/{q:.4f}),"
+        f"if(lt({mod_t},{2 * q:.4f}),{x1},"
+        f"if(lt({mod_t},{3 * q:.4f}),{x1}-{dx}*(({mod_t}-{2 * q:.4f})/{q:.4f}),"
+        f"{x0})))"
+    )
+    y_expr = (
+        f"if(lt({mod_t},{q:.4f}),{y0}+{dy}*({mod_t}/{q:.4f}),"
+        f"if(lt({mod_t},{2 * q:.4f}),{y1}-{dy}*(({mod_t}-{q:.4f})/{q:.4f}),"
+        f"if(lt({mod_t},{3 * q:.4f}),{y0}+{dy}*(({mod_t}-{2 * q:.4f})/{q:.4f}),"
+        f"{y1}-{dy}*(({mod_t}-{3 * q:.4f})/{q:.4f}))))"
+    )
+    return x_expr, y_expr
+
+
+def _generate_procedural_corner_badge(size: int, variant: int) -> Image.Image:
+    """零版权程序化生成柔光/星光角标素材（纯算法绘制，绝无第三方素材侵权风险）。"""
+    dim = max(48, int(size))
+    img = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    cx = dim / 2.0
+    cy = dim / 2.0
+    palettes = [
+        ((255, 244, 214), (242, 202, 138)),  # 暖金柔光
+        ((220, 250, 245), (120, 232, 214)),  # 天青灵雾
+        ((244, 234, 255), (188, 160, 255)),  # 星辉淡紫
+        ((255, 236, 242), (248, 186, 208)),  # 轻奢柔粉
+    ]
+    core_rgb, halo_rgb = palettes[variant % len(palettes)]
+
+    # 柔和同心径向光晕
+    glow = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    for step in range(5, 0, -1):
+        r = dim * 0.44 * (step / 5.0)
+        a = int(38 + (5 - step) * 28)
+        gdraw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*halo_rgb, a))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(2.0, dim * 0.09)))
+    img = Image.alpha_composite(img, glow)
+
+    # 精致四角星芒（4-point star）+ 伴星微点
+    star = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(star)
+    r_outer = dim * 0.34
+    r_inner = dim * 0.08
+    pts: list[tuple[float, float]] = []
+    for i in range(8):
+        ang = math.radians(i * 45.0)
+        rad = r_outer if i % 2 == 0 else r_inner
+        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
+    sdraw.polygon(pts, fill=(*core_rgb, 230))
+    for ox, oy, sr in [(-0.24, -0.22, 0.045), (0.25, -0.18, 0.035), (0.20, 0.24, 0.04)]:
+        px = cx + dim * ox
+        py = cy + dim * oy
+        pr = max(1.5, dim * sr)
+        sdraw.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(255, 255, 255, 210))
+    img = Image.alpha_composite(img, star)
+    return img
+
+
+def _apply_image_opacity(img: Image.Image, opacity: float) -> Image.Image:
+    rgba = img.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    factor = max(0.01, min(1.0, float(opacity)))
+    scaled_alpha = alpha.point(lambda p: int(round(p * factor)))
+    rgba.putalpha(scaled_alpha)
+    return rgba
+
+
+def prepare_corner_sticker_overlays(
+    width: int,
+    height: int,
+    work_dir: Path,
+    *,
+    sticker_files: list[str],
+    peek_ratio: float = 0.06,
+    opacity: float = 0.22,
+    random_rotate: bool = True,
+    rng: random.Random | None = None,
+) -> tuple[Path | None, list[dict[str, Any]]]:
+    """构建四角露边贴纸层：静态/程序化贴纸合成为 1 张全幅透明 PNG；动态 GIF 返回 FFmpeg 叠层列表。"""
+    chooser = rng or random.Random()
+    peek_px = max(16, int(round(width * max(0.02, min(0.16, float(peek_ratio))))))
+    # 贴纸尺寸为露边宽度的 2 倍，圆心置于四角顶点附近，保证仅露边角约 peek_ratio 且不挡画面主体
+    sticker_size = max(36, peek_px * 2)
+    corner_positions = [
+        ("top_left", -sticker_size // 2, -sticker_size // 2),
+        ("top_right", width - sticker_size // 2, -sticker_size // 2),
+        ("bottom_left", -sticker_size // 2, height - sticker_size // 2),
+        ("bottom_right", width - sticker_size // 2, height - sticker_size // 2),
+    ]
+
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    has_static = False
+    animated_gifs: list[dict[str, Any]] = []
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    variants = [0, 1, 2, 3]
+    if random_rotate:
+        chooser.shuffle(variants)
+
+    for idx, (corner_name, cx_pos, cy_pos) in enumerate(corner_positions):
+        src_path = Path(sticker_files[idx]) if idx < len(sticker_files) and sticker_files[idx] else None
+        is_anim_gif = False
+        loaded_img: Image.Image | None = None
+        if src_path is not None and src_path.is_file():
+            try:
+                with Image.open(src_path) as im:
+                    if getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1:
+                        is_anim_gif = True
+                    else:
+                        loaded_img = im.convert("RGBA")
+            except Exception:
+                loaded_img = None
+
+        if is_anim_gif and src_path is not None:
+            animated_gifs.append(
+                {
+                    "corner": corner_name,
+                    "path": str(src_path),
+                    "size": sticker_size,
+                    "x": cx_pos,
+                    "y": cy_pos,
+                    "opacity": max(0.02, min(0.85, float(opacity))),
+                }
+            )
+            continue
+
+        badge = loaded_img if loaded_img is not None else _generate_procedural_corner_badge(sticker_size, variants[idx])
+        badge = badge.resize((sticker_size, sticker_size), resample)
+        if random_rotate:
+            angle = chooser.uniform(-22.0, 22.0)
+            badge = badge.rotate(angle, resample=Image.Resampling.BICUBIC, expand=False)
+        badge = _apply_image_opacity(badge, opacity)
+        canvas.alpha_composite(badge, dest=(cx_pos, cy_pos))
+        has_static = True
+
+    static_path: Path | None = None
+    if has_static:
+        static_path = work_dir / "corner_stickers.png"
+        static_path.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(static_path, format="PNG")
+    return static_path, animated_gifs
+
+
+def build_basic_dedup_filter(
+    width: int,
+    height: int,
+    seed: int,
+    basic_cfg: dict[str, Any],
+) -> str | None:
+    """根据基础去重配置构建微缩放裁切 + 微调色滤镜链。"""
+    s = abs(int(seed))
+    parts: list[str] = []
+    if basic_cfg.get("micro_zoom", True):
+        z_min = float(basic_cfg.get("zoom_min", 1.02))
+        z_max = float(basic_cfg.get("zoom_max", 1.05))
+        if z_max < z_min:
+            z_max = z_min
+        frac = (s % 101) / 100.0
+        zoom = z_min + (z_max - z_min) * frac
+        if zoom > 1.0005:
+            scaled_w = max(width + 2, int(round(width * zoom)) // 2 * 2)
+            scaled_h = max(height + 2, int(round(height * zoom)) // 2 * 2)
+            parts.append(f"scale={scaled_w}:{scaled_h}:flags=lanczos")
+            parts.append(f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2")
+    if basic_cfg.get("micro_color", True):
+        brightness = round((((s // 7) % 25) - 12) / 1000.0, 4)  # -0.012 .. +0.012
+        contrast = round(1.01 + ((s // 13) % 26) / 1000.0, 4)  # 1.010 .. 1.035
+        saturation = round(1.01 + ((s // 19) % 36) / 1000.0, 4)  # 1.010 .. 1.045
+        parts.append(f"eq=brightness={brightness:.4f}:contrast={contrast:.4f}:saturation={saturation:.4f}")
+    if not parts:
+        return None
+    parts.append("setsar=1")
+    return ",".join(parts)
+
+
 def find_library_bgm(postprocess_root: str | Path | None) -> Path | None:
     """只读查询 PostprocessService 音频库中可用的 BGM 文件，无可用素材时返回 None。"""
     if not postprocess_root:
@@ -147,7 +433,10 @@ def render_direct_publish(
     overlays: list[BRollOverlay] | None = None,
     bgm_path: str | Path | None = None,
     postprocess_root: str | Path | None = None,
-    burn_subtitles: bool = True,
+    burn_subtitles: bool | None = None,
+    dedup_config: dict[str, Any] | None = None,
+    dedup_config_path: str | Path | None = None,
+    dedup_snapshot: dict[str, Any] | None = None,
     dedup_seed: int | None = None,
     crf: int = 18,
     preset: str = "fast",
@@ -161,6 +450,33 @@ def render_direct_publish(
     work_dir = out_path.parent / f".lite_render_{out_path.stem}"
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    # 解析本次生效的去重配置与素材快照
+    seed = dedup_seed if dedup_seed is not None else int(hashlib.sha256(out_path.stem.encode("utf-8")).hexdigest()[:8], 16)
+    rng = random.Random(seed)
+    if dedup_snapshot is not None:
+        effective_cfg = normalize_dedup_config(dedup_snapshot.get("effective_config"))
+        snapshot = {
+            **dedup_snapshot,
+            "effective_config": effective_cfg,
+            "selected_assets": dict(dedup_snapshot.get("selected_assets") or {}),
+        }
+    else:
+        raw_cfg = (
+            normalize_dedup_config(dedup_config)
+            if dedup_config is not None
+            else (load_dedup_config(dedup_config_path) if dedup_config_path is not None else normalize_dedup_config(None))
+        )
+        snapshot = build_dedup_snapshot(raw_cfg, rng=rng)
+        effective_cfg = snapshot["effective_config"]
+
+    effective_burn = bool(effective_cfg["burn_subtitles"]) if burn_subtitles is None else bool(burn_subtitles)
+    effective_cfg["burn_subtitles"] = effective_burn
+    selected_assets = snapshot["selected_assets"]
+    pip_cfg = effective_cfg["pip"]
+    sig_cfg = effective_cfg["moving_signature"]
+    cs_cfg = effective_cfg["corner_stickers"]
+    basic_cfg = effective_cfg["basic_dedup"]
+
     first_src = spans[0].source_path
     width, height = output_size(first_src, None, None)
     raw_fps = source_fps(first_src)
@@ -168,17 +484,19 @@ def render_direct_publish(
     total_duration = max(sp.target_end for sp in spans)
 
     srt_path, txt_path = export_srt_and_txt(spans, out_path.parent, out_path.stem)
-    ass_path = write_ass_subtitles(spans, work_dir / "subtitles.ass", width=width, height=height) if burn_subtitles else None
+    ass_path = write_ass_subtitles(spans, work_dir / "subtitles.ass", width=width, height=height) if effective_burn else None
 
     resolved_bgm: Path | None = None
-    if bgm_path and Path(bgm_path).is_file():
-        resolved_bgm = Path(bgm_path).expanduser().resolve()
-    elif postprocess_root:
-        resolved_bgm = find_library_bgm(postprocess_root)
+    if basic_cfg.get("bgm_ducking", True):
+        if bgm_path and Path(bgm_path).is_file():
+            resolved_bgm = Path(bgm_path).expanduser().resolve()
+        elif postprocess_root:
+            resolved_bgm = find_library_bgm(postprocess_root)
 
-    ffmpeg_bin = subtitle_ffmpeg() if (burn_subtitles and ass_path is not None) else "ffmpeg"
+    ffmpeg_bin = subtitle_ffmpeg() if (effective_burn and ass_path is not None) else "ffmpeg"
     cmd: list[str] = [ffmpeg_bin, "-hide_banner", "-y", "-v", "error"]
     filters: list[str] = []
+    applied_layers: list[str] = []
 
     input_idx = 0
     # 1. 主轨输入与音画切片
@@ -226,19 +544,136 @@ def render_direct_publish(
         cur_v = next_v
         input_idx += 1
 
-    # 3. 轻度防搬运去重滤镜
-    seed = dedup_seed if dedup_seed is not None else int(hashlib.sha256(out_path.stem.encode("utf-8")).hexdigest()[:8], 16)
-    filters.append(f"[{cur_v}]{dedup_visual_filter(width, height, seed)}[vdedup]")
-    cur_v = "vdedup"
+    # 3. 基础去重（微缩放裁切 + 微调色）
+    basic_vf = build_basic_dedup_filter(width, height, seed, basic_cfg)
+    if basic_vf:
+        filters.append(f"[{cur_v}]{basic_vf}[vdedup]")
+        cur_v = "vdedup"
+        if basic_cfg.get("micro_zoom", True):
+            applied_layers.append("micro_zoom")
+        if basic_cfg.get("micro_color", True):
+            applied_layers.append("micro_color")
 
-    # 4. 烧录纠错 ASS 字幕
-    if burn_subtitles and ass_path is not None:
-        filters.append(f"[{cur_v}]subtitles=filename='{escape_filter_path(ass_path)}'[vsub]")
+    # 4. 画中画随机叠加（1 张旋转图片 1% 滤色 + 1 个静音循环等长视频 1% 滤色）
+    blend_mode = str(pip_cfg.get("blend_mode") or "screen")
+    if pip_cfg.get("enabled", True):
+        pip_img = selected_assets.get("pip_image")
+        if pip_img and Path(pip_img).is_file():
+            diag = int(math.ceil(math.hypot(width, height))) + 4
+            if diag % 2:
+                diag += 1
+            rad_per_sec = math.radians(float(pip_cfg.get("image_rotate_deg_per_sec", 8.0)))
+            img_opacity = float(pip_cfg.get("image_opacity", 0.01))
+            cmd += ["-loop", "1", "-framerate", f"{fps:.6f}", "-t", f"{total_duration + 1.0:.6f}", "-i", str(pip_img)]
+            filters.append(f"[{cur_v}]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[base_pimg]")
+            filters.append(
+                f"[{input_idx}:v]scale={diag}:{diag}:force_original_aspect_ratio=increase,"
+                f"crop={diag}:{diag},"
+                f"rotate=a='t*{rad_per_sec:.6f}':ow={width}:oh={height}:c=black,"
+                f"fps={fps:.6f},format=yuv420p,setsar=1,"
+                f"trim=duration={total_duration + 0.5:.6f},setpts=PTS-STARTPTS[pip_img]"
+            )
+            filters.append(
+                f"[base_pimg][pip_img]blend=all_mode={blend_mode}:all_opacity={img_opacity:.4f}:shortest=1[vpip_img]"
+            )
+            cur_v = "vpip_img"
+            input_idx += 1
+            applied_layers.append("pip_image")
+
+        pip_vid = selected_assets.get("pip_video")
+        if pip_vid and Path(pip_vid).is_file():
+            vid_opacity = float(pip_cfg.get("video_opacity", 0.01))
+            cmd += ["-stream_loop", "-1", "-i", str(pip_vid)]
+            filters.append(f"[{cur_v}]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[base_pvid]")
+            filters.append(
+                f"[{input_idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},fps={fps:.6f},format=yuv420p,setsar=1,"
+                f"trim=duration={total_duration + 0.5:.6f},setpts=PTS-STARTPTS[pip_vid]"
+            )
+            filters.append(
+                f"[base_pvid][pip_vid]blend=all_mode={blend_mode}:all_opacity={vid_opacity:.4f}:shortest=1[vpip_vid]"
+            )
+            cur_v = "vpip_vid"
+            input_idx += 1
+            applied_layers.append("pip_video")
+
+    # 5. 四角露边贴纸（默认关；开启时支持文件夹或程序化零版权柔光星光兜底）
+    if cs_cfg.get("enabled", False):
+        static_sticker_png, anim_gifs = prepare_corner_sticker_overlays(
+            width,
+            height,
+            work_dir,
+            sticker_files=list(selected_assets.get("corner_stickers") or []),
+            peek_ratio=float(cs_cfg.get("peek_ratio", 0.06)),
+            opacity=float(cs_cfg.get("opacity", 0.22)),
+            random_rotate=bool(cs_cfg.get("random_rotate", True)),
+            rng=rng,
+        )
+        if static_sticker_png is not None and static_sticker_png.is_file():
+            cmd += ["-i", str(static_sticker_png)]
+            filters.append(
+                f"[{cur_v}][{input_idx}:v]overlay=x=0:y=0:eof_action=repeat:shortest=0[vstickers]"
+            )
+            cur_v = "vstickers"
+            input_idx += 1
+        for g_idx, g_item in enumerate(anim_gifs):
+            cmd += ["-ignore_loop", "0", "-i", g_item["path"]]
+            sz = int(g_item["size"])
+            op = float(g_item["opacity"])
+            gx = int(g_item["x"])
+            gy = int(g_item["y"])
+            filters.append(
+                f"[{input_idx}:v]scale={sz}:{sz}:force_original_aspect_ratio=decrease,"
+                f"format=rgba,colorchannelmixer=aa={op:.4f}[cgif{g_idx}]"
+            )
+            next_v = f"vcgif{g_idx}"
+            filters.append(
+                f"[{cur_v}][cgif{g_idx}]overlay=x={gx}:y={gy}:eof_action=repeat:shortest=1[{next_v}]"
+            )
+            cur_v = next_v
+            input_idx += 1
+        if static_sticker_png is not None or anim_gifs:
+            applied_layers.append("corner_stickers")
+
+    # 6. 四向慢速循环移动签名（强制使用仓库内置开源思源黑体预渲染透明 PNG）
+    sig_png_path: Path | None = None
+    if sig_cfg.get("enabled", True):
+        sig_png_path, sig_w, sig_h = render_moving_signature_png(
+            str(sig_cfg.get("text") or "袁艺灵穿搭精选"),
+            work_dir / "moving_signature.png",
+            font_size=int(sig_cfg.get("font_size", 34)),
+            opacity=float(sig_cfg.get("opacity", 0.10)),
+            max_width=width,
+        )
+        x_expr, y_expr = build_four_way_signature_expr(
+            width,
+            height,
+            sig_w,
+            sig_h,
+            cycle_seconds=float(sig_cfg.get("cycle_seconds", 32.0)),
+            margin_ratio=float(sig_cfg.get("margin_ratio", 0.05)),
+        )
+        cmd += ["-i", str(sig_png_path)]
+        filters.append(
+            f"[{cur_v}][{input_idx}:v]overlay=x='{x_expr}':y='{y_expr}':eof_action=repeat:shortest=0[vsig]"
+        )
+        cur_v = "vsig"
+        input_idx += 1
+        applied_layers.append("moving_signature")
+
+    # 7. 可选烧录纠错 ASS 字幕（默认关闭；开启时通过 fontsdir 强制使用仓库内置思源黑体）
+    if effective_burn and ass_path is not None:
+        filters.append(
+            f"[{cur_v}]subtitles=filename='{escape_filter_path(ass_path)}':"
+            f"fontsdir='{escape_filter_path(BUNDLED_FONTS_DIR)}'[vsub]"
+        )
         cur_v = "vsub"
+        applied_layers.append("burn_subtitles")
 
-    # 5. 音频层：loudnorm + 可选循环 BGM 与 sidechaincompress 人声避让（ducking）
+    # 8. 音频层：loudnorm + 可选循环 BGM 与 sidechaincompress 人声避让（ducking）
     filters.append("[amain]loudnorm=I=-14:TP=-1.0:LRA=9,alimiter=limit=0.95:level=disabled[anorm]")
     if resolved_bgm is not None:
+        bgm_vol = float(basic_cfg.get("bgm_volume", 0.14))
         cmd += ["-stream_loop", "-1", "-i", str(resolved_bgm)]
         fade_in = min(0.4, total_duration * 0.2)
         fade_out = min(0.8, total_duration * 0.25)
@@ -246,13 +681,14 @@ def render_direct_publish(
         filters.append(
             f"[{input_idx}:a]atrim=duration={total_duration:.6f},asetpts=PTS-STARTPTS,"
             f"aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
-            f"volume=0.14,afade=t=in:st=0:d={fade_in:.3f},"
+            f"volume={bgm_vol:.4f},afade=t=in:st=0:d={fade_in:.3f},"
             f"afade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}[bgm_raw]"
         )
         filters.append("[anorm]asplit=2[v_mix][v_sc]")
         filters.append("[bgm_raw][v_sc]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=250[bgm_duck]")
         filters.append("[v_mix][bgm_duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[aout]")
         input_idx += 1
+        applied_layers.append("bgm_ducking")
     else:
         filters.append("[anorm]anull[aout]")
 
@@ -263,10 +699,12 @@ def render_direct_publish(
         f"[{cur_v}]",
         "-map",
         "[aout]",
-        "-map_metadata",
-        "-1",
-        "-map_chapters",
-        "-1",
+    ]
+    if basic_cfg.get("strip_metadata", True):
+        cmd += ["-map_metadata", "-1", "-map_chapters", "-1"]
+        applied_layers.append("strip_metadata")
+
+    cmd += [
         "-c:v",
         "libx264",
         "-crf",
@@ -298,13 +736,18 @@ def render_direct_publish(
         if os.path.exists(filter_script):
             os.unlink(filter_script)
 
+    snapshot["applied_layers"] = list(applied_layers)
     return {
         "output_mp4": str(out_path),
         "output_srt": str(srt_path),
         "output_txt": str(txt_path),
         "ass_path": str(ass_path) if ass_path else None,
+        "burn_subtitles": effective_burn,
         "bgm_used": str(resolved_bgm) if resolved_bgm else None,
         "overlay_count": len(active_overlays),
+        "signature_png": str(sig_png_path) if sig_png_path else None,
+        "applied_dedup_layers": applied_layers,
+        "dedup_snapshot": snapshot,
         "width": width,
         "height": height,
         "fps": fps,

@@ -1229,6 +1229,7 @@ async function route(){
     if(hash.startsWith('#/editor'))return await window.LiveCutEditor.mount(app);
     if(hash.startsWith('#/review')){setCrumb('成品终审');return await window.LiveCutReview.mount(app);}
     if(hash==='#/postprocess'){setCrumb('视频后处理');return await window.LiveCutPostprocess.mount(app);}
+    if(hash==='#/dedup-config'){setCrumb('去重配置');return await window.LiveCutDedupConfig.mount(app);}
     return await renderDashboard();
   }catch(e){app.innerHTML=`<div class="danger-box">${escapeHtml(e.message)}</div>`;}
 }

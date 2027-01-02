@@ -278,3 +278,79 @@ def test_runner_dispatch_and_succeed_for_draft_clean_and_direct_publish(tmp_path
     assert yellow_done["progress"] == 100
     deliver_stage = [s for s in yellow_done["stages"] if s["stage_id"] == "deliver"][0]
     assert "黄灯拦截" in deliver_stage["message"]
+
+
+def test_server_pipeline_lite_dedup_config_http_routes(tmp_path: Path) -> None:
+    import threading
+    import urllib.request
+    from agent_video.server import Server
+
+    app = Application(tmp_path / "app_root")
+    server = Server(("127.0.0.1", 0), app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def call(method: str, path: str, body: dict | None = None) -> dict:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            base + path,
+            data=data,
+            method=method,
+            headers={
+                "Content-Type": "application/json",
+                "X-LiveCut-Desktop": os.environ.get("LIVECUT_DESKTOP_TOKEN", ""),
+            },
+        )
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # 1. GET 默认配置与开源字体信息
+        got = call("GET", "/api/pipeline-lite/dedup-config")
+        assert got["config"]["burn_subtitles"] is False
+        assert got["config"]["moving_signature"]["text"] == "袁艺灵穿搭精选"
+        assert got["font"]["family"] == "Noto Sans SC"
+        assert got["font"]["available"] is True
+
+        # 2. POST scan-folder 扫描测试目录
+        media_dir = tmp_path / "pip_scan_dir"
+        media_dir.mkdir()
+        (media_dir / "bg1.png").write_bytes(b"png")
+        (media_dir / "clip1.mp4").write_bytes(b"mp4")
+        (media_dir / "sparkle.gif").write_bytes(b"gif")
+        scan_pip = call("POST", "/api/pipeline-lite/dedup-config/scan-folder", {"folder": str(media_dir), "kind": "pip"})
+        assert scan_pip["exists"] is True
+        assert scan_pip["image_count"] == 1 and scan_pip["video_count"] == 1
+        assert "bg1.png" in scan_pip["image_samples"]
+        assert "clip1.mp4" in scan_pip["video_samples"]
+
+        scan_st = call("POST", "/api/pipeline-lite/dedup-config/scan-folder", {"folder": str(media_dir), "kind": "stickers"})
+        assert scan_st["sticker_count"] == 2  # bg1.png + sparkle.gif
+
+        # 3. PUT 保存自定义配置并校验落盘到 data/pipeline_lite_dedup.json
+        saved = call(
+            "PUT",
+            "/api/pipeline-lite/dedup-config",
+            {
+                "burn_subtitles": False,
+                "pip": {"enabled": True, "folder": str(media_dir), "image_opacity": 0.015, "video_opacity": 0.01},
+                "moving_signature": {"enabled": True, "text": "专属品牌签名", "opacity": 0.12, "font_size": 36, "cycle_seconds": 28},
+                "corner_stickers": {"enabled": True, "peek_ratio": 0.07},
+            },
+        )
+        assert saved["saved"] is True
+        assert saved["config"]["moving_signature"]["text"] == "专属品牌签名"
+        assert saved["config"]["corner_stickers"]["enabled"] is True
+        assert (app.data_dir / "pipeline_lite_dedup.json").is_file()
+
+        # 4. POST reset 恢复默认
+        reset_res = call("POST", "/api/pipeline-lite/dedup-config/reset", {})
+        assert reset_res["reset"] is True
+        assert reset_res["config"]["moving_signature"]["text"] == "袁艺灵穿搭精选"
+        assert reset_res["config"]["corner_stickers"]["enabled"] is False
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+

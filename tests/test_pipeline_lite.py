@@ -253,9 +253,9 @@ def test_vision_broll_collage_cmd_env_and_hard_guards(tmp_path: Path):
             {"id": "A2", "quality": "bad", "reason": "糊镜"},
         ],
         "b_candidates": [
-            {"id": "B1", "same_product_same_color": True, "mouth_visibility": "none", "visual_tag": "全身显瘦"},
-            {"id": "B2", "same_product_same_color": True, "mouth_visibility": "clear", "visual_tag": "正脸口播"},
-            {"id": "B3", "same_product_same_color": False, "mouth_visibility": "none", "visual_tag": "串品"},
+            {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "none", "visual_tag": "全身显瘦"},
+            {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_upper", "mouth_visibility": "clear", "visual_tag": "正脸口播"},
+            {"id": "B3", "wearing_main_garment": True, "same_product_same_color": False, "posture": "standing_full", "mouth_visibility": "none", "visual_tag": "串品"},
         ],
         "assignments": [
             {"a_id": "A1", "b_id": "B1", "reason": "合规空镜"},
@@ -395,7 +395,7 @@ def test_render_and_run_lite_pipeline_modes(tmp_path: Path):
     def mock_vision(collage_path, prompt, a_meta, b_meta):
         return {
             "a_slots": [{"id": a_meta[0]["id"], "quality": "bad", "reason": "测试替换"}],
-            "b_candidates": [{"id": b_meta[0]["id"], "same_product_same_color": True, "mouth_visibility": "none", "visual_tag": "细节"}],
+            "b_candidates": [{"id": b_meta[0]["id"], "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "none", "visual_tag": "细节"}],
             "assignments": [{"a_id": a_meta[0]["id"], "b_id": b_meta[0]["id"], "reason": "测试"}],
         }
 
@@ -564,8 +564,8 @@ def test_stratified_broll_sampling_and_long_static_showcase_slot():
     vr = {
         "a_slots": [{"id": "A1", "quality": "good", "reason": "正常正脸口播"}],
         "b_candidates": [
-            {"id": "B1", "same_product_same_color": True, "mouth_visibility": "none", "visual_tag": "面料特写"},
-            {"id": "B2", "same_product_same_color": True, "mouth_visibility": "clear", "visual_tag": "正脸说话"},
+            {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_upper", "mouth_visibility": "none", "visual_tag": "面料特写"},
+            {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_upper", "mouth_visibility": "clear", "visual_tag": "正脸说话"},
         ],
         "assignments": [
             {"a_id": "A1", "b_id": "B1", "reason": "超15s静态口播插入面料特写"},
@@ -712,3 +712,250 @@ def test_direct_publish_self_healing_loop_recovers_to_green(tmp_path: Path):
     assert res.output_mp4 and Path(res.output_mp4).is_file()
     final_ids = [c.id for sp in res.spans for c in sp.clauses]
     assert final_ids == [0, 2]
+    assert (tmp_path / "ws_heal" / "dedup_snapshot.json").is_file()
+
+
+# 13. 二期：B-Roll 选镜四重硬门禁 + 严格排序兜底 + 宁缺毋滥不强塞
+def test_vision_broll_phase2_hard_gates_and_strict_fallback():
+    spans = [
+        VideoSpan("A1", "a.mp4", 0.0, 4.0, target_start=0.0, target_end=4.0),
+        VideoSpan("A2", "a.mp4", 5.0, 9.0, target_start=4.0, target_end=8.0),
+    ]
+    b_cands = [
+        {"id": f"B{i}", "source_path": "b.mp4", "source_start": i * 5.0, "source_end": i * 5.0 + 4.0}
+        for i in range(1, 9)
+    ]
+
+    # 13a. 全部不合格（坐姿、聊天看手机、仅手持衣架、遮挡、未穿主品、串品、清晰张嘴）：宁缺毋滥，返回 0 垫镜
+    vr_all_bad = {
+        "a_slots": [{"id": "A1", "quality": "bad", "reason": "背身遮挡"}],
+        "b_candidates": [
+            {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "posture": "sitting", "mouth_visibility": "none"},
+            {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "posture": "chatting_or_phone", "mouth_visibility": "side"},
+            {"id": "B3", "wearing_main_garment": True, "same_product_same_color": True, "posture": "holding_only", "mouth_visibility": "none"},
+            {"id": "B4", "wearing_main_garment": True, "same_product_same_color": True, "posture": "occluded", "mouth_visibility": "none"},
+            {"id": "B5", "wearing_main_garment": False, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "none"},
+            {"id": "B6", "wearing_main_garment": True, "same_product_same_color": False, "posture": "standing_full", "mouth_visibility": "none"},
+            {"id": "B7", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "clear"},
+            {"id": "B8", "wearing_main_garment": True, "same_product_same_color": True, "posture": "other", "mouth_visibility": "none"},
+        ],
+        "assignments": [{"a_id": "A1", "b_id": "B1", "reason": "模型试图强塞坐姿"}],
+    }
+    overlays_bad, warns_bad = validate_and_build_overlays(vr_all_bad, spans, b_cands)
+    assert overlays_bad == []
+    assert any("sitting" in w for w in warns_bad)
+    assert any("chatting_or_phone" in w for w in warns_bad)
+    assert any("holding_only" in w for w in warns_bad)
+    assert any("未上身穿着主品" in w for w in warns_bad)
+    assert any("宁缺毋滥" in w for w in warns_bad)
+
+    # 13b. 兜底补配排序严格按 standing_full > standing_upper 且 mouth_visibility (none > side > partial)
+    vr_rank = {
+        "a_slots": [
+            {"id": "A1", "quality": "bad", "reason": "糊镜"},
+            {"id": "A2", "quality": "bad", "reason": "遮挡"},
+        ],
+        "b_candidates": [
+            {"id": "B1", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_upper", "mouth_visibility": "none"},
+            {"id": "B2", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "side"},
+            {"id": "B3", "wearing_main_garment": True, "same_product_same_color": True, "posture": "standing_full", "mouth_visibility": "none"},
+            {"id": "B4", "wearing_main_garment": True, "same_product_same_color": True, "posture": "sitting", "mouth_visibility": "none"},
+        ],
+        "assignments": [],
+    }
+    overlays_rank, _ = validate_and_build_overlays(vr_rank, spans, b_cands[:4])
+    assert [ov.b_candidate_id for ov in overlays_rank] == ["B3", "B2"]  # standing_full+none 优先，其次 standing_full+side
+
+
+# 14. 二期：去重配置持久化读写、重置与文件夹随机抽选（混合/纯图/纯视频/空目录/贴纸兜底）
+def test_dedup_config_persistence_and_folder_selection(tmp_path: Path):
+    import random
+    from agent_video.pipeline_lite.dedup_config import (
+        bundled_font_info,
+        load_dedup_config,
+        pick_corner_stickers,
+        pick_pip_materials,
+        reset_dedup_config,
+        save_dedup_config,
+        scan_dedup_folder,
+    )
+
+    cfg_path = tmp_path / "data" / "pipeline_lite_dedup.json"
+    default_cfg = load_dedup_config(cfg_path)
+    assert default_cfg["burn_subtitles"] is False
+    assert default_cfg["pip"]["enabled"] is True
+    assert default_cfg["pip"]["image_opacity"] == 0.01
+    assert default_cfg["pip"]["video_opacity"] == 0.01
+    assert default_cfg["moving_signature"]["enabled"] is True
+    assert default_cfg["moving_signature"]["text"] == "袁艺灵穿搭精选"
+    assert default_cfg["moving_signature"]["opacity"] == 0.10
+    assert default_cfg["moving_signature"]["font_size"] == 34
+    assert default_cfg["moving_signature"]["cycle_seconds"] == 32.0
+    assert default_cfg["corner_stickers"]["enabled"] is False
+    assert default_cfg["corner_stickers"]["peek_ratio"] == 0.06
+    assert default_cfg["basic_dedup"]["bgm_volume"] == 0.14
+    assert default_cfg["basic_dedup"]["strip_metadata"] is True
+
+    font_meta = bundled_font_info()
+    assert font_meta["available"] is True and font_meta["family"] == "Noto Sans SC"
+
+    saved = save_dedup_config(
+        cfg_path,
+        {
+            "burn_subtitles": True,
+            "pip": {"enabled": True, "folder": str(tmp_path / "mixed"), "image_opacity": 0.02},
+            "moving_signature": {"text": "自定义签名", "opacity": 0.15, "cycle_seconds": 24},
+            "corner_stickers": {"enabled": True, "peek_ratio": 0.08},
+        },
+    )
+    assert cfg_path.is_file()
+    reloaded = load_dedup_config(cfg_path)
+    assert reloaded == saved
+    assert reloaded["burn_subtitles"] is True
+    assert reloaded["moving_signature"]["text"] == "自定义签名"
+    assert reloaded["corner_stickers"]["enabled"] is True
+
+    reset_cfg = reset_dedup_config(cfg_path)
+    assert reset_cfg["burn_subtitles"] is False
+    assert reset_cfg["moving_signature"]["text"] == "袁艺灵穿搭精选"
+    assert reset_cfg["corner_stickers"]["enabled"] is False
+
+    # 混合目录
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    (mixed / "a.png").write_bytes(b"png")
+    (mixed / "b.webp").write_bytes(b"webp")
+    (mixed / "c.mp4").write_bytes(b"mp4")
+    (mixed / "d.mov").write_bytes(b"mov")
+    (mixed / "ignore.txt").write_text("x", encoding="utf-8")
+    scan_mixed = scan_dedup_folder(mixed, kind="pip")
+    assert scan_mixed["exists"] is True and scan_mixed["image_count"] == 2 and scan_mixed["video_count"] == 2
+    pick_m = pick_pip_materials(mixed, rng=random.Random(42))
+    assert pick_m["image"] is not None and pick_m["video"] is not None
+
+    # 纯图目录（优雅降级）
+    img_only = tmp_path / "img_only"
+    img_only.mkdir()
+    (img_only / "only.jpg").write_bytes(b"jpg")
+    pick_i = pick_pip_materials(img_only, rng=random.Random(42))
+    assert pick_i["image"] is not None and pick_i["video"] is None
+
+    # 纯视频目录（优雅降级）
+    vid_only = tmp_path / "vid_only"
+    vid_only.mkdir()
+    (vid_only / "only.mp4").write_bytes(b"mp4")
+    pick_v = pick_pip_materials(vid_only, rng=random.Random(42))
+    assert pick_v["image"] is None and pick_v["video"] is not None
+
+    # 空目录与不存在目录（跳过不报错）
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    pick_e = pick_pip_materials(empty_dir)
+    assert pick_e["image"] is None and pick_e["video"] is None and pick_e["skipped_reason"] == "no_supported_media"
+    pick_missing = pick_pip_materials(tmp_path / "no_such_dir")
+    assert pick_missing["skipped_reason"] == "folder_not_found"
+
+    # 贴纸留空/空目录自动走程序化兜底
+    assert pick_corner_stickers("")["source"] == "procedural"
+    assert pick_corner_stickers(empty_dir)["source"] == "procedural"
+
+
+# 15. 二期：真实 FFmpeg 单次一步渲染端到端实测（画中画旋转图+静音视频1%滤色 + 思源黑体10%四向移动签名 + 四角贴纸 + 关/开字幕 + 零微软雅黑）
+def test_render_direct_publish_phase2_ffmpeg_e2e_and_no_yahei(tmp_path: Path):
+    # 15a. 确认 pipeline_lite 下彻底无 Microsoft YaHei / PingFang SC 残留
+    lite_dir = Path(__file__).resolve().parents[1] / "agent_video" / "pipeline_lite"
+    for py_file in lite_dir.glob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        assert "Microsoft YaHei" not in content, f"发现禁止商业字体残留: {py_file}"
+        assert "PingFang SC" not in content, f"发现禁止商业字体残留: {py_file}"
+
+    # 15b. 构造竖屏测试视频 + 临时画中画文件夹（PNG + MP4）+ BGM
+    src_mp4 = _make_test_mp4(tmp_path / "portrait_src.mp4", duration_s=3.5, size="360x640")
+    bgm_wav = _make_wav(tmp_path / "bgm.wav", duration_s=1.5)
+    pip_dir = tmp_path / "pip_assets"
+    pip_dir.mkdir()
+    pip_img = pip_dir / "texture.png"
+    Image.fromarray(np.random.randint(60, 220, (320, 320, 3), dtype=np.uint8)).save(pip_img)
+    _make_test_mp4(pip_dir / "overlay_loop.mp4", duration_s=1.2, size="240x320")
+
+    c0 = LiteClause(id=0, start=0.0, end=1.5, text="袁艺灵穿搭精选高阶版型", source_path=str(src_mp4), source_start=0.0, source_end=1.5, target_start=0.0, target_end=1.5)
+    c1 = LiteClause(id=1, start=1.5, end=3.0, text="真丝羊毛面料垂感一流", source_path=str(src_mp4), source_start=1.5, source_end=3.0, target_start=1.5, target_end=3.0)
+    spans = [VideoSpan("A1", str(src_mp4), 0.0, 3.0, speed=1.0, target_start=0.0, target_end=3.0, clauses=[c0, c1])]
+
+    dedup_cfg = {
+        "burn_subtitles": False,
+        "pip": {
+            "enabled": True,
+            "folder": str(pip_dir),
+            "image_opacity": 0.01,
+            "video_opacity": 0.01,
+            "image_rotate_deg_per_sec": 10.0,
+            "blend_mode": "screen",
+        },
+        "moving_signature": {
+            "enabled": True,
+            "text": "袁艺灵穿搭精选",
+            "opacity": 0.10,
+            "font_size": 34,
+            "cycle_seconds": 32.0,
+        },
+        "corner_stickers": {
+            "enabled": True,
+            "folder": "",  # 验证零版权程序化柔光星光角标兜底
+            "peek_ratio": 0.06,
+            "opacity": 0.25,
+            "random_rotate": True,
+        },
+        "basic_dedup": {
+            "micro_zoom": True,
+            "zoom_min": 1.02,
+            "zoom_max": 1.05,
+            "micro_color": True,
+            "bgm_ducking": True,
+            "bgm_volume": 0.14,
+            "strip_metadata": True,
+        },
+    }
+
+    rmeta = render_direct_publish(
+        spans,
+        tmp_path / "phase2_direct.mp4",
+        bgm_path=bgm_wav,
+        dedup_config=dedup_cfg,
+        preset="ultrafast",
+    )
+    out_mp4 = Path(rmeta["output_mp4"])
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 8000
+    assert rmeta["burn_subtitles"] is False and rmeta["ass_path"] is None
+    assert Path(rmeta["output_srt"]).is_file() and Path(rmeta["output_txt"]).is_file()
+    for layer in ("micro_zoom", "micro_color", "pip_image", "pip_video", "corner_stickers", "moving_signature", "bgm_ducking", "strip_metadata"):
+        assert layer in rmeta["applied_dedup_layers"], f"缺少预期去重层: {layer}"
+
+    # 校验思源黑体预渲染签名 PNG 真实包含非透明中文像素
+    sig_png = Path(rmeta["signature_png"])
+    assert sig_png.is_file()
+    with Image.open(sig_png) as sim:
+        alpha_arr = np.asarray(sim.convert("RGBA"))[:, :, 3]
+        assert int((alpha_arr > 0).sum()) > 100
+        assert int(alpha_arr.max()) <= 35  # 约 10% 透明度 (26)
+
+    # ffprobe 校验成片时长与原 span 一致（3.0s）
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(out_mp4)],
+        capture_output=True, text=True, check=True,
+    )
+    out_dur = float(probe.stdout.strip())
+    assert abs(out_dur - 3.0) < 0.25, f"输出时长异常: {out_dur}"
+
+    # 15c. 同步验证开启 burn_subtitles=True 时内置思源黑体 ASS 烧录无崩溃、无方框
+    rmeta_sub = render_direct_publish(
+        spans,
+        tmp_path / "phase2_with_sub.mp4",
+        dedup_config={**dedup_cfg, "burn_subtitles": True},
+        preset="ultrafast",
+    )
+    assert Path(rmeta_sub["output_mp4"]).is_file()
+    assert rmeta_sub["burn_subtitles"] is True and rmeta_sub["ass_path"] is not None
+    ass_content = Path(rmeta_sub["ass_path"]).read_text(encoding="utf-8-sig")
+    assert "Noto Sans SC" in ass_content and "Microsoft YaHei" not in ass_content
+

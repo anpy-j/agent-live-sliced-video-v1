@@ -7,6 +7,16 @@
 """
 from __future__ import annotations
 
+from .dedup_config import (
+    DEFAULT_DEDUP_CONFIG,
+    build_dedup_snapshot,
+    bundled_font_info,
+    load_dedup_config,
+    normalize_dedup_config,
+    reset_dedup_config,
+    save_dedup_config,
+    scan_dedup_folder,
+)
 from .models import (
     BRollOverlay,
     LiteClause,
@@ -21,10 +31,18 @@ from .run import run_lite_pipeline
 __all__ = [
     "VERSION_DRAFT_CLEAN",
     "VERSION_DIRECT_PUBLISH",
+    "DEFAULT_DEDUP_CONFIG",
     "LiteClause",
     "VideoSpan",
     "BRollOverlay",
     "QualityGateReport",
     "LiteRunResult",
     "run_lite_pipeline",
+    "load_dedup_config",
+    "save_dedup_config",
+    "reset_dedup_config",
+    "normalize_dedup_config",
+    "scan_dedup_folder",
+    "build_dedup_snapshot",
+    "bundled_font_info",
 ]

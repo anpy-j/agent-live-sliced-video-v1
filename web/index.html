@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/product.css?v=queue-pagination-1">
   <link rel="stylesheet" href="/vocab-sanctum.css?v=vocab-sanctum-1">
   <link rel="stylesheet" href="/cinematic.css?v=cinematic-3">
+  <link rel="stylesheet" href="/dedup-config.css?v=dedup-1">
   <style>
     .pipeline-legacy-wrap{display:inline-flex;align-items:center;position:relative}
     .pipeline-legacy-trigger{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
@@ -61,6 +62,7 @@
         <a href="#/editor" data-nav="editor" title="人工剪辑"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3zM8 5v14M3 12h18"/></svg><span>人工剪辑</span></a>
         <a href="#/review" data-nav="review" title="成品终审"><svg viewBox="0 0 24 24"><path d="m9 12 2 2 4-4"/><path d="M12 3 19 7v5c0 5-3.5 8.5-7 9-3.5-.5-7-4-7-9V7l7-4z"/></svg><span>成品终审</span></a>
         <a href="#/postprocess" data-nav="postprocess" title="视频后处理"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3zM6 16h12M12 7v6M9 10h6"/></svg><span>视频后处理</span></a>
+        <a href="#/dedup-config" data-nav="dedup-config" title="去重配置"><svg viewBox="0 0 24 24"><path d="M12 3 4 7l8 4 8-4-8-4z"/><path d="m4 12 8 4 8-4"/><path d="m4 17 8 4 8-4"/></svg><span>去重配置</span></a>
         <a href="#/rules" data-nav="rules" title="规则管理"><svg viewBox="0 0 24 24"><path d="M5 5h14M5 12h14M5 19h14"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="19" r="2"/></svg><span>规则管理</span></a>
         <a href="#/settings" data-nav="settings" title="系统设置"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></svg><span>系统设置</span></a>
       </nav>
@@ -336,7 +338,8 @@
   <script src="/rules.js?v=order-prune-1"></script>
   <script src="/vocab-sanctum.js?v=vocab-sanctum-1" defer></script>
   <script src="/review.js?v=review-4" defer></script>
-  <script src="/app.js?v=lite-1" defer></script>
+  <script src="/dedup-config.js?v=dedup-1" defer></script>
+  <script src="/app.js?v=lite-2" defer></script>
   <script src="/cinematic.js?v=cinematic-1" defer></script>
 </body>
 </html>

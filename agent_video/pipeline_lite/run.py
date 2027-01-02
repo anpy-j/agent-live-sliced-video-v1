@@ -10,6 +10,13 @@ from agent_video.timeline import VirtualTimeline
 
 from .acoustic import build_aligned_spans
 from .audio_cache import AsrCallable, build_timeline_from_source, load_or_transcribe
+from .dedup_config import (
+    build_dedup_snapshot,
+    load_dedup_config,
+    normalize_dedup_config,
+    resolve_dedup_config_path,
+    write_dedup_snapshot,
+)
 from .draft_writer import write_jianying_draft
 from .models import (
     LiteRunResult,
@@ -59,6 +66,8 @@ def run_lite_pipeline(
     align_audio: bool = True,
     bgm_path: str | Path | None = None,
     postprocess_root: str | Path | None = None,
+    dedup_config: dict[str, Any] | None = None,
+    dedup_config_path: str | Path | None = None,
     on_stage: StageCallback | None = None,
     asr_fn: AsrCallable | None = None,
     llm_fn: LlmJsonFn | None = None,
@@ -144,6 +153,19 @@ def run_lite_pipeline(
 
     # 分支 2：AI 直发成片
     warnings: list[str] = []
+
+    # 任务启动时加载并冻结本次去重配置与随机抽中的素材快照（写入 workspace/dedup_snapshot.json）
+    if dedup_config is not None:
+        effective_dedup = normalize_dedup_config(dedup_config)
+    else:
+        cfg_path = (
+            Path(dedup_config_path).expanduser().resolve()
+            if dedup_config_path is not None
+            else resolve_dedup_config_path(project_root=postprocess_root)
+        )
+        effective_dedup = load_dedup_config(cfg_path)
+    dedup_snapshot = build_dedup_snapshot(effective_dedup)
+    dedup_snapshot_path = write_dedup_snapshot(ws, dedup_snapshot)
 
     _emit(on_stage, "story", "running", "执行全局带货叙事重排与字幕错字校对")
     story_res = run_semantic_story(
@@ -289,7 +311,10 @@ def run_lite_pipeline(
             overlays=overlays,
             bgm_path=bgm_path,
             postprocess_root=postprocess_root,
+            dedup_snapshot=dedup_snapshot,
         )
+        dedup_snapshot = render_meta.get("dedup_snapshot") or dedup_snapshot
+        write_dedup_snapshot(ws, dedup_snapshot)
         output_mp4 = render_meta["output_mp4"]
         final_status = "succeeded"
         _emit(on_stage, "deliver", "done", f"绿灯直发完成：{output_mp4}")
@@ -322,6 +347,8 @@ def run_lite_pipeline(
             "corrections": corrections,
             "vision": vision_meta,
             "self_heal": self_heal_meta,
+            "dedup_snapshot": dedup_snapshot,
+            "dedup_snapshot_path": str(dedup_snapshot_path),
             "render": render_meta,
         },
     )
